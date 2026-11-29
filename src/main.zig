@@ -104,22 +104,27 @@ const SpillAdapter = struct {
 const WalAdapter = struct {
     allocator: std.mem.Allocator,
     store: *sfs.disk_store.DiskOverlayStore,
-    sandbox_id_ptr: *const []u8,
+    state: *const sfs.ctl.DaemonState,
 
     fn asVtable(self: *WalAdapter) core.vfs.WalSyncHook {
         return .{ .ctx = self, .syncRepoFn = syncRepoImpl };
     }
 
-    fn syncRepoImpl(
-        ctx: *anyopaque,
-        repo_id: []const u8,
-        base_commit_id: []const u8,
-        overlay: *const core.overlay.RepoOverlay,
-    ) core.overlay.FsError!void {
+    fn syncRepoImpl(ctx: *anyopaque, mounted: *const core.vfs.MountedRepo) core.overlay.FsError!void {
         const self: *WalAdapter = @ptrCast(@alignCast(ctx));
-        const wal = try overlay.encodeWal(self.allocator);
+        const wal = try mounted.overlay.encodeWal(self.allocator);
         defer self.allocator.free(wal);
-        if (!self.store.saveWalScoped(self.sandbox_id_ptr.*, repo_id, base_commit_id, wal)) return error.BlobUnavailable;
+        if (!self.store.saveWalScoped(
+            self.state.hub_url,
+            self.state.actor,
+            self.state.sandbox_id,
+            self.state.sandbox_generation,
+            mounted.repo_id,
+            mounted.base_commit_id,
+            wal,
+        )) return error.BlobUnavailable;
+        // Persist mount index atomically so lazy mounts are ALWAYS discovered after crash!
+        if (!self.state.persistLocalMountIndex()) return error.BlobUnavailable;
     }
 };
 
@@ -202,10 +207,8 @@ fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
                 if (n < 0) {
                     const e = posix.errno(n);
                     if (e == .AGAIN or e == .INTR) {
-                        if (got == 0 and frag_count == 1) {
-                            idle_polls += 1;
-                            if (idle_polls >= max_nfs_idle_polls) return;
-                        }
+                        idle_polls += 1;
+                        if (idle_polls >= max_nfs_idle_polls) return;
                         continue;
                     }
                     return;
@@ -227,10 +230,15 @@ fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
                 const n = c.read(slot.client_fd, full_msg.items.ptr + old_len + fgot, frag_len - fgot);
                 if (n < 0) {
                     const e = posix.errno(n);
-                    if (e == .AGAIN or e == .INTR) continue;
+                    if (e == .AGAIN or e == .INTR) {
+                        idle_polls += 1;
+                        if (idle_polls >= max_nfs_idle_polls) return;
+                        continue;
+                    }
                     return;
                 }
                 if (n == 0) return;
+                idle_polls = 0;
                 fgot += @intCast(n);
             }
         }
@@ -390,7 +398,7 @@ pub fn main(init: std.process.Init) !void {
         var wal_adapter = WalAdapter{
             .allocator = allocator,
             .store = &disk_overlay,
-            .sandbox_id_ptr = &state.sandbox_id,
+            .state = &state,
         };
         vfs.setWalHook(wal_adapter.asVtable());
 

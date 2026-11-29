@@ -795,9 +795,10 @@ pub const RepoOverlay = struct {
         out: *std.ArrayListUnmanaged(StagedRenameNode),
     ) FsError!void {
         const old_dir_copy = try self.allocator.dupe(u8, old_dir);
-        errdefer self.allocator.free(old_dir_copy);
+        var dir_appended = false;
+        errdefer if (!dir_appended) self.allocator.free(old_dir_copy);
         const new_dir_copy = try self.allocator.dupe(u8, new_dir);
-        errdefer self.allocator.free(new_dir_copy);
+        errdefer if (!dir_appended) self.allocator.free(new_dir_copy);
         try out.append(self.allocator, .{
             .old_path = old_dir_copy,
             .new_path = new_dir_copy,
@@ -805,6 +806,7 @@ pub const RepoOverlay = struct {
             .mode = dir_mode,
             .bytes = &.{},
         });
+        dir_appended = true;
         const children = try self.readdir(self.allocator, old_dir);
         defer {
             for (children) |c| self.allocator.free(c.name);

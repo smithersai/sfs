@@ -46,6 +46,8 @@ pub const MountedRepo = struct {
     ref_name: []u8,
     base_commit_id: []u8,
     overlay: RepoOverlay,
+    /// Overlay clock snapshot at last confirmed hydration or flush (detects even net-zero deletions!).
+    hydrated_clock: u64 = 1,
 };
 
 pub const MountedStore = struct {
@@ -55,20 +57,10 @@ pub const MountedStore = struct {
 
 pub const WalSyncHook = struct {
     ctx: *anyopaque,
-    syncRepoFn: *const fn (
-        ctx: *anyopaque,
-        repo_id: []const u8,
-        base_commit_id: []const u8,
-        overlay: *const RepoOverlay,
-    ) FsError!void,
+    syncRepoFn: *const fn (ctx: *anyopaque, mounted: *const MountedRepo) FsError!void,
 
-    pub fn syncRepo(
-        self: WalSyncHook,
-        repo_id: []const u8,
-        base_commit_id: []const u8,
-        overlay: *const RepoOverlay,
-    ) FsError!void {
-        return self.syncRepoFn(self.ctx, repo_id, base_commit_id, overlay);
+    pub fn syncRepo(self: WalSyncHook, mounted: *const MountedRepo) FsError!void {
+        return self.syncRepoFn(self.ctx, mounted);
     }
 };
 
@@ -131,7 +123,7 @@ pub const Vfs = struct {
         const hook = self.wal_hook orelse return error.BlobUnavailable;
         const res = try self.resolve(vpath, false);
         switch (res) {
-            .repo_path => |rp| try hook.syncRepo(rp.mounted.repo_id, rp.mounted.base_commit_id, &rp.mounted.overlay),
+            .repo_path => |rp| try hook.syncRepo(rp.mounted),
             else => return error.AccessDenied,
         }
     }
@@ -250,11 +242,12 @@ pub const Vfs = struct {
     /// stale (`pathForInode` returns null) and any new file created at `vpath` receives a
     /// fresh inode number — preventing stale handles from silently accessing replacement files!
     pub fn invalidatePathInode(self: *Vfs, vpath: []const u8) void {
+        // Clear exclusive verifier BEFORE freeing `kv.key` (since `vpath` may borrow `kv.key`!).
+        self.clearExclusiveCreateVerf(vpath);
         if (self.path_to_ino.fetchRemove(vpath)) |kv| {
             _ = self.ino_to_path.remove(kv.value);
             self.allocator.free(kv.key);
         }
-        self.clearExclusiveCreateVerf(vpath);
     }
 
     /// Move an inode's bound path on rename (and invalidate any replaced destination inode).

@@ -42,9 +42,18 @@ pub fn writeAllFd(fd: posix.fd_t, data: []const u8) bool {
     return true;
 }
 
-pub fn readFilePosix(allocator: std.mem.Allocator, path_z: [:0]const u8) ?[]u8 {
+pub const ReadFileResult = union(enum) {
+    ok: []u8,
+    not_found,
+    io_error,
+};
+
+/// Strict POSIX file read that distinguishes `ENOENT` (truly absent) from real I/O or permission errors!
+pub fn readFilePosixStrict(allocator: std.mem.Allocator, path_z: [:0]const u8) ReadFileResult {
     const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c.mode_t, 0));
-    if (fd < 0) return null;
+    if (fd < 0) {
+        return if (posix.errno(fd) == .NOENT) .not_found else .io_error;
+    }
     defer _ = c.close(fd);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     var buf: [16384]u8 = undefined;
@@ -53,17 +62,25 @@ pub fn readFilePosix(allocator: std.mem.Allocator, path_z: [:0]const u8) ?[]u8 {
         if (n < 0) {
             if (posix.errno(n) == .INTR) continue;
             out.deinit(allocator);
-            return null;
+            return .io_error;
         }
         if (n == 0) break;
         out.appendSlice(allocator, buf[0..@intCast(n)]) catch {
             out.deinit(allocator);
-            return null;
+            return .io_error;
         };
     }
-    return out.toOwnedSlice(allocator) catch {
+    const owned = out.toOwnedSlice(allocator) catch {
         out.deinit(allocator);
-        return null;
+        return .io_error;
+    };
+    return .{ .ok = owned };
+}
+
+pub fn readFilePosix(allocator: std.mem.Allocator, path_z: [:0]const u8) ?[]u8 {
+    return switch (readFilePosixStrict(allocator, path_z)) {
+        .ok => |b| b,
+        .not_found, .io_error => null,
     };
 }
 
@@ -330,12 +347,29 @@ pub const DiskOverlayStore = struct {
         _ = c.unlink(path_z.ptr);
     }
 
-    /// Collision-free SHA-256 WAL2 filename keyed by `(sandbox_id, repo_id, base_commit_id)`!
-    /// Eliminates collisions (`a_b/c` vs `a/b_c`), cross-sandbox replay, and stale-base replay.
-    pub fn walKeyHex(sandbox_id: []const u8, repo_id: []const u8, base_commit_id: []const u8) [64]u8 {
+    /// Collision-free SHA-256 WAL2 key bound to the FULL identity:
+    /// `(hub_url, actor, sandbox_id, sandbox_generation, repo_id, base_commit_id)`!
+    /// Eliminates collisions (`a_b/c` vs `a/b_c`), cross-Hub/cross-principal/cross-sandbox replay,
+    /// and stale-generation WAL overwrites of newer Hub overlays at the same base commit!
+    pub fn walKeyHex(
+        hub_url: []const u8,
+        actor: []const u8,
+        sandbox_id: []const u8,
+        generation: u64,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+    ) [64]u8 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update("sfs-wal2-v1\x00");
+        var gen_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &gen_bytes, generation, .little);
+        h.update("sfs-wal2-v2\x00");
+        h.update(hub_url);
+        h.update("\x00");
+        h.update(actor);
+        h.update("\x00");
         h.update(sandbox_id);
+        h.update("\x00");
+        h.update(&gen_bytes);
         h.update("\x00");
         h.update(repo_id);
         h.update("\x00");
@@ -345,39 +379,93 @@ pub const DiskOverlayStore = struct {
         return manifest_mod.sha256ToHex(digest);
     }
 
+    pub fn mountIndexKeyHex(hub_url: []const u8, actor: []const u8, sandbox_id: []const u8, generation: u64) [64]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var gen_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &gen_bytes, generation, .little);
+        h.update("sfs-mounts-v1\x00");
+        h.update(hub_url);
+        h.update("\x00");
+        h.update(actor);
+        h.update("\x00");
+        h.update(sandbox_id);
+        h.update("\x00");
+        h.update(&gen_bytes);
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        return manifest_mod.sha256ToHex(digest);
+    }
+
+    pub fn saveMountIndex(
+        self: *const DiskOverlayStore,
+        hub_url: []const u8,
+        actor: []const u8,
+        sandbox_id: []const u8,
+        generation: u64,
+        index_json: []const u8,
+    ) bool {
+        const key_hex = mountIndexKeyHex(hub_url, actor, sandbox_id, generation);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/mounts-{s}.json", .{ self.dir, key_hex[0..32] }, 0) catch return false;
+        defer self.allocator.free(path_z);
+        return writeFileAtomic(self.allocator, path_z, index_json);
+    }
+
+    pub fn loadMountIndexStrict(
+        self: *const DiskOverlayStore,
+        allocator: std.mem.Allocator,
+        hub_url: []const u8,
+        actor: []const u8,
+        sandbox_id: []const u8,
+        generation: u64,
+    ) ReadFileResult {
+        const key_hex = mountIndexKeyHex(hub_url, actor, sandbox_id, generation);
+        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/mounts-{s}.json", .{ self.dir, key_hex[0..32] }, 0) catch return .io_error;
+        defer allocator.free(path_z);
+        return readFilePosixStrict(allocator, path_z);
+    }
+
     pub fn saveWalScoped(
         self: *const DiskOverlayStore,
+        hub_url: []const u8,
+        actor: []const u8,
         sandbox_id: []const u8,
+        generation: u64,
         repo_id: []const u8,
         base_commit_id: []const u8,
         wal_bytes: []const u8,
     ) bool {
-        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
+        const key_hex = walKeyHex(hub_url, actor, sandbox_id, generation, repo_id, base_commit_id);
         const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return false;
         defer self.allocator.free(path_z);
         return writeFileAtomic(self.allocator, path_z, wal_bytes);
     }
 
-    pub fn loadWalScoped(
+    pub fn loadWalScopedStrict(
         self: *const DiskOverlayStore,
         allocator: std.mem.Allocator,
+        hub_url: []const u8,
+        actor: []const u8,
         sandbox_id: []const u8,
+        generation: u64,
         repo_id: []const u8,
         base_commit_id: []const u8,
-    ) ?[]u8 {
-        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
-        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return null;
+    ) ReadFileResult {
+        const key_hex = walKeyHex(hub_url, actor, sandbox_id, generation, repo_id, base_commit_id);
+        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return .io_error;
         defer allocator.free(path_z);
-        return readFilePosix(allocator, path_z);
+        return readFilePosixStrict(allocator, path_z);
     }
 
     pub fn removeWalScoped(
         self: *const DiskOverlayStore,
+        hub_url: []const u8,
+        actor: []const u8,
         sandbox_id: []const u8,
+        generation: u64,
         repo_id: []const u8,
         base_commit_id: []const u8,
     ) void {
-        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
+        const key_hex = walKeyHex(hub_url, actor, sandbox_id, generation, repo_id, base_commit_id);
         const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return;
         defer self.allocator.free(path_z);
         _ = c.unlink(path_z.ptr);
@@ -430,12 +518,18 @@ test "LruBlobCache enforces bounded capacity across restarts and detects disk co
     _ = c.rmdir(dir_z.ptr);
 }
 
-test "DiskOverlayStore.walKeyHex is collision-free across sandbox, repo, and base commit" {
-    const k1 = DiskOverlayStore.walKeyHex("sbxA", "a_b/c", "c1");
-    const k2 = DiskOverlayStore.walKeyHex("sbxA", "a/b_c", "c1");
-    const k3 = DiskOverlayStore.walKeyHex("sbxB", "a_b/c", "c1");
-    const k4 = DiskOverlayStore.walKeyHex("sbxA", "a_b/c", "c2");
+test "DiskOverlayStore.walKeyHex is collision-free across hub, actor, sandbox, generation, repo, and base commit" {
+    const k1 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "will", "sbxA", 1, "a_b/c", "c1");
+    const k2 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "will", "sbxA", 1, "a/b_c", "c1");
+    const k3 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "will", "sbxB", 1, "a_b/c", "c1");
+    const k4 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "will", "sbxA", 2, "a_b/c", "c1");
+    const k5 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7781", "will", "sbxA", 1, "a_b/c", "c1");
+    const k6 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "bob", "sbxA", 1, "a_b/c", "c1");
+    const k7 = DiskOverlayStore.walKeyHex("http://127.0.0.1:7780", "will", "sbxA", 1, "a_b/c", "c2");
     try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
     try std.testing.expect(!std.mem.eql(u8, &k1, &k3));
     try std.testing.expect(!std.mem.eql(u8, &k1, &k4));
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k5));
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k6));
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k7));
 }

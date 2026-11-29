@@ -54,6 +54,7 @@ pub const WalPersistReport = struct {
     saved: usize = 0,
     failed: usize = 0,
     dirty_repos: usize = 0,
+    mutated_repos: usize = 0,
 };
 
 pub const DaemonState = struct {
@@ -77,6 +78,31 @@ pub const DaemonState = struct {
         if (self.ctl_token) |t| self.allocator.free(t);
     }
 
+    /// Persist the current active mount index (`repoId`, `ref`, `baseCommitId`) atomically to local
+    /// disk so crash recovery ALWAYS discovers lazy mounts that received `fsync` before a Hub flush!
+    pub fn persistLocalMountIndex(self: *const DaemonState) bool {
+        const store = self.overlay_store orelse return false;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        buf.appendSlice(self.allocator, "{\"mounts\":[") catch return false;
+        var first = true;
+        var it = self.vfs.repos.iterator();
+        while (it.next()) |kv| {
+            const m = kv.value_ptr.*;
+            if (!first) buf.append(self.allocator, ',') catch return false;
+            first = false;
+            buf.appendSlice(self.allocator, "{\"repoId\":") catch return false;
+            http_client.appendJsonString(self.allocator, &buf, m.repo_id) catch return false;
+            buf.appendSlice(self.allocator, ",\"ref\":") catch return false;
+            http_client.appendJsonString(self.allocator, &buf, m.ref_name) catch return false;
+            buf.appendSlice(self.allocator, ",\"baseCommitId\":") catch return false;
+            http_client.appendJsonString(self.allocator, &buf, m.base_commit_id) catch return false;
+            buf.append(self.allocator, '}') catch return false;
+        }
+        buf.appendSlice(self.allocator, "]}") catch return false;
+        return store.saveMountIndex(self.hub_url, self.actor, self.sandbox_id, self.sandbox_generation, buf.items);
+    }
+
     pub fn persistAllLocalWalsStrict(self: *DaemonState) WalPersistReport {
         var report: WalPersistReport = .{};
         var it = self.vfs.repos.iterator();
@@ -84,15 +110,18 @@ pub const DaemonState = struct {
             const m = kv.value_ptr.*;
             const summary = m.overlay.exportDirtySummary(self.allocator) catch {
                 report.dirty_repos += 1;
+                report.mutated_repos += 1;
                 report.failed += 1;
                 continue;
             };
             const is_dirty = summary.len > 0;
             self.allocator.free(summary);
+            const is_mutated = is_dirty or (m.overlay.clock != m.hydrated_clock);
             if (is_dirty) report.dirty_repos += 1;
+            if (is_mutated) report.mutated_repos += 1;
 
             const store = self.overlay_store orelse {
-                if (is_dirty) report.failed += 1;
+                if (is_mutated) report.failed += 1;
                 continue;
             };
             const wal = m.overlay.encodeWal(self.allocator) catch {
@@ -100,9 +129,22 @@ pub const DaemonState = struct {
                 continue;
             };
             defer self.allocator.free(wal);
-            if (store.saveWalScoped(self.sandbox_id, m.repo_id, m.base_commit_id, wal)) {
+            if (store.saveWalScoped(
+                self.hub_url,
+                self.actor,
+                self.sandbox_id,
+                self.sandbox_generation,
+                m.repo_id,
+                m.base_commit_id,
+                wal,
+            )) {
                 report.saved += 1;
             } else {
+                report.failed += 1;
+            }
+        }
+        if (self.vfs.repos.count() > 0) {
+            if (!self.persistLocalMountIndex()) {
                 report.failed += 1;
             }
         }
@@ -190,7 +232,10 @@ pub const DaemonState = struct {
             if (p.value.generation > 0) self.sandbox_generation = p.value.generation;
         } else |_| {}
 
-        // Also persist local WAL2 checkpoints so abrupt crash still retains latest state
+        // Advance each mount's hydrated_clock now that Hub durably holds this state,
+        // and persist local WAL2 + mount index under the new generation!
+        var mit = self.vfs.repos.valueIterator();
+        while (mit.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
         _ = self.persistAllLocalWals();
         return total_entries;
     }
@@ -222,7 +267,11 @@ pub const DaemonState = struct {
                 );
                 defer self.allocator.free(cr.body);
                 if (cr.status == 401 or cr.status == 403) return error.AccessDenied;
-                if (cr.status != 200 and cr.status != 201 and cr.status != 409) return error.HttpError;
+                // If a concurrent creator won (409), DO NOT assume empty mounts — hydrate the winner!
+                if (cr.status == 409) {
+                    return self.hydrateSandboxAtomic(target_sandbox_id, false);
+                }
+                if (cr.status != 200 and cr.status != 201) return error.HttpError;
                 var next_gen: u64 = 1;
                 const GenJson = struct { generation: u64 = 1 };
                 if (std.json.parseFromSlice(GenJson, self.allocator, cr.body, .{ .ignore_unknown_fields = true })) |gp| {
@@ -335,21 +384,91 @@ pub const DaemonState = struct {
             }
         }
 
-        // Phase 3: Replay any local fsynced WAL2 crash checkpoints scoped to `(target_sandbox_id, repo_id, base_commit_id)`!
-        // Fail loudly on corrupt checkpoints — never silently drop fsynced data!
+        // Phase 2b: Discover any local lazy mounts recorded in the per-sandbox mount index for this
+        // exact `(hub_url, actor, target_sandbox_id, generation)` (so fsynced lazy mounts survive crash!).
+        if (self.overlay_store) |store| {
+            switch (store.loadMountIndexStrict(self.allocator, self.hub_url, self.actor, target_sandbox_id, parsed.value.generation)) {
+                .not_found => {},
+                .io_error => return error.IoFailed,
+                .ok => |idx_bytes| {
+                    defer self.allocator.free(idx_bytes);
+                    const LocalMountJson = struct {
+                        repoId: []const u8,
+                        ref: []const u8,
+                        baseCommitId: []const u8,
+                    };
+                    const LocalIndexJson = struct {
+                        mounts: []LocalMountJson = &.{},
+                    };
+                    const idx_parsed = std.json.parseFromSlice(LocalIndexJson, self.allocator, idx_bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
+                    defer idx_parsed.deinit();
+                    for (idx_parsed.value.mounts) |lm| {
+                        if (staged_repos.contains(lm.repoId)) continue;
+                        const slash = std.mem.indexOfScalar(u8, lm.repoId, '/') orelse return error.InvalidResponse;
+                        const org = lm.repoId[0..slash];
+                        const repo = lm.repoId[slash + 1 ..];
+                        var loaded = try self.backend.loadRepoAtCommit(self.allocator, org, repo, lm.ref, lm.baseCommitId);
+                        errdefer {
+                            loaded.manifest.deinit();
+                            self.allocator.free(loaded.ref_name);
+                            self.allocator.free(loaded.base_commit_id);
+                        }
+                        const mounted = try self.allocator.create(vfs_mod.MountedRepo);
+                        errdefer self.allocator.destroy(mounted);
+                        const rid_copy = try self.allocator.dupe(u8, lm.repoId);
+                        errdefer self.allocator.free(rid_copy);
+                        const org_copy = try self.allocator.dupe(u8, org);
+                        errdefer self.allocator.free(org_copy);
+                        const name_copy = try self.allocator.dupe(u8, repo);
+                        errdefer self.allocator.free(name_copy);
+
+                        mounted.* = .{
+                            .repo_id = rid_copy,
+                            .org = org_copy,
+                            .name = name_copy,
+                            .ref_name = loaded.ref_name,
+                            .base_commit_id = loaded.base_commit_id,
+                            .overlay = overlay_mod.RepoOverlay.init(self.allocator, loaded.manifest, loaded.writable, self.backend.blobSource()),
+                        };
+                        if (self.vfs.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.vfs.spill_threshold);
+                        try staged_repos.put(self.allocator, mounted.repo_id, mounted);
+                    }
+                },
+            }
+        }
+
+        // Phase 3: Replay any local fsynced WAL2 crash checkpoints scoped to the exact identity
+        // `(hub_url, actor, target_sandbox_id, generation, repo_id, base_commit_id)`!
+        // Distinguish ENOENT from real read errors & fail loudly on corrupt checkpoints!
         if (self.overlay_store) |store| {
             var it = staged_repos.iterator();
             while (it.next()) |kv| {
                 const mounted = kv.value_ptr.*;
-                if (store.loadWalScoped(self.allocator, target_sandbox_id, mounted.repo_id, mounted.base_commit_id)) |wal_bytes| {
-                    defer self.allocator.free(wal_bytes);
-                    try mounted.overlay.replayWal(wal_bytes);
-                    const summary = try mounted.overlay.exportDirtySummary(self.allocator);
-                    defer self.allocator.free(summary);
-                    if (summary.len > applied_count) applied_count = summary.len;
+                switch (store.loadWalScopedStrict(
+                    self.allocator,
+                    self.hub_url,
+                    self.actor,
+                    target_sandbox_id,
+                    parsed.value.generation,
+                    mounted.repo_id,
+                    mounted.base_commit_id,
+                )) {
+                    .not_found => {},
+                    .io_error => return error.IoFailed,
+                    .ok => |wal_bytes| {
+                        defer self.allocator.free(wal_bytes);
+                        try mounted.overlay.replayWal(wal_bytes);
+                        const summary = try mounted.overlay.exportDirtySummary(self.allocator);
+                        defer self.allocator.free(summary);
+                        if (summary.len > applied_count) applied_count = summary.len;
+                    },
                 }
             }
         }
+
+        // Snapshot each mount's hydrated_clock before going live
+        var h_it = staged_repos.valueIterator();
+        while (h_it.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
 
         // Phase 4: Atomic swap into live VFS, invalidate ALL non-root inodes (blocking open handles
         // from Sandbox A from ever writing into Sandbox B!), and clean up previous mounts!
@@ -380,9 +499,10 @@ pub const DaemonState = struct {
     pub fn rebindSandbox(self: *DaemonState, new_sandbox_id: []const u8) !usize {
         const new_id_copy = try self.allocator.dupe(u8, new_sandbox_id);
         errdefer self.allocator.free(new_id_copy);
-        // Require a confirmed Hub flush OR complete local WAL2 checkpoint before destroying dirty mounts!
+        // Require a confirmed Hub flush OR complete local WAL2 + mount-index checkpoint whenever ANY
+        // mount has dirty entries OR mutated since last flush (catches deleting the last upper-only file!).
         const wal_report = self.persistAllLocalWalsStrict();
-        if (wal_report.dirty_repos > 0) {
+        if (wal_report.dirty_repos > 0 or wal_report.mutated_repos > 0) {
             const hub_ok = if (self.flushOverlayToHub()) |_| true else |_| false;
             if (!hub_ok and wal_report.failed > 0) return error.IoFailed;
         }
@@ -454,10 +574,21 @@ pub const DaemonState = struct {
             self.allocator.free(loaded.base_commit_id);
         }
         try mounted.overlay.advanceBase(loaded.manifest, true);
-        if (self.overlay_store) |store| store.removeWalScoped(self.sandbox_id, mounted.repo_id, mounted.base_commit_id);
+        if (self.overlay_store) |store| {
+            store.removeWalScoped(
+                self.hub_url,
+                self.actor,
+                self.sandbox_id,
+                self.sandbox_generation,
+                mounted.repo_id,
+                mounted.base_commit_id,
+            );
+        }
         self.allocator.free(mounted.base_commit_id);
         self.allocator.free(loaded.ref_name);
         mounted.base_commit_id = loaded.base_commit_id;
+        mounted.hydrated_clock = mounted.overlay.clock;
+        _ = self.persistLocalMountIndex();
         return resp.body;
     }
 

@@ -246,14 +246,14 @@ pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_byt
     var w = XdrWriter{ .allocator = allocator };
     errdefer w.deinit();
 
-    // Enforce AUTH_SYS UID ownership when daemon requires local-user isolation (allow NULL ping proc 0 & root uid 0)
+    // Enforce AUTH_SYS UID ownership when daemon requires local-user isolation (allow NULL ping proc 0)
     if (vfs.expected_uid) |exp_uid| {
         if (proc != 0) {
             const caller_uid = cred_uid orelse {
                 try writeRpcAuthDenied(&w, xid);
                 return w.buf.toOwnedSlice(allocator);
             };
-            if (caller_uid != exp_uid and caller_uid != 0) {
+            if (caller_uid != exp_uid) {
                 try writeRpcAuthDenied(&w, xid);
                 return w.buf.toOwnedSlice(allocator);
             }
@@ -377,6 +377,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             }
             if (set_mode) |m| {
                 vfs.chmod(path, m) catch |err| {
+                    try w.writeU32(errToNfs3(err));
+                    try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+                    return;
+                };
+            }
+            if (set_size != null or set_mode != null) {
+                vfs.syncPathDurably(path) catch |err| {
                     try w.writeU32(errToNfs3(err));
                     try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
                     return;
@@ -1220,7 +1227,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     // Pass 2 checks: CREATE EXCLUSIVE verifier mismatch, READDIR BAD_COOKIE & TOOSMALL, and AUTH_SYS UID guard!
     const SyncCounter = struct {
         count: usize = 0,
-        fn syncRepo(ctx: *anyopaque, _: []const u8, _: []const u8, _: *const overlay_mod.RepoOverlay) overlay_mod.FsError!void {
+        fn syncRepo(ctx: *anyopaque, _: *const vfs_mod.MountedRepo) overlay_mod.FsError!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.count += 1;
         }
