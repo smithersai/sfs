@@ -1,0 +1,103 @@
+/**
+ * Idiomatic Effect v4 + VibeLang client for `sfsd` control plane.
+ */
+import { SfsConnectionError, type SfsError, SfsNotFoundError, SfsPermissionError, SfsProtocolError } from "./Errors.vibe"
+
+export interface SfsStats {
+  sandboxId: string
+  actor: string
+  mountedRepos: number
+  cacheHits: number
+  cacheMisses: number
+  manifestsLoaded: number
+}
+
+export interface SfsDirtyEntry {
+  path: string
+  op: "put" | "mkdir" | "symlink" | "tombstone"
+  size: number
+}
+
+export interface SfsRepoStatus {
+  repoId: string
+  ref: string
+  baseCommitId: string
+  clock: number
+  writable: boolean
+  dirty: ReadonlyArray<SfsDirtyEntry>
+}
+
+export interface SfsCommitResult {
+  commitId: string
+  repoId: string
+  manifestSha256: string
+  gitTreeOid: string
+  gitCommitOid: string
+  message: string
+}
+
+export service SfsControl {
+  stats(): SfsStats!SfsError
+  status(repoId: string): SfsRepoStatus!SfsError
+  commit(repoId: string, message: string): SfsCommitResult!SfsError
+  flush(): { flushed: number }!SfsError
+  rebind(sandboxId: string): { rebound: boolean }!SfsError
+}
+
+export function SfsControlHttp(ctlBaseUrl: string) {
+  const base = ctlBaseUrl.replace(/\/+$/, "")
+
+  function requestJson<T>(method: string, path: string, body?: unknown): T!SfsError {
+    const res = try(
+      async (b, m, p, payload) => {
+        const init: RequestInit = {
+          method: m,
+          ...(payload !== undefined
+            ? { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }
+            : {})
+        }
+        const r = await fetch(`${b}${p}`, init)
+        const text = await r.text()
+        return { status: r.status, text }
+      },
+      (cause) => new SfsConnectionError({ endpoint: `${base}${path}`, message: String(cause), cause }),
+      base,
+      method,
+      path,
+      body
+    )
+
+    if (res.status === 403) {
+      throw new SfsPermissionError({ repoId: path, message: res.text })
+    }
+    if (res.status === 404) {
+      throw new SfsNotFoundError({ target: path, message: res.text })
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new SfsProtocolError({ operation: `${method} ${path}`, message: `HTTP ${res.status}: ${res.text}` })
+    }
+    return try(
+      (t) => JSON.parse(t) as T,
+      (cause) => new SfsProtocolError({ operation: `${method} ${path}`, message: String(cause), cause }),
+      res.text
+    )
+  }
+
+  return Layer.succeed(SfsControl, {
+    stats() {
+      return requestJson<SfsStats>("GET", "/ctl/stats")
+    },
+    status(repoId) {
+      return requestJson<SfsRepoStatus>("GET", `/ctl/status/${repoId}`)
+    },
+    commit(repoId, message) {
+      return requestJson<SfsCommitResult>("POST", `/ctl/commit/${repoId}`, { message })
+    },
+    flush() {
+      return requestJson<{ flushed: number }>("POST", "/ctl/flush", {})
+    },
+    rebind(sandboxId) {
+      return requestJson<{ rebound: boolean }>("POST", "/ctl/rebind", { sandboxId })
+    }
+  })
+}

@@ -1,0 +1,23 @@
+export error SfsConnectionError {
+  endpoint: string
+  message: string
+  cause?: unknown
+}
+
+export error SfsPermissionError {
+  repoId: string
+  message: string
+}
+
+export error SfsNotFoundError {
+  target: string
+  message: string
+}
+
+export error SfsProtocolError {
+  operation: string
+  message: string
+  cause?: unknown
+}
+
+export type SfsError = SfsConnectionError | SfsPermissionError | SfsNotFoundError | SfsProtocolError

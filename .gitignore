@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+zig-out-linux/
+sdk/effect/node_modules/
+sdk/effect/dist/
+.sfs-data/

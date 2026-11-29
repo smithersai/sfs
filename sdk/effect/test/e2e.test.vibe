@@ -1,0 +1,378 @@
+/**
+ * Real End-to-End Verification Suite:
+ *   Layer 1 (Piper Cloud Hub + Local Hub) <-> Hub-to-Hub Sync <->
+ *   Layer 2+3 (Real compiled Zig `sfsd` daemon: NFSv3 + Control Plane + Local LRU Cache) <->
+ *   @smithers/sfs Effect SDK + sfs_core.wasm + Static Linux musl binary + Real `git` + Real `jj` + Real `pnpm` store linking.
+ */
+import * as nodeChild from "node:child_process"
+import * as nodeFs from "node:fs"
+import * as nodeOs from "node:os"
+import * as nodePath from "node:path"
+import { describe, expect, it } from "@effect/vitest"
+import {
+  decodeSfs1Manifest,
+  ingestPackageStoreDirectory,
+  makePiperHttpPeer,
+  MetadataStoreSqlite,
+  ObjectStoreDisk,
+  Piper,
+  PiperLive,
+  startNodePiperServer
+} from "../../../../piper/dist/esm/index.js"
+import { loadSfsWasm, SfsControl, SfsControlHttp, SfsProtocolError } from "../src/index.ts"
+import { LINUX_SFSD_BIN, LiveNfsClient, SFS_BIN, spawnSfsd, WASM_PATH } from "./nfs-helper.ts"
+
+describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + pnpm store)", () => {
+  it.live("verifies Hub-to-Hub sync, lazy cross-repo mount, ACLs, sleep/wake recovery, commit, git+jj fsmonitor, WASM, Linux binary, and pnpm store", () => {
+    const tmpDir = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "smithers-citc-e2e-")))
+    try {
+      // Verify static x86_64-linux-musl binary exists for Cloudflare Containers & bare metal
+      expect(sync((p) => nodeFs.existsSync(p), LINUX_SFSD_BIN)).toBe(true)
+
+      // 1. Start Hub A ("Cloud Hub" — Disk + SQLite) & populate 2 repos + a real pnpm store!
+      const hubADir = sync((d) => nodePath.join(d, "cloud-hub"), tmpDir)
+      const hubALayer = PiperLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ObjectStoreDisk(sync((d) => nodePath.join(d, "objects"), hubADir)),
+            MetadataStoreSqlite(sync((d) => nodePath.join(d, "meta.db"), hubADir))
+          )
+        )
+      )
+
+      const cloud = do {
+        provide hubALayer {
+          Piper.createRepo({ actor: "will", org: "smithersai", name: "demo", visibility: "public" })
+          Piper.createRepo({ actor: "will", org: "smithersai", name: "zmux", visibility: "public" })
+
+          const f1 = sync(() => new TextEncoder().encode("export const version = 1\n"))
+          const f2 = sync(() => new TextEncoder().encode("export const untouched = 'never-downloaded'\n"))
+          const zmuxReadme = sync(() => new TextEncoder().encode("# zmux virtual monorepo test\n"))
+
+          const s1 = Piper.putBlob(f1)
+          const s2 = Piper.putBlob(f2)
+          const sz = Piper.putBlob(zmuxReadme)
+
+          const demoCommit = Piper.commit({
+            actor: "will",
+            repoId: "smithersai/demo",
+            targetRef: "main",
+            message: "feat: initial demo files",
+            delta: [
+              { path: "src/app.ts", op: "put", mode: 0o100644, size: f1.byteLength, sha256: s1 },
+              { path: "src/untouched.ts", op: "put", mode: 0o100644, size: f2.byteLength, sha256: s2 }
+            ]
+          })
+          Piper.commit({
+            actor: "will",
+            repoId: "smithersai/zmux",
+            targetRef: "main",
+            message: "docs: zmux readme",
+            delta: [{ path: "README.md", op: "put", mode: 0o100644, size: zmuxReadme.byteLength, sha256: sz }]
+          })
+
+          // Build a REAL pnpm package + populate a real pnpm store!
+          const pkgSeedDir = sync((d) => nodePath.join(d, "pnpm-seed"), tmpDir)
+          const pnpmStoreDir = sync((d) => nodePath.join(d, "real-pnpm-store"), tmpDir)
+          sync((seedDir, storeDir) => {
+            const localDepDir = nodePath.join(seedDir, "dep-hello")
+            const appDir = nodePath.join(seedDir, "app")
+            nodeFs.mkdirSync(localDepDir, { recursive: true })
+            nodeFs.mkdirSync(appDir, { recursive: true })
+            nodeFs.writeFileSync(
+              nodePath.join(localDepDir, "package.json"),
+              JSON.stringify({ name: "dep-hello", version: "1.0.0", main: "index.js" })
+            )
+            nodeFs.writeFileSync(nodePath.join(localDepDir, "index.js"), "module.exports = { msg: 'from-pnpm-store' }\n")
+            const packOut = nodeChild.execFileSync("pnpm", ["pack"], { cwd: localDepDir, encoding: "utf8" }).trim()
+            const tgzName = packOut.split("\n").pop()!.trim()
+            const tgzPath = nodePath.join(localDepDir, tgzName)
+            nodeFs.writeFileSync(
+              nodePath.join(appDir, "package.json"),
+              JSON.stringify({
+                name: "citc-app",
+                version: "1.0.0",
+                dependencies: { "dep-hello": `file:${tgzPath}` }
+              })
+            )
+            nodeChild.execFileSync("pnpm", ["install", "--store-dir", storeDir], { cwd: appDir, stdio: "pipe" })
+          }, pkgSeedDir, pnpmStoreDir)
+
+          ingestPackageStoreDirectory({
+            manager: "pnpm",
+            key: "e2e_v1",
+            os: "darwin",
+            arch: "arm64",
+            lockfileHash: "e2e_lock",
+            storeDir: pnpmStoreDir
+          })
+
+          // Verify 8.7 KB Zig WASM module decodes Piper's exact SFS1 binary manifest!
+          const demoSfs1 = Piper.getTreeSfs1("will", "smithersai/demo", demoCommit.commitId)
+          const wasmBytes = sync((p) => new Uint8Array(nodeFs.readFileSync(p)), WASM_PATH)
+          const wasmInst = loadSfsWasm(wasmBytes)
+          expect(wasmInst.manifestEntryCount(demoSfs1)).toBe(3)
+
+          Piper.createSandbox({
+            actor: "will",
+            sandboxId: "sbx_will",
+            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
+          })
+
+          startNodePiperServer(0)
+        }
+      }
+
+      // 2. Start Hub B ("Local Hub" — Disk + SQLite) and sync from Cloud Hub!
+      const hubBDir = sync((d) => nodePath.join(d, "local-hub"), tmpDir)
+      const hubBLayer = PiperLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ObjectStoreDisk(sync((d) => nodePath.join(d, "objects"), hubBDir)),
+            MetadataStoreSqlite(sync((d) => nodePath.join(d, "meta.db"), hubBDir))
+          )
+        )
+      )
+
+      const localHub = do {
+        provide hubBLayer {
+          const peer = makePiperHttpPeer(cloud.url)
+          Piper.syncFromPeer({ actor: "will", peer, repoId: "smithersai/demo", ref: "main" })
+          Piper.syncFromPeer({ actor: "will", peer, repoId: "smithersai/zmux", ref: "main" })
+
+          const storeSfs1 = try(
+            async (u) => {
+              const r = await fetch(`${u}/v1/stores/pnpm/latest/tree.sfs1`)
+              return new Uint8Array(await r.arrayBuffer())
+            },
+            (cause) => new SfsProtocolError({ operation: "e2e.fetchStore", message: String(cause), cause }),
+            cloud.url
+          )
+          const storeEntries = sync((b) => decodeSfs1Manifest(b), storeSfs1)
+          for (const entry of storeEntries) {
+            if (entry.kind === "file") {
+              const blob = peer.getBlob("will", entry.sha256)
+              Piper.putBlob(blob, entry.sha256)
+            }
+          }
+          Piper.registerPackageStore({
+            manager: "pnpm",
+            key: "e2e_v1",
+            os: "darwin",
+            arch: "arm64",
+            lockfileHash: "e2e_lock",
+            entries: storeEntries
+          })
+          Piper.createSandbox({
+            actor: "will",
+            sandboxId: "sbx_will",
+            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
+          })
+          Piper.createSandbox({
+            actor: "guest",
+            sandboxId: "sbx_guest_ro",
+            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
+          })
+          startNodePiperServer(0)
+        }
+      }
+
+      try {
+        // 3. Launch real Zig `sfsd` #1 for maintainer `will` pointed at Local Hub
+        const cache1 = sync((d) => nodePath.join(d, "cache-1"), tmpDir)
+        const sfsd1 = try(
+          async (u, c) => spawnSfsd({ hubUrl: u, actor: "will", sandboxId: "sbx_will", cacheDir: c }),
+          (cause) => new SfsProtocolError({ operation: "e2e.spawn1", message: String(cause), cause }),
+          localHub.url,
+          cache1
+        )
+
+        try {
+          // 4. Talk real TCP NFSv3/MOUNTv3 to `sfsd` #1!
+          const nfsResult = try(
+            async (port) => {
+              const nfs = await LiveNfsClient.connect(port)
+              try {
+                const rootFh = await nfs.mountRoot()
+                const rootEntries = await nfs.readdir(rootFh)
+
+                const orgFh = (await nfs.lookup(rootFh, "smithersai")).fh
+                const demoFh = (await nfs.lookup(orgFh, "demo")).fh
+                const srcFh = (await nfs.lookup(demoFh, "src")).fh
+                const appFh = (await nfs.lookup(srcFh, "app.ts")).fh
+                const appRead = await nfs.read(appFh)
+
+                // Cross-repo lazy automount of zmux with ZERO clone!
+                const zmuxFh = (await nfs.lookup(orgFh, "zmux")).fh
+                const readmeFh = (await nfs.lookup(zmuxFh, "README.md")).fh
+                const zmuxRead = await nfs.read(readmeFh)
+
+                // Lazy read of Smithers pnpm store mounted at /s/.stores/pnpm!
+                const storesFh = (await nfs.lookup(rootFh, ".stores")).fh
+                const pnpmStoreFh = (await nfs.lookup(storesFh, "pnpm")).fh
+                const storeTop = await nfs.readdir(pnpmStoreFh)
+
+                // Copy-on-Write edit of src/app.ts + scratch file in node_modules (excluded from dirty!)
+                const writeStatus = await nfs.write(appFh, 0n, "export const version = 2\n")
+                const nmFh = (await nfs.mkdir(demoFh, "node_modules")).fh
+                const nmFileFh = (await nfs.create(nmFh, "ephemeral.js")).fh
+                await nfs.write(nmFileFh, 0n, "module.exports = 'scratch'")
+
+                return {
+                  rootEntries,
+                  appText: appRead.data.toString("utf8"),
+                  zmuxText: zmuxRead.data.toString("utf8"),
+                  storeTop,
+                  writeStatus
+                }
+              } finally {
+                nfs.close()
+              }
+            },
+            (cause) => new SfsProtocolError({ operation: "e2e.nfs1", message: String(cause), cause }),
+            sfsd1.nfsPort
+          )
+
+          expect(nfsResult.rootEntries).toContain(".stores")
+          expect(nfsResult.rootEntries).toContain("smithersai")
+          expect(nfsResult.appText).toBe("export const version = 1\n")
+          expect(nfsResult.zmuxText).toBe("# zmux virtual monorepo test\n")
+          expect(nfsResult.storeTop.length).toBeGreaterThan(0)
+          expect(nfsResult.writeStatus).toBe(0)
+
+          // 5. Verify via @smithers/sfs Effect SDK: ZERO cloning (only touched blobs fetched!),
+          //    O(dirty) status sees ONLY src/app.ts (NOT node_modules/ephemeral.js!), and flush!
+          const ctlLayer = SfsControlHttp(sfsd1.ctlUrl)
+          provide ctlLayer {
+            const stats = SfsControl.stats()
+            expect(stats.mountedRepos).toBe(2)
+            expect(stats.cacheMisses).toBe(2) // ONLY app.ts + zmux/README.md (untouched.ts NEVER fetched!)
+
+            const st = SfsControl.status("smithersai/demo")
+            expect(st.dirty.map((d) => d.path)).toEqual(["src/app.ts"])
+
+            const fsm = sync(
+              (bin, url) =>
+                nodeChild.execFileSync(bin, ["fsmonitor", "--ctl", url, "smithersai/demo", "2", "0"], { encoding: "utf8" }),
+              SFS_BIN,
+              sfsd1.ctlUrl
+            )
+            expect(fsm).toContain("src/app.ts\0")
+
+            const flushed = SfsControl.flush()
+            expect(flushed.flushed).toBe(1)
+          }
+        } finally {
+          try(async (s) => s.stop(), () => undefined, sfsd1)
+        }
+
+        // 6. Simulate Cloudflare Container SLEEP / EVICTION: fresh container & fresh cache!
+        const cache2 = sync((d) => nodePath.join(d, "cache-2-fresh-container"), tmpDir)
+        const sfsd2 = try(
+          async (u, c) => spawnSfsd({ hubUrl: u, actor: "will", sandboxId: "sbx_will", cacheDir: c }),
+          (cause) => new SfsProtocolError({ operation: "e2e.spawn2", message: String(cause), cause }),
+          localHub.url,
+          cache2
+        )
+        try {
+          expect(sfsd2.hydratedOverlayEntries).toBe(1)
+          const afterWake = try(
+            async (port) => {
+              const nfs = await LiveNfsClient.connect(port)
+              try {
+                const rootFh = await nfs.mountRoot()
+                const orgFh = (await nfs.lookup(rootFh, "smithersai")).fh
+                const demoFh = (await nfs.lookup(orgFh, "demo")).fh
+                const srcFh = (await nfs.lookup(demoFh, "src")).fh
+                const appFh = (await nfs.lookup(srcFh, "app.ts")).fh
+                return (await nfs.read(appFh)).data.toString("utf8")
+              } finally {
+                nfs.close()
+              }
+            },
+            (cause) => new SfsProtocolError({ operation: "e2e.nfs2", message: String(cause), cause }),
+            sfsd2.nfsPort
+          )
+          expect(afterWake).toBe("export const version = 2\n")
+
+          // Commit straight from `sfsd` -> Layer 1 Hub!
+          const ctl2 = SfsControlHttp(sfsd2.ctlUrl)
+          provide ctl2 {
+            const committed = SfsControl.commit("smithersai/demo", "feat: bump version to 2")
+            expect(committed.commitId.length).toBe(40)
+            const cleanStatus = SfsControl.status("smithersai/demo")
+            expect(cleanStatus.dirty.length).toBe(0)
+          }
+        } finally {
+          try(async (s) => s.stop(), () => undefined, sfsd2)
+        }
+
+        // 7. Verify Non-Maintainer ACL enforcement at NFSv3 boundary (`NFS3ERR_ACCES` = 13 on `main`!)
+        const cacheGuest = sync((d) => nodePath.join(d, "cache-guest"), tmpDir)
+        const sfsdGuest = try(
+          async (u, c) => spawnSfsd({ hubUrl: u, actor: "guest", sandboxId: "sbx_guest_ro", cacheDir: c }),
+          (cause) => new SfsProtocolError({ operation: "e2e.spawnGuest", message: String(cause), cause }),
+          localHub.url,
+          cacheGuest
+        )
+        try {
+          const guestWriteStatus = try(
+            async (port) => {
+              const nfs = await LiveNfsClient.connect(port)
+              try {
+                const rootFh = await nfs.mountRoot()
+                const orgFh = (await nfs.lookup(rootFh, "smithersai")).fh
+                const demoFh = (await nfs.lookup(orgFh, "demo")).fh
+                const srcFh = (await nfs.lookup(demoFh, "src")).fh
+                const appFh = (await nfs.lookup(srcFh, "app.ts")).fh
+                return await nfs.write(appFh, 0n, "unauthorized")
+              } finally {
+                nfs.close()
+              }
+            },
+            (cause) => new SfsProtocolError({ operation: "e2e.nfsGuest", message: String(cause), cause }),
+            sfsdGuest.nfsPort
+          )
+          expect(guestWriteStatus).toBe(13) // NFS3ERR_ACCES!
+        } finally {
+          try(async (s) => s.stop(), () => undefined, sfsdGuest)
+        }
+
+        // 8. Verify real colocated `jj` + `git` + real offline `pnpm install --offline` from the ingested store!
+        const vcsWorkDir = sync((d) => nodePath.join(d, "colocated-vcs-e2e"), tmpDir)
+        const vcsCheck = sync((workDir, baseTmp, sfsBin) => {
+          nodeFs.mkdirSync(workDir, { recursive: true })
+          nodeChild.execFileSync("jj", ["--no-pager", "git", "init", "--colocate"], { cwd: workDir, stdio: "pipe" })
+          nodeFs.writeFileSync(nodePath.join(workDir, "index.ts"), "export const ok = true\n")
+          const jjSt = nodeChild.execFileSync("jj", ["--no-pager", "status"], { cwd: workDir, encoding: "utf8" })
+          const gitSt = nodeChild.execFileSync("git", ["status", "--short"], { cwd: workDir, encoding: "utf8" })
+
+          const offlineApp = nodePath.join(baseTmp, "offline-link-test")
+          nodeFs.mkdirSync(offlineApp, { recursive: true })
+          nodeFs.copyFileSync(nodePath.join(baseTmp, "pnpm-seed/app/package.json"), nodePath.join(offlineApp, "package.json"))
+          nodeFs.copyFileSync(nodePath.join(baseTmp, "pnpm-seed/app/pnpm-lock.yaml"), nodePath.join(offlineApp, "pnpm-lock.yaml"))
+          nodeChild.execFileSync(
+            "pnpm",
+            ["install", "--offline", "--store-dir", nodePath.join(baseTmp, "real-pnpm-store")],
+            { cwd: offlineApp, stdio: "pipe" }
+          )
+          const resolved = nodeChild.execFileSync("node", ["-e", "console.log(require('dep-hello').msg)"], {
+            cwd: offlineApp,
+            encoding: "utf8"
+          }).trim()
+          return { jjSt, gitSt, resolved, sfsExists: nodeFs.existsSync(sfsBin) }
+        }, vcsWorkDir, tmpDir, SFS_BIN)
+
+        expect(vcsCheck.jjSt).toContain("index.ts")
+        expect(vcsCheck.gitSt).toContain("index.ts")
+        expect(vcsCheck.resolved).toBe("from-pnpm-store")
+        expect(vcsCheck.sfsExists).toBe(true)
+      } finally {
+        try(async (h) => h.close(), () => undefined, localHub)
+        try(async (h) => h.close(), () => undefined, cloud)
+      }
+    } finally {
+      sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)
+    }
+  })
+})

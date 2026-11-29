@@ -1,0 +1,51 @@
+{
+  "name": "@smithers/sfs",
+  "version": "0.1.0",
+  "description": "Idiomatic Effect v4 & VibeLang SDK for sfs/sfsd (virtual monorepo daemon, NFSv3/FUSE3 control plane, and browser WASM core)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js"
+    },
+    "./Errors": {
+      "types": "./dist/esm/Errors.d.ts",
+      "import": "./dist/esm/Errors.js"
+    },
+    "./Client": {
+      "types": "./dist/esm/Client.d.ts",
+      "import": "./dist/esm/Client.js"
+    },
+    "./Wasm": {
+      "types": "./dist/esm/Wasm.d.ts",
+      "import": "./dist/esm/Wasm.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && vibelang -p tsconfig.json",
+    "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "vibelang-runtime": "0.0.3"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.0.5",
+    "@types/node": "26.4.1",
+    "effect": "4.0.5",
+    "typescript": "5.9.3",
+    "vibelang": "0.0.3",
+    "vibelang-vite": "0.0.3",
+    "vitest": "5.0.0"
+  }
+}

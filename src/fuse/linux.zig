@@ -1,0 +1,610 @@
+//! Pure Zig Linux `/dev/fuse` Kernel ABI (FUSE protocol v7.23+).
+//!
+//! Talks directly to the Linux kernel `/dev/fuse` character device with ZERO
+//! `libfuse3.so` C dependency — cross-compiles cleanly from macOS to static
+//! `x86_64-linux-musl` and `aarch64-linux-musl` binaries for Cloudflare Containers
+//! and bare-metal Linux hosts (`nyc-01`, `nyc-02`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+const posix = std.posix;
+const core = @import("sfs_core");
+
+const vfs_mod = core.vfs;
+const manifest_mod = core.manifest;
+const overlay_mod = core.overlay;
+
+pub const FUSE_KERNEL_VERSION: u32 = 7;
+pub const FUSE_KERNEL_MINOR_VERSION: u32 = 23;
+
+pub const Opcode = enum(u32) {
+    lookup = 1,
+    forget = 2,
+    getattr = 3,
+    setattr = 4,
+    readlink = 5,
+    symlink = 6,
+    mkdir = 9,
+    unlink = 10,
+    rmdir = 11,
+    rename = 12,
+    open = 14,
+    read = 15,
+    write = 16,
+    statfs = 17,
+    release = 18,
+    fsync = 20,
+    flush = 25,
+    init = 26,
+    opendir = 27,
+    readdir = 28,
+    releasedir = 29,
+    access = 34,
+    create = 35,
+    destroy = 38,
+    _,
+};
+
+pub const FuseInHeader = extern struct {
+    len: u32,
+    opcode: u32,
+    unique: u64,
+    nodeid: u64,
+    uid: u32,
+    gid: u32,
+    pid: u32,
+    padding: u32,
+};
+
+pub const FuseOutHeader = extern struct {
+    len: u32,
+    err: i32,
+    unique: u64,
+};
+
+pub const FuseAttr = extern struct {
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    atime: u64,
+    mtime: u64,
+    ctime: u64,
+    atimensec: u32,
+    mtimensec: u32,
+    ctimensec: u32,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    rdev: u32,
+    blksize: u32,
+    padding: u32,
+};
+
+pub const FuseAttrOut = extern struct {
+    attr_valid: u64,
+    attr_valid_nsec: u32,
+    dummy: u32,
+    attr: FuseAttr,
+};
+
+pub const FuseEntryOut = extern struct {
+    nodeid: u64,
+    generation: u64,
+    entry_valid: u64,
+    attr_valid: u64,
+    entry_valid_nsec: u32,
+    attr_valid_nsec: u32,
+    attr: FuseAttr,
+};
+
+pub const FuseInitOut = extern struct {
+    major: u32,
+    minor: u32,
+    max_readahead: u32,
+    flags: u32,
+    max_background: u16,
+    congestion_threshold: u16,
+    max_write: u32,
+    time_gran: u32,
+    unused: [9]u32,
+};
+
+pub const FuseOpenOut = extern struct {
+    fh: u64,
+    open_flags: u32,
+    padding: u32,
+};
+
+pub const FuseReadIn = extern struct {
+    fh: u64,
+    offset: u64,
+    size: u32,
+    read_flags: u32,
+    lock_owner: u64,
+    flags: u32,
+    padding: u32,
+};
+
+pub const FuseWriteIn = extern struct {
+    fh: u64,
+    offset: u64,
+    size: u32,
+    write_flags: u32,
+    lock_owner: u64,
+    flags: u32,
+    padding: u32,
+};
+
+pub const FuseWriteOut = extern struct {
+    size: u32,
+    padding: u32,
+};
+
+pub const FuseCreateIn = extern struct {
+    flags: u32,
+    mode: u32,
+    umask: u32,
+    padding: u32,
+};
+
+pub const FuseMkdirIn = extern struct {
+    mode: u32,
+    umask: u32,
+};
+
+pub const FuseSetattrIn = extern struct {
+    valid: u32,
+    padding: u32,
+    fh: u64,
+    size: u64,
+    lock_owner: u64,
+    atime: u64,
+    mtime: u64,
+    ctime: u64,
+    atimensec: u32,
+    mtimensec: u32,
+    ctimensec: u32,
+    mode: u32,
+    unused4: u32,
+    uid: u32,
+    gid: u32,
+    unused5: u32,
+};
+
+pub const FuseRenameIn = extern struct {
+    newdir: u64,
+};
+
+pub const FuseDirent = extern struct {
+    ino: u64,
+    off: u64,
+    namelen: u32,
+    type: u32,
+};
+
+pub const FuseKstatfs = extern struct {
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    bsize: u32,
+    namelen: u32,
+    frsize: u32,
+    padding: u32,
+    spare: [6]u32,
+};
+
+fn fsErrToErrno(err: overlay_mod.FsError) i32 {
+    return switch (err) {
+        error.NotFound => -2, // ENOENT
+        error.AccessDenied => -13, // EACCES
+        error.AlreadyExists => -17, // EEXIST
+        error.NotDir => -20, // ENOTDIR
+        error.IsDir => -21, // EISDIR
+        error.InvalidPath => -22, // EINVAL
+        error.DirNotEmpty => -39, // ENOTEMPTY
+        error.BlobUnavailable, error.OutOfMemory => -5, // EIO
+    };
+}
+
+fn toFuseAttr(ino: u64, attr: overlay_mod.Attr) FuseAttr {
+    return .{
+        .ino = ino,
+        .size = attr.size,
+        .blocks = (attr.size + 511) / 512,
+        .atime = 1_760_000_000,
+        .mtime = 1_760_000_000,
+        .ctime = 1_760_000_000,
+        .atimensec = 0,
+        .mtimensec = 0,
+        .ctimensec = 0,
+        .mode = attr.mode,
+        .nlink = if (attr.kind == .dir) 2 else 1,
+        .uid = 0,
+        .gid = 0,
+        .rdev = 0,
+        .blksize = 4096,
+        .padding = 0,
+    };
+}
+
+fn replyBytes(allocator: std.mem.Allocator, unique: u64, errno_neg: i32, body: []const u8) ![]u8 {
+    const total = @sizeOf(FuseOutHeader) + body.len;
+    const out = try allocator.alloc(u8, total);
+    const hdr = FuseOutHeader{
+        .len = @intCast(total),
+        .err = errno_neg,
+        .unique = unique,
+    };
+    @memcpy(out[0..@sizeOf(FuseOutHeader)], std.mem.asBytes(&hdr));
+    if (body.len > 0) @memcpy(out[@sizeOf(FuseOutHeader)..], body);
+    return out;
+}
+
+fn joinChild(allocator: std.mem.Allocator, parent: []const u8, name: []const u8) ![]u8 {
+    if (parent.len == 0) return allocator.dupe(u8, name);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent, name });
+}
+
+fn trimCString(slice: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, slice, 0)) |z| return slice[0..z];
+    return slice;
+}
+
+/// Pure Linux FUSE packet dispatcher (portable & unit-testable on macOS and Linux).
+pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packet: []const u8) !?[]u8 {
+    if (packet.len < @sizeOf(FuseInHeader)) return error.Truncated;
+    const hdr = std.mem.bytesToValue(FuseInHeader, packet[0..@sizeOf(FuseInHeader)]);
+    const payload = packet[@sizeOf(FuseInHeader)..];
+    const op: Opcode = @fromBackingInt(@intCast(hdr.opcode));
+
+    switch (op) {
+        .forget => return null, // FUSE_FORGET expects no reply
+        .init => {
+            const out = FuseInitOut{
+                .major = FUSE_KERNEL_VERSION,
+                .minor = FUSE_KERNEL_MINOR_VERSION,
+                .max_readahead = 131072,
+                .flags = 0,
+                .max_background = 16,
+                .congestion_threshold = 12,
+                .max_write = 131072,
+                .time_gran = 1,
+                .unused = @splat(0),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .getattr => {
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const out = FuseAttrOut{
+                .attr_valid = 1,
+                .attr_valid_nsec = 0,
+                .dummy = 0,
+                .attr = toFuseAttr(hdr.nodeid, attr),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .setattr => {
+            if (payload.len < @sizeOf(FuseSetattrIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseSetattrIn, payload[0..@sizeOf(FuseSetattrIn)]);
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            if ((arg.valid & (1 << 3)) != 0) { // FATTR_SIZE
+                vfs.truncate(path, arg.size) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            }
+            if ((arg.valid & (1 << 0)) != 0) { // FATTR_MODE
+                vfs.chmod(path, arg.mode) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            }
+            const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const out = FuseAttrOut{ .attr_valid = 1, .attr_valid_nsec = 0, .dummy = 0, .attr = toFuseAttr(hdr.nodeid, attr) };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .lookup => {
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const name = trimCString(payload);
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            const attr = vfs.getattr(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const child_ino = try vfs.internInode(child_path);
+            const out = FuseEntryOut{
+                .nodeid = child_ino,
+                .generation = 1,
+                .entry_valid = 1,
+                .attr_valid = 1,
+                .entry_valid_nsec = 0,
+                .attr_valid_nsec = 0,
+                .attr = toFuseAttr(child_ino, attr),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .readlink => {
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const target = vfs.readLink(allocator, path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            defer allocator.free(target);
+            return try replyBytes(allocator, hdr.unique, 0, target);
+        },
+        .open, .opendir => {
+            const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = 0, .padding = 0 };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .release, .releasedir, .flush, .fsync, .access, .destroy => {
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .read => {
+            if (payload.len < @sizeOf(FuseReadIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseReadIn, payload[0..@sizeOf(FuseReadIn)]);
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const data = vfs.readFile(allocator, path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            defer allocator.free(data);
+            const start: usize = @min(@as(usize, @intCast(arg.offset)), data.len);
+            const end: usize = @min(start + arg.size, data.len);
+            return try replyBytes(allocator, hdr.unique, 0, data[start..end]);
+        },
+        .write => {
+            if (payload.len < @sizeOf(FuseWriteIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseWriteIn, payload[0..@sizeOf(FuseWriteIn)]);
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const data_start = @sizeOf(FuseWriteIn);
+            const data_end = @min(data_start + arg.size, payload.len);
+            const n = vfs.writeAt(path, arg.offset, payload[data_start..data_end]) catch |e|
+                return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const out = FuseWriteOut{ .size = @intCast(n), .padding = 0 };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .create => {
+            if (payload.len < @sizeOf(FuseCreateIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseCreateIn, payload[0..@sizeOf(FuseCreateIn)]);
+            const name = trimCString(payload[@sizeOf(FuseCreateIn)..]);
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            vfs.createFile(child_path, arg.mode, "") catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const child_ino = try vfs.internInode(child_path);
+            const attr = vfs.getattr(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const entry_out = FuseEntryOut{
+                .nodeid = child_ino,
+                .generation = 1,
+                .entry_valid = 1,
+                .attr_valid = 1,
+                .entry_valid_nsec = 0,
+                .attr_valid_nsec = 0,
+                .attr = toFuseAttr(child_ino, attr),
+            };
+            const open_out = FuseOpenOut{ .fh = child_ino, .open_flags = 0, .padding = 0 };
+            var combined: [@sizeOf(FuseEntryOut) + @sizeOf(FuseOpenOut)]u8 = undefined;
+            @memcpy(combined[0..@sizeOf(FuseEntryOut)], std.mem.asBytes(&entry_out));
+            @memcpy(combined[@sizeOf(FuseEntryOut)..], std.mem.asBytes(&open_out));
+            return try replyBytes(allocator, hdr.unique, 0, &combined);
+        },
+        .mkdir => {
+            if (payload.len < @sizeOf(FuseMkdirIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseMkdirIn, payload[0..@sizeOf(FuseMkdirIn)]);
+            const name = trimCString(payload[@sizeOf(FuseMkdirIn)..]);
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            vfs.mkdir(child_path, arg.mode) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const child_ino = try vfs.internInode(child_path);
+            const attr = vfs.getattr(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const entry_out = FuseEntryOut{
+                .nodeid = child_ino,
+                .generation = 1,
+                .entry_valid = 1,
+                .attr_valid = 1,
+                .entry_valid_nsec = 0,
+                .attr_valid_nsec = 0,
+                .attr = toFuseAttr(child_ino, attr),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&entry_out));
+        },
+        .symlink => {
+            const z = std.mem.indexOfScalar(u8, payload, 0) orelse return try replyBytes(allocator, hdr.unique, -22, "");
+            const name = payload[0..z];
+            const target = trimCString(payload[z + 1 ..]);
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            vfs.symlink(child_path, target) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const child_ino = try vfs.internInode(child_path);
+            const attr = vfs.getattr(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            const entry_out = FuseEntryOut{
+                .nodeid = child_ino,
+                .generation = 1,
+                .entry_valid = 1,
+                .attr_valid = 1,
+                .entry_valid_nsec = 0,
+                .attr_valid_nsec = 0,
+                .attr = toFuseAttr(child_ino, attr),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&entry_out));
+        },
+        .unlink => {
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const name = trimCString(payload);
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            vfs.unlink(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .rmdir => {
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const name = trimCString(payload);
+            const child_path = try joinChild(allocator, dir_path, name);
+            defer allocator.free(child_path);
+            vfs.rmdir(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .rename => {
+            if (payload.len < @sizeOf(FuseRenameIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseRenameIn, payload[0..@sizeOf(FuseRenameIn)]);
+            const names = payload[@sizeOf(FuseRenameIn)..];
+            const z = std.mem.indexOfScalar(u8, names, 0) orelse return try replyBytes(allocator, hdr.unique, -22, "");
+            const old_name = names[0..z];
+            const new_name = trimCString(names[z + 1 ..]);
+            const old_dir = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const new_dir = vfs.pathForInode(arg.newdir) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const old_path = try joinChild(allocator, old_dir, old_name);
+            defer allocator.free(old_path);
+            const new_path = try joinChild(allocator, new_dir, new_name);
+            defer allocator.free(new_path);
+            vfs.rename(old_path, new_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .readdir => {
+            if (payload.len < @sizeOf(FuseReadIn)) return try replyBytes(allocator, hdr.unique, -22, "");
+            const arg = std.mem.bytesToValue(FuseReadIn, payload[0..@sizeOf(FuseReadIn)]);
+            const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const entries = vfs.readdir(allocator, dir_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            defer {
+                for (entries) |e| allocator.free(e.name);
+                allocator.free(entries);
+            }
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer buf.deinit(allocator);
+            const start: usize = @intCast(arg.offset);
+            for (entries, 0..) |e, idx| {
+                if (idx < start) continue;
+                const child_path = try joinChild(allocator, dir_path, e.name);
+                defer allocator.free(child_path);
+                const child_ino = try vfs.internInode(child_path);
+                const rec_len = (@sizeOf(FuseDirent) + e.name.len + 7) & ~@as(usize, 7);
+                if (buf.items.len + rec_len > arg.size) break;
+                const de = FuseDirent{
+                    .ino = child_ino,
+                    .off = @intCast(idx + 1),
+                    .namelen = @intCast(e.name.len),
+                    .type = switch (e.kind) {
+                        .file => 8, // DT_REG
+                        .dir => 4, // DT_DIR
+                        .symlink => 10, // DT_LNK
+                    },
+                };
+                try buf.appendSlice(allocator, std.mem.asBytes(&de));
+                try buf.appendSlice(allocator, e.name);
+                const pad = rec_len - (@sizeOf(FuseDirent) + e.name.len);
+                for (0..pad) |_| try buf.append(allocator, 0);
+            }
+            return try replyBytes(allocator, hdr.unique, 0, buf.items);
+        },
+        .statfs => {
+            const st = FuseKstatfs{
+                .blocks = 25_000_000,
+                .bfree = 24_000_000,
+                .bavail = 24_000_000,
+                .files = 1_000_000,
+                .ffree = 900_000,
+                .bsize = 4096,
+                .namelen = 255,
+                .frsize = 4096,
+                .padding = 0,
+                .spare = @splat(0),
+            };
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&st));
+        },
+        else => return try replyBytes(allocator, hdr.unique, -38, ""), // ENOSYS
+    }
+}
+
+/// Linux runtime loop reading raw FUSE packets from an already-mounted `/dev/fuse` fd.
+pub fn serveDevFuseFd(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, fuse_fd: posix.fd_t) void {
+    if (builtin.os.tag != .linux) return;
+    var buf: [256 * 1024]u8 = undefined;
+    while (true) {
+        const n = c.read(fuse_fd, &buf, buf.len);
+        if (n <= 0) break;
+        const maybe_reply = dispatchFusePacket(allocator, vfs, buf[0..@intCast(n)]) catch continue;
+        if (maybe_reply) |reply| {
+            defer allocator.free(reply);
+            _ = c.write(fuse_fd, reply.ptr, reply.len);
+        }
+    }
+}
+
+test "Linux FUSE kernel ABI dispatch (FUSE_INIT -> LOOKUP -> READ -> CREATE -> WRITE -> READ)" {
+    const alloc = std.testing.allocator;
+    const Dummy = struct {
+        fn readBlob(_: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            return a.dupe(u8, "fuse-hello");
+        }
+        fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            const sha = overlay_mod.computeSha256("fuse-hello");
+            const entries = [_]manifest_mod.Entry{
+                .{ .kind = .file, .mode = 0o100644, .size = 10, .sha256 = sha, .path = "f.txt", .target = "" },
+            };
+            const enc = manifest_mod.encode(a, &entries) catch return error.OutOfMemory;
+            defer a.free(enc);
+            return .{
+                .manifest = manifest_mod.Manifest.decode(a, enc) catch return error.OutOfMemory,
+                .base_commit_id = a.dupe(u8, "abc") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var d: u8 = 0;
+    var vfs = try vfs_mod.Vfs.init(
+        alloc,
+        .{ .ctx = &d, .readFn = Dummy.readBlob },
+        .{ .ctx = &d, .loadRepoFn = Dummy.loadRepo, .loadStoreFn = Dummy.loadStore },
+    );
+    defer vfs.deinit();
+
+    // FUSE_INIT
+    const init_hdr = FuseInHeader{ .len = @sizeOf(FuseInHeader), .opcode = @backingInt(Opcode.init), .unique = 1, .nodeid = 0, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+    const init_rep = (try dispatchFusePacket(alloc, &vfs, std.mem.asBytes(&init_hdr))).?;
+    defer alloc.free(init_rep);
+    const out_hdr = std.mem.bytesToValue(FuseOutHeader, init_rep[0..@sizeOf(FuseOutHeader)]);
+    try std.testing.expectEqual(@as(i32, 0), out_hdr.err);
+
+    // LOOKUP "org" -> "repo" -> "f.txt"
+    const ino_org = blk: {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 4, .opcode = @backingInt(Opcode.lookup), .unique = 2, .nodeid = 1, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, "org\x00");
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        const entry = std.mem.bytesToValue(FuseEntryOut, rep[@sizeOf(FuseOutHeader)..][0..@sizeOf(FuseEntryOut)]);
+        break :blk entry.nodeid;
+    };
+    const ino_repo = blk: {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 5, .opcode = @backingInt(Opcode.lookup), .unique = 3, .nodeid = ino_org, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, "repo\x00");
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        const entry = std.mem.bytesToValue(FuseEntryOut, rep[@sizeOf(FuseOutHeader)..][0..@sizeOf(FuseEntryOut)]);
+        break :blk entry.nodeid;
+    };
+    const ino_file = blk: {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 6, .opcode = @backingInt(Opcode.lookup), .unique = 4, .nodeid = ino_repo, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, "f.txt\x00");
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        const entry = std.mem.bytesToValue(FuseEntryOut, rep[@sizeOf(FuseOutHeader)..][0..@sizeOf(FuseEntryOut)]);
+        break :blk entry.nodeid;
+    };
+
+    // READ f.txt
+    var rreq: std.ArrayListUnmanaged(u8) = .empty;
+    defer rreq.deinit(alloc);
+    const rh = FuseInHeader{ .len = @sizeOf(FuseInHeader) + @sizeOf(FuseReadIn), .opcode = @backingInt(Opcode.read), .unique = 5, .nodeid = ino_file, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+    const rarg = FuseReadIn{ .fh = ino_file, .offset = 0, .size = 64, .read_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 };
+    try rreq.appendSlice(alloc, std.mem.asBytes(&rh));
+    try rreq.appendSlice(alloc, std.mem.asBytes(&rarg));
+    const rrep = (try dispatchFusePacket(alloc, &vfs, rreq.items)).?;
+    defer alloc.free(rrep);
+    try std.testing.expectEqualStrings("fuse-hello", rrep[@sizeOf(FuseOutHeader)..]);
+}

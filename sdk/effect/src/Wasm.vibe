@@ -1,0 +1,47 @@
+/**
+ * Browser & Node WASM wrapper for `sfs_core.wasm` (validates & inspects SFS1 manifests
+ * inside browser tabs / OPFS virtual trees without FUSE or NFS).
+ */
+import { SfsProtocolError } from "./Errors.vibe"
+
+export interface SfsWasmInstance {
+  manifestEntryCount(manifestBytes: Uint8Array): number!SfsProtocolError
+}
+
+export function loadSfsWasm(wasmBytes: Uint8Array): SfsWasmInstance!SfsProtocolError {
+  const exports = try(
+    async (bytes) => {
+      const instantiated = await WebAssembly.instantiate(new Uint8Array(bytes), {})
+      return instantiated.instance.exports as {
+        memory: WebAssembly.Memory
+        sfs_alloc(len: number): number
+        sfs_free(ptr: number, len: number): void
+        sfs_manifest_count(ptr: number, len: number): number
+      }
+    },
+    (cause) => new SfsProtocolError({ operation: "wasm.instantiate", message: String(cause), cause }),
+    wasmBytes
+  )
+
+  return {
+    manifestEntryCount(manifestBytes) {
+      return try(
+        (ex, buf) => {
+          const ptr = ex.sfs_alloc(buf.byteLength)
+          if (ptr === 0) throw new Error("wasm allocation failed")
+          try {
+            new Uint8Array(ex.memory.buffer, ptr, buf.byteLength).set(buf)
+            const count = ex.sfs_manifest_count(ptr, buf.byteLength)
+            if (count < 0) throw new Error("invalid SFS1 manifest")
+            return count
+          } finally {
+            ex.sfs_free(ptr, buf.byteLength)
+          }
+        },
+        (cause) => new SfsProtocolError({ operation: "wasm.manifestEntryCount", message: String(cause), cause }),
+        exports,
+        manifestBytes
+      )
+    }
+  }
+}

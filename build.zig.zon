@@ -1,0 +1,14 @@
+.{
+    .name = .sfs,
+    .version = "0.1.0",
+    .fingerprint = 0x535de3bc4f9c932d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "sdk",
+        "README.md",
+    },
+}
