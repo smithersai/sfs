@@ -145,9 +145,128 @@ test "Overlay handles disk spill lifecycle, symlinks, rename cycles, dir-replace
     try ov.createFile("node_modules/a.js", 0o644, "ok");
 
     // advanceBase clears tracked dirty entries while keeping scratch entries
-    ov.advanceBase(manifest_mod.Manifest.initEmpty(alloc), true);
+    try ov.advanceBase(manifest_mod.Manifest.initEmpty(alloc), true);
     try std.testing.expectError(error.NotFound, ov.getattr("big.bin"));
     const nm = try ov.readFile(alloc, "node_modules/a.js");
     defer alloc.free(nm);
     try std.testing.expectEqualStrings("ok", nm);
+}
+
+test "Atomic rename preserves dst on Hub outage, RENAME_NOREPLACE/EXCHANGE, zero-byte write, spill corruption, and WAL2 atomicity" {
+    const alloc = std.testing.allocator;
+
+    const FaultyBlob = struct {
+        fail_reads: bool = false,
+        fn read(ctx: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_reads) return error.BlobUnavailable;
+            return a.dupe(u8, "lower-src-bytes");
+        }
+    };
+    var fb = FaultyBlob{ .fail_reads = true };
+    const sha_src = overlay_mod.computeSha256("lower-src-bytes");
+    const entries = [_]manifest_mod.Entry{
+        .{ .kind = .file, .mode = 0o100644, .size = 15, .sha256 = sha_src, .path = "src.txt", .target = "" },
+    };
+    const enc = try manifest_mod.encode(alloc, &entries);
+    defer alloc.free(enc);
+
+    var ov = overlay_mod.RepoOverlay.init(alloc, try manifest_mod.Manifest.decode(alloc, enc), true, .{
+        .ctx = &fb,
+        .readFn = FaultyBlob.read,
+    });
+    defer ov.deinit();
+
+    // 1. Atomic rename: if reading lower `src.txt` fails (Hub outage), `dst.txt` MUST remain untouched!
+    try ov.createFile("dst.txt", 0o644, "precious-dst");
+    try std.testing.expectError(error.BlobUnavailable, ov.rename("src.txt", "dst.txt"));
+    const dst_still = try ov.readFile(alloc, "dst.txt");
+    defer alloc.free(dst_still);
+    try std.testing.expectEqualStrings("precious-dst", dst_still);
+
+    // 2. RENAME_NOREPLACE rejects existing dst; RENAME_EXCHANGE swaps atomically; unknown flag rejected
+    fb.fail_reads = false;
+    try std.testing.expectError(error.AlreadyExists, ov.renameWithFlags("src.txt", "dst.txt", overlay_mod.RENAME_NOREPLACE));
+    try std.testing.expectError(error.InvalidArgument, ov.renameWithFlags("src.txt", "dst.txt", 99));
+    try ov.renameWithFlags("src.txt", "dst.txt", overlay_mod.RENAME_EXCHANGE);
+    const after_src = try ov.readFile(alloc, "src.txt");
+    defer alloc.free(after_src);
+    const after_dst = try ov.readFile(alloc, "dst.txt");
+    defer alloc.free(after_dst);
+    try std.testing.expectEqualStrings("precious-dst", after_src);
+    try std.testing.expectEqualStrings("lower-src-bytes", after_dst);
+
+    // 3. Zero-byte write past EOF MUST NOT extend file size!
+    const sz_before = (try ov.getattr("src.txt")).size;
+    try std.testing.expectEqual(@as(usize, 0), try ov.writeAt("src.txt", 1024, ""));
+    try std.testing.expectEqual(sz_before, (try ov.getattr("src.txt")).size);
+
+    // 4. WAL2 checksum verification & atomic replay: corrupting 1 byte leaves target overlay untouched!
+    const wal = try ov.encodeWal(alloc);
+    defer alloc.free(wal);
+    var corrupt = try alloc.dupe(u8, wal);
+    defer alloc.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xff; // flip 1 bit in trailing SHA-256 checksum
+    var rec = overlay_mod.RepoOverlay.init(alloc, try manifest_mod.Manifest.decode(alloc, enc), true, .{
+        .ctx = &fb,
+        .readFn = FaultyBlob.read,
+    });
+    defer rec.deinit();
+    try std.testing.expectError(error.CorruptData, rec.replayWal(corrupt));
+    // Verify trailing bytes also rejected
+    var with_extra = try alloc.alloc(u8, wal.len + 1);
+    defer alloc.free(with_extra);
+    @memcpy(with_extra[0..wal.len], wal);
+    with_extra[wal.len] = 0x42;
+    try std.testing.expectError(error.CorruptData, rec.replayWal(with_extra));
+    // Clean WAL2 replays cleanly
+    try rec.replayWal(wal);
+    const rec_dst = try rec.readFile(alloc, "dst.txt");
+    defer alloc.free(rec_dst);
+    try std.testing.expectEqualStrings("lower-src-bytes", rec_dst);
+
+    // 5. Stale inode invalidation in Vfs: unlinking + recreating at same path mints a fresh inode!
+    const DummyLoader = struct {
+        enc_bytes: []const u8,
+        fn loadRepo(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .manifest = manifest_mod.Manifest.decode(a, self.enc_bytes) catch return error.OutOfMemory,
+                .base_commit_id = a.dupe(u8, "c1") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var dl = DummyLoader{ .enc_bytes = enc };
+    var vfs = try vfs_mod.Vfs.init(alloc, .{ .ctx = &fb, .readFn = FaultyBlob.read }, .{
+        .ctx = &dl,
+        .loadRepoFn = DummyLoader.loadRepo,
+        .loadStoreFn = DummyLoader.loadStore,
+    });
+    defer vfs.deinit();
+    try vfs.createFile("org/r/f.txt", 0o644, "old");
+    const old_ino = try vfs.internInode("org/r/f.txt");
+    try vfs.unlink("org/r/f.txt");
+    try std.testing.expect(vfs.pathForInode(old_ino) == null);
+    try vfs.createFile("org/r/f.txt", 0o644, "new");
+    const new_ino = try vfs.internInode("org/r/f.txt");
+    try std.testing.expect(old_ino != new_ino);
+
+    // 6. Strict SFS1 decoder rejects non-zero flags and duplicate paths!
+    var bad_flags = try alloc.dupe(u8, enc);
+    defer alloc.free(bad_flags);
+    std.mem.writeInt(u32, bad_flags[12..16], 1, .little);
+    try std.testing.expectError(error.UnsupportedFlags, manifest_mod.Manifest.decode(alloc, bad_flags));
+
+    const dup_entries = [_]manifest_mod.Entry{
+        .{ .kind = .file, .mode = 0o100644, .size = 15, .sha256 = sha_src, .path = "dup.txt", .target = "" },
+        .{ .kind = .file, .mode = 0o100644, .size = 15, .sha256 = sha_src, .path = "dup.txt", .target = "" },
+    };
+    const dup_enc = try manifest_mod.encode(alloc, &dup_entries);
+    defer alloc.free(dup_enc);
+    try std.testing.expectError(error.DuplicatePath, manifest_mod.Manifest.decode(alloc, dup_enc));
 }

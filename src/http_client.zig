@@ -101,6 +101,10 @@ pub fn httpRequest(
     const fd: posix.fd_t = @intCast(sock_raw);
     defer _ = c.close(fd);
 
+    var tv: c.timeval = .{ .sec = 15, .usec = 0 };
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
+
     var addr: c.sockaddr.in = .{
         .family = c.AF.INET,
         .port = std.mem.nativeToBig(u16, parsed.port),
@@ -160,52 +164,93 @@ pub fn httpRequest(
         try resp_buf.appendSlice(allocator, chunk[0..@intCast(n)]);
     }
 
-    const header_end = std.mem.indexOf(u8, resp_buf.items, "\r\n\r\n") orelse return error.BadResponse;
-    const header_part = resp_buf.items[0..header_end];
-    const body_raw = resp_buf.items[header_end + 4 ..];
+    const out = try decodeHttpResponse(allocator, resp_buf.items);
+    resp_buf.deinit(allocator);
+    return out;
+}
+
+pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpError!HttpResponse {
+    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
+    const header_part = raw[0..header_end];
+    const body_raw = raw[header_end + 4 ..];
 
     const first_line_end = std.mem.indexOf(u8, header_part, "\r\n") orelse header_part.len;
     const status_line = header_part[0..first_line_end];
     var parts = std.mem.splitScalar(u8, status_line, ' ');
-    _ = parts.next();
+    const proto = parts.next() orelse return error.BadResponse;
+    if (!std.mem.startsWith(u8, proto, "HTTP/1.")) return error.BadResponse;
     const status_str = parts.next() orelse return error.BadResponse;
     const status = std.fmt.parseInt(u16, status_str, 10) catch return error.BadResponse;
+    if (status < 100 or status > 599) return error.BadResponse;
 
     var is_chunked = false;
-    var h_it = std.mem.splitSequence(u8, header_part, "\r\n");
+    var content_length: ?usize = null;
+    var h_it = std.mem.splitSequence(u8, header_part[first_line_end..], "\r\n");
     while (h_it.next()) |line| {
-        if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:") and
-            std.mem.indexOf(u8, line, "chunked") != null)
-        {
-            is_chunked = true;
-            break;
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const hname = std.mem.trim(u8, line[0..colon], " \t");
+        const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding")) {
+            if (std.mem.indexOf(u8, hval, "chunked") != null) {
+                is_chunked = true;
+            }
+        } else if (std.ascii.eqlIgnoreCase(hname, "content-length")) {
+            const parsed_len = std.fmt.parseInt(usize, hval, 10) catch return error.BadResponse;
+            if (content_length) |prev| {
+                if (prev != parsed_len) return error.BadResponse;
+            } else {
+                content_length = parsed_len;
+            }
         }
     }
 
-    const final_body = if (is_chunked)
-        try decodeChunked(allocator, body_raw)
-    else
-        try allocator.dupe(u8, body_raw);
-
-    resp_buf.deinit(allocator);
+    if (is_chunked) {
+        const decoded = try decodeChunked(allocator, body_raw);
+        return .{ .status = status, .body = decoded };
+    }
+    if (content_length) |expected_len| {
+        if (body_raw.len != expected_len) return error.BadResponse;
+    }
+    const final_body = try allocator.dupe(u8, body_raw);
     return .{ .status = status, .body = final_body };
 }
 
-fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) HttpError![]u8 {
+pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) HttpError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     var pos: usize = 0;
+    var saw_terminal = false;
     while (pos < raw.len) {
-        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse break;
-        const size_str = std.mem.trim(u8, raw[pos..crlf], " \t;");
+        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse return error.BadResponse;
+        const size_str = std.mem.trim(u8, raw[pos..crlf], " \t");
         const semi = std.mem.indexOfScalar(u8, size_str, ';') orelse size_str.len;
-        const sz = std.fmt.parseInt(usize, size_str[0..semi], 16) catch return error.BadResponse;
+        const hex_part = std.mem.trim(u8, size_str[0..semi], " \t");
+        if (hex_part.len == 0) return error.BadResponse;
+        const sz = std.fmt.parseInt(usize, hex_part, 16) catch return error.BadResponse;
         pos = crlf + 2;
-        if (sz == 0) break;
-        if (pos + sz > raw.len) return error.BadResponse;
-        try out.appendSlice(allocator, raw[pos .. pos + sz]);
-        pos += sz + 2;
+        if (sz == 0) {
+            // Require terminating CRLF (or trailer section ending in CRLF)
+            if (pos + 2 > raw.len) return error.BadResponse;
+            if (raw[pos] == '\r' and raw[pos + 1] == '\n') {
+                pos += 2;
+                saw_terminal = true;
+                break;
+            }
+            const trailer_end = std.mem.indexOfPos(u8, raw, pos, "\r\n\r\n") orelse return error.BadResponse;
+            pos = trailer_end + 4;
+            saw_terminal = true;
+            break;
+        }
+        const end_res = @addWithOverflow(pos, sz);
+        if (end_res[1] != 0) return error.BadResponse;
+        const after_crlf = @addWithOverflow(end_res[0], 2);
+        if (after_crlf[1] != 0 or after_crlf[0] > raw.len) return error.BadResponse;
+        if (raw[end_res[0]] != '\r' or raw[end_res[0] + 1] != '\n') return error.BadResponse;
+        try out.appendSlice(allocator, raw[pos..end_res[0]]);
+        pos = after_crlf[0];
     }
+    if (!saw_terminal or pos != raw.len) return error.BadResponse;
     return out.toOwnedSlice(allocator);
 }
 
@@ -218,6 +263,7 @@ pub const HubBackend = struct {
     cache: disk_store.LruBlobCache,
     manifests_loaded: u64 = 0,
     batch_prefetches: u64 = 0,
+    fetch_errors: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -258,35 +304,34 @@ pub const HubBackend = struct {
         if (self.cache.get(allocator, sha256)) |cached| {
             return cached;
         }
+        // Account cache miss immediately upon miss (before network fetch)!
+        self.cache.misses += 1;
 
         const hex = manifest_mod.sha256ToHex(sha256);
         const url_path = std.fmt.allocPrint(self.allocator, "/v1/blobs/{s}", .{&hex}) catch return error.OutOfMemory;
         defer self.allocator.free(url_path);
 
-        const resp = httpRequest(allocator, self.hub_url, "GET", url_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const resp = httpRequest(allocator, self.hub_url, "GET", url_path, self.actor, self.bearer_token, null, "") catch {
+            self.fetch_errors += 1;
+            return error.BlobUnavailable;
+        };
+        // Single owner on error paths (NO manual double-free on status/integrity errors!)
         errdefer allocator.free(resp.body);
-        if (resp.status == 404) {
-            allocator.free(resp.body);
-            return error.NotFound;
-        }
-        if (resp.status == 401 or resp.status == 403) {
-            allocator.free(resp.body);
-            return error.AccessDenied;
-        }
+        if (resp.status == 404) return error.NotFound;
+        if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status != 200) {
-            allocator.free(resp.body);
+            self.fetch_errors += 1;
             return error.BlobUnavailable;
         }
 
         // Verify SHA-256 integrity of bytes fetched over the wire!
         const actual = overlay_mod.computeSha256(resp.body);
         if (!std.mem.eql(u8, &actual, &sha256)) {
-            allocator.free(resp.body);
-            return error.BlobUnavailable;
+            self.cache.corruptions += 1;
+            return error.CorruptData;
         }
 
-        self.cache.misses += 1;
-        self.cache.put(sha256, resp.body);
+        _ = self.cache.put(sha256, resp.body);
         return resp.body;
     }
 
@@ -309,9 +354,15 @@ pub const HubBackend = struct {
         if (count == 0) return 0;
         body.appendSlice(self.allocator, "]}") catch return 0;
 
-        const resp = httpRequest(self.allocator, self.hub_url, "POST", "/v1/blobs/batch", self.actor, self.bearer_token, "application/json", body.items) catch return 0;
+        const resp = httpRequest(self.allocator, self.hub_url, "POST", "/v1/blobs/batch", self.actor, self.bearer_token, "application/json", body.items) catch {
+            self.fetch_errors += 1;
+            return 0;
+        };
         defer self.allocator.free(resp.body);
-        if (resp.status != 200 or resp.body.len < 8 or !std.mem.eql(u8, resp.body[0..4], "BCH1")) return 0;
+        if (resp.status != 200 or resp.body.len < 8 or !std.mem.eql(u8, resp.body[0..4], "BCH1")) {
+            self.fetch_errors += 1;
+            return 0;
+        }
 
         const n = std.mem.readInt(u32, resp.body[4..8], .little);
         var off: usize = 8;
@@ -328,8 +379,11 @@ pub const HubBackend = struct {
             const sha = manifest_mod.hexToSha256(hex) catch continue;
             const actual = overlay_mod.computeSha256(data);
             if (std.mem.eql(u8, &actual, &sha)) {
-                self.cache.put(sha, data);
-                stored += 1;
+                if (self.cache.put(sha, data)) {
+                    stored += 1;
+                }
+            } else {
+                self.cache.corruptions += 1;
             }
         }
         if (stored > 0) self.batch_prefetches += 1;
@@ -343,12 +397,58 @@ pub const HubBackend = struct {
         const resp = try httpRequest(self.allocator, self.hub_url, "PUT", url_path, self.actor, self.bearer_token, "application/octet-stream", bytes);
         defer self.allocator.free(resp.body);
         if (resp.status != 200 and resp.status != 201) return error.HttpError;
-        self.cache.put(sha256, bytes);
+        _ = self.cache.put(sha256, bytes);
     }
 
     fn loadRepoImpl(ctx: *anyopaque, allocator: std.mem.Allocator, org: []const u8, repo: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
         const self: *HubBackend = @ptrCast(@alignCast(ctx));
         return self.loadRepoAtRef(allocator, org, repo, "main");
+    }
+
+    /// Load a repo at an EXACT pinned commit ID while still querying current server-derived
+    /// authorization (`writable`) from `GET /v1/repos/:org/:repo/refs/:ref`.
+    /// Prevents hydration or post-commit reloads from silently drifting onto a different commit!
+    pub fn loadRepoAtCommit(
+        self: *HubBackend,
+        allocator: std.mem.Allocator,
+        org: []const u8,
+        repo: []const u8,
+        ref_name: []const u8,
+        pinned_commit_id: []const u8,
+    ) overlay_mod.FsError!vfs_mod.LoadedRepo {
+        const ref_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/refs/{s}", .{ org, repo, ref_name }) catch return error.OutOfMemory;
+        defer allocator.free(ref_path);
+        const ref_resp = httpRequest(allocator, self.hub_url, "GET", ref_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        defer allocator.free(ref_resp.body);
+        if (ref_resp.status == 404) return error.NotFound;
+        if (ref_resp.status == 401 or ref_resp.status == 403) return error.AccessDenied;
+        if (ref_resp.status != 200) return error.BlobUnavailable;
+
+        const RefJson = struct {
+            commitId: []const u8,
+            writable: bool = false,
+        };
+        const parsed = std.json.parseFromSlice(RefJson, allocator, ref_resp.body, .{ .ignore_unknown_fields = true }) catch return error.BlobUnavailable;
+        defer parsed.deinit();
+
+        const tree_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/commits/{s}/tree.sfs1", .{ org, repo, pinned_commit_id }) catch return error.OutOfMemory;
+        defer allocator.free(tree_path);
+
+        const tree_resp = httpRequest(allocator, self.hub_url, "GET", tree_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        defer allocator.free(tree_resp.body);
+        if (tree_resp.status == 404) return error.NotFound;
+        if (tree_resp.status == 401 or tree_resp.status == 403) return error.AccessDenied;
+        if (tree_resp.status != 200) return error.BlobUnavailable;
+
+        const manifest = manifest_mod.Manifest.decode(allocator, tree_resp.body) catch return error.BlobUnavailable;
+        self.manifests_loaded += 1;
+
+        return .{
+            .manifest = manifest,
+            .base_commit_id = try allocator.dupe(u8, pinned_commit_id),
+            .ref_name = try allocator.dupe(u8, ref_name),
+            .writable = parsed.value.writable,
+        };
     }
 
     pub fn loadRepoAtRef(self: *HubBackend, allocator: std.mem.Allocator, org: []const u8, repo: []const u8, ref_name: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {

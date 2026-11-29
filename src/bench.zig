@@ -76,59 +76,78 @@ pub fn main(init: std.process.Init) !void {
     const m50k = try buildSyntheticManifest(alloc, 50_000);
     defer alloc.free(m50k);
 
-    // 1. Decode benchmarks
-    const t0 = nowNs();
-    var dec1k = try manifest_mod.Manifest.decode(alloc, m1k);
-    const dec1k_us: f64 = @as(f64, @floatFromInt(nowNs() - t0)) / 1000.0;
-    dec1k.deinit();
+    // 1. Decode benchmarks (median of 5 runs in ReleaseFast)
+    const decodeMedianUs = struct {
+        fn run(a: std.mem.Allocator, raw: []const u8) !f64 {
+            var samples: [5]u64 = undefined;
+            for (0..5) |k| {
+                const start = nowNs();
+                var m = try manifest_mod.Manifest.decode(a, raw);
+                samples[k] = @intCast(nowNs() - start);
+                m.deinit();
+            }
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            return @as(f64, @floatFromInt(samples[2])) / 1000.0;
+        }
+    }.run;
 
-    const t1 = nowNs();
+    const dec1k_us = try decodeMedianUs(alloc, m1k);
+    const dec10k_us = try decodeMedianUs(alloc, m10k);
+    const dec50k_us = try decodeMedianUs(alloc, m50k);
+
     const dec10k = try manifest_mod.Manifest.decode(alloc, m10k);
-    const dec10k_us: f64 = @as(f64, @floatFromInt(nowNs() - t1)) / 1000.0;
 
-    const t2 = nowNs();
-    var dec50k = try manifest_mod.Manifest.decode(alloc, m50k);
-    const dec50k_us: f64 = @as(f64, @floatFromInt(nowNs() - t2)) / 1000.0;
-    dec50k.deinit();
-
-    // 2. Lookup / getattr on 10,000-file repo (100,000 lookups)
+    // 2. Lookup / getattr on 10,000-file repo across 100 distinct paths (100,000 lookups)
     var ov = overlay_mod.RepoOverlay.init(alloc, dec10k, true, bs);
     defer ov.deinit();
 
+    var lookup_paths: [100][]u8 = undefined;
+    for (0..100) |i| {
+        const idx = i * 97;
+        lookup_paths[i] = try std.fmt.allocPrint(alloc, "pkg{d:0>4}/file_{d:0>5}.ts", .{ idx % 500, idx });
+    }
+    defer for (lookup_paths) |p| alloc.free(p);
+
     const t3 = nowNs();
-    for (0..100_000) |_| {
-        const attr = try ov.getattr("pkg0010/file_00010.ts");
+    for (0..100_000) |i| {
+        const attr = try ov.getattr(lookup_paths[i % 100]);
         std.mem.doNotOptimizeAway(attr);
     }
     const lookup_ns: f64 = @as(f64, @floatFromInt(nowNs() - t3)) / 100_000.0;
 
-    // 3. Edit 5 files out of 10,000, measure O(dirty) status (`exportDirtyDelta`) over 10,000 iterations
+    // 3. Edit 5 files out of 10,000, measure metadata-only O(dirty) status (`exportDirtySummary`)
     for (0..5) |i| {
-        const p = try std.fmt.allocPrint(alloc, "pkg0000/file_{d:0>5}.ts", .{i * 500});
+        const p = try std.fmt.allocPrint(alloc, "pkg{d:0>4}/file_{d:0>5}.ts", .{ i % 500, i });
         defer alloc.free(p);
         _ = try ov.writeAt(p, 0, "export const edited = 2\n");
     }
     const t4 = nowNs();
     for (0..10_000) |_| {
-        const delta = try ov.exportDirtyDelta(alloc);
-        std.mem.doNotOptimizeAway(delta.len);
-        overlay_mod.RepoOverlay.freeDirtyDelta(alloc, delta);
+        const sum = try ov.exportDirtySummary(alloc);
+        std.mem.doNotOptimizeAway(sum.len);
+        alloc.free(sum);
     }
     const status_us: f64 = @as(f64, @floatFromInt(nowNs() - t4)) / 10_000.0 / 1000.0;
 
-    // 4. O(1) overlay clone (`cloneOverlayInto`, 1,000 forks)
-    const t5 = nowNs();
-    for (0..1_000) |_| {
-        var child = overlay_mod.RepoOverlay.init(alloc, manifest_mod.Manifest.initEmpty(alloc), true, bs);
-        try ov.cloneOverlayInto(&child);
-        child.deinit();
-    }
-    const fork_us: f64 = @as(f64, @floatFromInt(nowNs() - t5)) / 1_000.0 / 1000.0;
+    // 4. Overlay clone scaling: O(dirty_entries + dirty_bytes) across 5, 50, and 200 dirty files
+    const measureForkUs = struct {
+        fn run(a: std.mem.Allocator, src: *const overlay_mod.RepoOverlay, blob_src: overlay_mod.BlobSource, iters: usize) !f64 {
+            const start = nowNs();
+            for (0..iters) |_| {
+                var child = overlay_mod.RepoOverlay.init(a, manifest_mod.Manifest.initEmpty(a), true, blob_src);
+                try src.cloneOverlayInto(&child);
+                child.deinit();
+            }
+            return @as(f64, @floatFromInt(nowNs() - start)) / @as(f64, @floatFromInt(iters)) / 1000.0;
+        }
+    }.run;
 
-    // 5. WAL encode + replay round-trip (1,000 iterations)
+    const fork5_us = try measureForkUs(alloc, &ov, bs, 500);
+
+    // 5. WAL2 checksummed encode + replay round-trip (500 iterations on 5 dirty files)
     const t6 = nowNs();
     var wal_bytes: usize = 0;
-    for (0..1_000) |_| {
+    for (0..500) |_| {
         const wal = try ov.encodeWal(alloc);
         wal_bytes = wal.len;
         var rec = overlay_mod.RepoOverlay.init(alloc, manifest_mod.Manifest.initEmpty(alloc), true, bs);
@@ -136,12 +155,26 @@ pub fn main(init: std.process.Init) !void {
         rec.deinit();
         alloc.free(wal);
     }
-    const wal_us: f64 = @as(f64, @floatFromInt(nowNs() - t6)) / 1_000.0 / 1000.0;
+    const wal_us: f64 = @as(f64, @floatFromInt(nowNs() - t6)) / 500.0 / 1000.0;
+
+    // Sweep to 50 and 200 dirty files to demonstrate honest O(dirty_entries + dirty_bytes) fork scaling
+    for (5..50) |i| {
+        const p = try std.fmt.allocPrint(alloc, "pkg{d:0>4}/file_{d:0>5}.ts", .{ i % 500, i });
+        defer alloc.free(p);
+        _ = try ov.writeAt(p, 0, "export const edited = 2\n");
+    }
+    const fork50_us = try measureForkUs(alloc, &ov, bs, 200);
+    for (50..200) |i| {
+        const p = try std.fmt.allocPrint(alloc, "pkg{d:0>4}/file_{d:0>5}.ts", .{ i % 500, i });
+        defer alloc.free(p);
+        _ = try ov.writeAt(p, 0, "export const edited = 2\n");
+    }
+    const fork200_us = try measureForkUs(alloc, &ov, bs, 100);
 
     const json = try std.fmt.allocPrint(
         alloc,
-        "{{\"manifestBytes\":{{\"1k\":{d},\"10k\":{d},\"50k\":{d}}},\"decodeUs\":{{\"1k\":{d:.1},\"10k\":{d:.1},\"50k\":{d:.1}}},\"getattr10kNs\":{d:.1},\"dirtyStatus10k5FilesUs\":{d:.2},\"overlayFork5FilesUs\":{d:.2},\"walRoundtrip5FilesUs\":{d:.2},\"walBytes5Files\":{d}}}\n",
-        .{ m1k.len, m10k.len, m50k.len, dec1k_us, dec10k_us, dec50k_us, lookup_ns, status_us, fork_us, wal_us, wal_bytes },
+        "{{\"buildMode\":\"ReleaseFast\",\"manifestBytes\":{{\"1k\":{d},\"10k\":{d},\"50k\":{d}}},\"decodeMedianUs\":{{\"1k\":{d:.1},\"10k\":{d:.1},\"50k\":{d:.1}}},\"getattr10kMixedNs\":{d:.1},\"dirtyStatusSummary5FilesUs\":{d:.2},\"overlayForkUs\":{{\"dirty5\":{d:.2},\"dirty50\":{d:.2},\"dirty200\":{d:.2}}},\"wal2Roundtrip5FilesUs\":{d:.2},\"wal2Bytes5Files\":{d}}}\n",
+        .{ m1k.len, m10k.len, m50k.len, dec1k_us, dec10k_us, dec50k_us, lookup_ns, status_us, fork5_us, fork50_us, fork200_us, wal_us, wal_bytes },
     );
     defer alloc.free(json);
     writeStdout(json);

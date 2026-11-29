@@ -15,6 +15,7 @@ import {
   HubLive,
   ingestPackageStoreDirectory,
   makeHubHttpPeer,
+  MetadataStoreMemory,
   MetadataStoreSqlite,
   ObjectStoreDisk,
   signAuthToken,
@@ -34,13 +35,13 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
       const willToken = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 300_000 }), authSecret, now)
       const guestToken = sync((s, n) => signAuthToken(s, { actor: "guest", iatMs: n, expMs: n + 300_000 }), authSecret, now)
 
-      // 1. Start Hub A ("Cloud Hub" — Disk + SQLite + Signed HMAC Auth)
+      // 1. Start Hub A ("Cloud Hub" — Disk + Memory metadata + Signed HMAC Auth)
       const hubADir = sync((d) => nodePath.join(d, "cloud-hub"), tmpDir)
       const hubALayer = HubLive.pipe(
         Layer.provide(
           Layer.mergeAll(
             ObjectStoreDisk(sync((d) => nodePath.join(d, "objects"), hubADir)),
-            MetadataStoreSqlite(sync((d) => nodePath.join(d, "meta.db"), hubADir))
+            MetadataStoreMemory
           )
         )
       )
@@ -115,17 +116,36 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
             storeDir: pnpmStoreDir
           })
 
-          // Verify 8.7 KB Zig WASM module decodes Hub's exact SFS1 binary manifest!
+          // Verify cross-language SFS1 parity across TypeScript decoder AND 8.7 KB Zig WASM!
           const demoSfs1 = Hub.getTreeSfs1("will", "smithersai/demo", demoCommit.commitId)
           const wasmBytes = sync((p) => new Uint8Array(nodeFs.readFileSync(p)), WASM_PATH)
           const wasmInst = loadSfsWasm(wasmBytes)
-          expect(wasmInst.manifestEntryCount(demoSfs1)).toBe(5) // dir:lib, file:lib/helper.ts, dir:src, file:src/app.ts, file:src/untouched.ts
+          expect(wasmInst.manifestEntryCount(demoSfs1)).toBe(5)
+          expect(sync((b) => decodeSfs1Manifest(b).length, demoSfs1)).toBe(5)
+
+          // Verify both TS and WASM reject malformed SFS1 inputs identically (flags!=0, bad magic, truncated, trailing)
+          const badMagic = sync((b) => { const c = new Uint8Array(b); c[0] = 0x00; return c }, demoSfs1)
+          const badFlags = sync((b) => { const c = new Uint8Array(b); c[12] = 1; return c }, demoSfs1)
+          const truncated = sync((b) => b.subarray(0, b.byteLength - 3), demoSfs1)
+          const trailing = sync((b) => { const c = new Uint8Array(b.byteLength + 1); c.set(b); c[b.byteLength] = 9; return c }, demoSfs1)
+          for (const bad of [badMagic, badFlags, truncated, trailing]) {
+            expect(Exit.isFailure(exit(wasmInst.manifestEntryCount(bad)))).toBe(true)
+            const tsRejected = sync((buf) => {
+              try {
+                decodeSfs1Manifest(buf)
+                return false
+              } catch {
+                return true
+              }
+            }, bad)
+            expect(tsRejected).toBe(true)
+          }
 
           startNodeHubServer(0, "127.0.0.1", { authSecret })
         }
       }
 
-      // 2. Start Hub B ("Local Hub" — Disk + SQLite + Signed Auth) and sync from Cloud Hub with Bearer token!
+      // 2. Start Hub B ("Local Hub" — Disk + SQLite with scoped finalizer + Signed Auth)
       const hubBDir = sync((d) => nodePath.join(d, "local-hub"), tmpDir)
       const hubBLayer = HubLive.pipe(
         Layer.provide(
@@ -136,48 +156,45 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
         )
       )
 
-      const localHub = do {
-        provide hubBLayer {
-          const peer = makeHubHttpPeer(cloud.url, willToken)
-          Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/demo", ref: "main" })
-          Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/zmux", ref: "main" })
+      provide hubBLayer {
+        const peer = makeHubHttpPeer(cloud.url, willToken)
+        Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/demo", ref: "main", visibility: "public" })
+        Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/zmux", ref: "main", visibility: "public" })
 
-          const storeSfs1 = try(
-            async (u) => {
-              const r = await fetch(`${u}/v1/stores/pnpm/latest/tree.sfs1`)
-              return new Uint8Array(await r.arrayBuffer())
-            },
-            (cause) => new SfsProtocolError({ operation: "e2e.fetchStore", message: String(cause), cause }),
-            cloud.url
-          )
-          const storeEntries = sync((b) => decodeSfs1Manifest(b), storeSfs1)
-          for (const entry of storeEntries) {
-            if (entry.kind === "file") {
-              const blob = peer.getBlob("will", entry.sha256)
-              Hub.putBlob("system:pkgstore", blob, entry.sha256)
-            }
+        const storeSfs1 = try(
+          async (u) => {
+            const r = await fetch(`${u}/v1/stores/pnpm/latest/tree.sfs1`)
+            return new Uint8Array(await r.arrayBuffer())
+          },
+          (cause) => new SfsProtocolError({ operation: "e2e.fetchStore", message: String(cause), cause }),
+          cloud.url
+        )
+        const storeEntries = sync((b) => decodeSfs1Manifest(b), storeSfs1)
+        for (const entry of storeEntries) {
+          if (entry.kind === "file") {
+            const blob = peer.getBlob("will", entry.sha256)
+            Hub.putBlob("system:pkgstore", blob, entry.sha256)
           }
-          Hub.registerPackageStore({
-            manager: "pnpm",
-            key: "e2e_v1",
-            os: "darwin",
-            arch: "arm64",
-            lockfileHash: "e2e_lock",
-            entries: storeEntries
-          })
-          Hub.createSandbox({
-            actor: "will",
-            sandboxId: "sbx_will",
-            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
-          })
-          Hub.createSandbox({
-            actor: "guest",
-            sandboxId: "sbx_guest_ro",
-            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
-          })
-          startNodeHubServer(0, "127.0.0.1", { authSecret })
         }
-      }
+        Hub.registerPackageStore({
+          manager: "pnpm",
+          key: "e2e_v1",
+          os: "darwin",
+          arch: "arm64",
+          lockfileHash: "e2e_lock",
+          entries: storeEntries
+        })
+        Hub.createSandbox({
+          actor: "will",
+          sandboxId: "sbx_will",
+          mounts: [{ repoId: "smithersai/demo", ref: "main" }]
+        })
+        Hub.createSandbox({
+          actor: "guest",
+          sandboxId: "sbx_guest_ro",
+          mounts: [{ repoId: "smithersai/demo", ref: "main" }]
+        })
+        const localHub = startNodeHubServer(0, "127.0.0.1", { authSecret })
 
       try {
         // 3. Launch real Zig `sfsd` #1 with signed Bearer token + real disk-spill overlay!
@@ -393,9 +410,10 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
         expect(vcsCheck.gitSt).toContain("index.ts")
         expect(vcsCheck.resolved).toBe("from-pnpm-store")
         expect(vcsCheck.sfsExists).toBe(true)
-      } finally {
-        try(async (h) => h.close(), () => undefined, localHub)
-        try(async (h) => h.close(), () => undefined, cloud)
+        } finally {
+          try(async (h) => h.close(), () => undefined, localHub)
+          try(async (h) => h.close(), () => undefined, cloud)
+        }
       }
     } finally {
       sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)

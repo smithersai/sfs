@@ -44,9 +44,11 @@ pub const Opcode = enum(u32) {
     opendir = 27,
     readdir = 28,
     releasedir = 29,
+    fsyncdir = 30,
     access = 34,
     create = 35,
     destroy = 38,
+    batch_forget = 42,
     readdirplus = 44,
     rename2 = 45,
     _,
@@ -219,11 +221,13 @@ fn fsErrToErrno(err: overlay_mod.FsError) i32 {
         error.NotFound => -2, // ENOENT
         error.AccessDenied => -13, // EACCES
         error.AlreadyExists => -17, // EEXIST
+        error.CrossDevice => -18, // EXDEV
         error.NotDir => -20, // ENOTDIR
         error.IsDir => -21, // EISDIR
-        error.InvalidPath => -22, // EINVAL
+        error.InvalidPath, error.InvalidArgument => -22, // EINVAL
+        error.FileTooBig => -27, // EFBIG
         error.DirNotEmpty => -39, // ENOTEMPTY
-        error.BlobUnavailable, error.OutOfMemory => -5, // EIO
+        error.BlobUnavailable, error.CorruptData, error.OutOfMemory => -5, // EIO
     };
 }
 
@@ -282,7 +286,7 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
     const op: Opcode = @fromBackingInt(@intCast(hdr.opcode));
 
     switch (op) {
-        .forget => return null, // FUSE_FORGET expects no reply
+        .forget, .batch_forget => return null, // FUSE_FORGET / BATCH_FORGET expect no reply
         .init => {
             const out = FuseInitOut{
                 .major = FUSE_KERNEL_VERSION,
@@ -375,7 +379,12 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             }
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
-        .release, .releasedir, .flush, .fsync, .destroy => {
+        .release, .releasedir, .flush, .destroy => {
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .fsync, .fsyncdir => {
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            vfs.syncPathDurably(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
         .read => {
@@ -489,6 +498,10 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
                 std.mem.bytesToValue(FuseRename2In, payload[0..@sizeOf(FuseRename2In)]).newdir
             else
                 std.mem.bytesToValue(FuseRenameIn, payload[0..@sizeOf(FuseRenameIn)]).newdir;
+            const flags: u32 = if (op == .rename2)
+                std.mem.bytesToValue(FuseRename2In, payload[0..@sizeOf(FuseRename2In)]).flags
+            else
+                0;
             const names = payload[hdr_sz..];
             const z = std.mem.indexOfScalar(u8, names, 0) orelse return try replyBytes(allocator, hdr.unique, -22, "");
             const old_name = names[0..z];
@@ -499,7 +512,7 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             defer allocator.free(old_path);
             const new_path = try joinChild(allocator, new_dir, new_name);
             defer allocator.free(new_path);
-            vfs.rename(old_path, new_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            vfs.renameWithFlags(old_path, new_path, flags) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
         .readdir, .readdirplus => {
@@ -596,7 +609,7 @@ pub fn openAndMountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u
 
     const opts_z = try std.fmt.allocPrintSentinel(
         allocator,
-        "fd={d},rootmode=40000,user_id={d},group_id={d}",
+        "fd={d},rootmode=40000,user_id={d},group_id={d},default_permissions",
         .{ fd, c.getuid(), c.getgid() },
         0,
     );
@@ -631,16 +644,32 @@ pub fn serveDevFuseFd(
     var buf: [256 * 1024]u8 = undefined;
     while (!shutdown_flag.load(.acquire)) {
         const n = c.read(fuse_fd, &buf, buf.len);
-        if (n <= 0) break;
+        if (n < 0) {
+            const err = posix.errno(n);
+            if (err == .INTR or err == .AGAIN or err == .NOENT) continue;
+            break;
+        }
+        if (n == 0) break;
+        const pkt = buf[0..@intCast(n)];
         lockFn(lock_ctx);
-        const maybe_reply = dispatchFusePacket(allocator, vfs, buf[0..@intCast(n)]) catch {
-            unlockFn(lock_ctx);
-            continue;
-        };
+        const dispatch_res = dispatchFusePacket(allocator, vfs, pkt);
         unlockFn(lock_ctx);
-        if (maybe_reply) |reply| {
-            defer allocator.free(reply);
-            _ = c.write(fuse_fd, reply.ptr, reply.len);
+
+        if (dispatch_res) |maybe_reply| {
+            if (maybe_reply) |reply| {
+                defer allocator.free(reply);
+                _ = c.write(fuse_fd, reply.ptr, reply.len);
+            }
+        } else |_| {
+            // Never strand a reply-bearing kernel FUSE request on internal error!
+            if (pkt.len >= @sizeOf(FuseInHeader)) {
+                const hdr = std.mem.bytesToValue(FuseInHeader, pkt[0..@sizeOf(FuseInHeader)]);
+                const op: Opcode = @fromBackingInt(@intCast(hdr.opcode));
+                if (op != .forget and op != .batch_forget) {
+                    const err_hdr = FuseOutHeader{ .len = @sizeOf(FuseOutHeader), .err = -5, .unique = hdr.unique };
+                    _ = c.write(fuse_fd, std.mem.asBytes(&err_hdr).ptr, @sizeOf(FuseOutHeader));
+                }
+            }
         }
     }
 }

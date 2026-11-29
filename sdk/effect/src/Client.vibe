@@ -6,11 +6,16 @@ import { SfsConnectionError, type SfsError, SfsNotFoundError, SfsPermissionError
 export interface SfsStats {
   sandboxId: string
   actor: string
+  instanceId: number
+  generation: number
+  hydratedOk: boolean
   mountedRepos: number
   cacheHits: number
   cacheMisses: number
   cacheEvictions: number
   cacheCorruptions: number
+  cacheSkips: number
+  fetchErrors: number
   batchPrefetches: number
   manifestsLoaded: number
 }
@@ -81,9 +86,17 @@ export function SfsControlHttp(ctlBaseUrl: string): Layer.Layer<SfsControl> {
       throw new SfsProtocolError({ operation: `${method} ${path}`, message: `HTTP ${res.status}: ${res.text}` })
     }
     return try(
-      (t) => JSON.parse(t) as T,
+      (t, m, p) => {
+        const parsed = JSON.parse(t)
+        if (parsed === null || typeof parsed !== "object") {
+          throw new Error(`expected JSON object from ${m} ${p}`)
+        }
+        return parsed as T
+      },
       (cause) => new SfsProtocolError({ operation: `${method} ${path}`, message: String(cause), cause }),
-      res.text
+      res.text,
+      method,
+      path
     )
   }
 

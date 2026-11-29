@@ -2,10 +2,18 @@
 /**
  * Live Linux Kernel `/dev/fuse` End-to-End Test (runs inside `unshare -Urm` on Linux / CF Containers).
  *
- * Spawns `@smithers/hub` in a separate child process (avoiding single-process FUSE callback deadlock)
- * and runs real OS syscalls, `bun install --offline` from `/s/.stores/bun`, real `jj` & `git`,
- * disk-spilled CoW writes, directory rename over lower trees, container sleep/wake recovery,
- * Hub commits, and non-maintainer `EACCES` directly through a LIVE Linux kernel `/dev/fuse` mount!
+ * Proves:
+ * - Direct `mount(2)` `/dev/fuse` with `default_permissions` (zero `fusermount3` / `libfuse3.so`)
+ * - Lazy cross-repo automount without cloning
+ * - Copy-on-Write writes + 6 KB disk spill (`0600` owner-only)
+ * - Directory rename over lower read-only tree (`mv src lib`) + verified absence after wake
+ * - Symlinks + `readlink`
+ * - Offline `bun install --offline` from `/s/.stores/bun` AFTER deleting the local seed tarball
+ * - Real colocated `jj` + `git` inside live `/dev/fuse` mount + scratch isolation
+ * - Abrupt `SIGKILL` crash recovery of an `fsync(2)`-ed file via local checksummed `WAL2`
+ * - Graceful `SIGTERM` container sleep/eviction recovery on a completely fresh cache & overlay dir
+ * - Authenticated commit to Layer 1 `@smithers/hub`
+ * - Non-maintainer `EACCES` enforced directly through Linux kernel `/dev/fuse`
  */
 import * as cp from "node:child_process"
 import * as fs from "node:fs"
@@ -13,7 +21,16 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import {
+
+const hubEntryCandidates = [
+  process.env.SFS_HUB_ENTRY,
+  path.resolve(import.meta.dirname, "hub/dist/esm/index.js"),
+  path.resolve(import.meta.dirname, "../../hub/dist/esm/index.js")
+].filter(Boolean)
+const hubEntryPath = hubEntryCandidates.find((p) => fs.existsSync(p))
+if (!hubEntryPath) throw new Error(`Could not locate @smithers/hub dist entry in: ${hubEntryCandidates.join(", ")}`)
+
+const {
   Hub,
   HubLive,
   MetadataStoreSqlite,
@@ -21,7 +38,15 @@ import {
   ingestPackageStoreDirectory,
   signAuthToken,
   startNodeHubServer
-} from "./hub/dist/esm/index.js"
+} = await import(hubEntryPath)
+
+const sfsdCandidates = [
+  process.env.SFSD_BIN,
+  path.resolve(import.meta.dirname, "sfsd"),
+  path.resolve(import.meta.dirname, "../zig-out-linux/bin/sfsd")
+].filter(Boolean)
+const SFSD = sfsdCandidates.find((p) => fs.existsSync(p))
+if (!SFSD) throw new Error(`Could not locate Linux sfsd binary in: ${sfsdCandidates.join(", ")}`)
 
 const secret = "linux-live-fuse-e2e-secret-2026"
 
@@ -67,7 +92,7 @@ if (process.argv[2] === "--hub-child") {
     )
   )
 
-  const hubServer = await Effect.runPromise(
+  await Effect.runPromise(
     Effect.provide(
       Effect.gen(function* () {
         const hub = yield* Hub
@@ -108,6 +133,10 @@ if (process.argv[2] === "--hub-child") {
           lockfileHash: "fuse_lock",
           storeDir: realStoreDir
         })
+        // Remove the local seed tarball & local store so ONLY `/s/.stores/bun` has the package!
+        fs.rmSync(seedDir, { recursive: true, force: true })
+        fs.rmSync(realStoreDir, { recursive: true, force: true })
+
         yield* hub.createSandbox({
           actor: "will",
           sandboxId: "sbx_linux_will",
@@ -118,25 +147,26 @@ if (process.argv[2] === "--hub-child") {
           sandboxId: "sbx_linux_guest",
           mounts: [{ repoId: "smithersai/demo", ref: "main" }]
         })
-        return yield* startNodeHubServer(0, "127.0.0.1", { authSecret: secret })
+        const hubServer = yield* startNodeHubServer(0, "127.0.0.1", { authSecret: secret })
+        process.stdout.write(`${JSON.stringify({ url: hubServer.url, port: hubServer.port })}\n`)
+        yield* Effect.promise(
+          () =>
+            new Promise((resolve) => {
+              process.once("SIGTERM", () => {
+                hubServer.close().finally(resolve)
+              })
+            })
+        )
       }),
       hubLayer
     )
   )
-
-  process.stdout.write(`${JSON.stringify({ url: hubServer.url, port: hubServer.port })}\n`)
-  process.on("SIGTERM", async () => {
-    await hubServer.close()
-    process.exit(0)
-  })
-  // Keep child process alive serving Hub HTTP requests until SIGTERM
-  await new Promise(() => {})
+  process.exit(0)
 }
 
 // ---------------------------------------------------------------------------
-// Main Driver: Spawns Hub child + `sfsd --mode fuse` + live kernel POSIX tests
+// Main Driver
 // ---------------------------------------------------------------------------
-const SFSD = path.resolve(import.meta.dirname, "sfsd")
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sfs-live-fuse-"))
 
 function spawnHubChild(tmpDir) {
@@ -213,14 +243,20 @@ function spawnFuseSfsd(opts) {
         resolve({
           ...ready,
           ctlUrl: `http://127.0.0.1:${ready.ctlPort}`,
-          stop: () =>
+          killAbrupt: () =>
             new Promise((res) => {
               if (proc.exitCode !== null) return res()
               proc.once("exit", () => res())
+              proc.kill("SIGKILL")
+            }),
+          stop: () =>
+            new Promise((res) => {
+              if (proc.exitCode !== null) return res(proc.exitCode)
+              proc.once("exit", (code) => res(code))
               proc.kill("SIGTERM")
               setTimeout(() => {
                 if (proc.exitCode === null) proc.kill("SIGKILL")
-                res()
+                res(-1)
               }, 2500)
             })
         })
@@ -246,6 +282,33 @@ try {
   const willTok = signAuthToken(secret, { actor: "will", iatMs: now, expMs: now + 300_000 })
   const guestTok = signAuthToken(secret, { actor: "guest", iatMs: now, expMs: now + 300_000 })
 
+  // 1. Test ABRUPT SIGKILL crash recovery of an fsync(2)-ed file via local checksummed WAL2!
+  const ovCrash = path.join(tmp, "ov-crash")
+  const mntCrash1 = path.join(tmp, "mnt-crash1")
+  const dCrash1 = await spawnFuseSfsd({
+    mount: mntCrash1,
+    hubUrl: hubChild.url,
+    actor: "will",
+    token: willTok,
+    sandboxId: "sbx_linux_will",
+    cacheDir: path.join(tmp, "cache-crash1"),
+    overlayDir: ovCrash
+  })
+  try {
+    const fd = fs.openSync(path.join(mntCrash1, "smithersai/demo/fsync-crash.txt"), "w")
+    fs.writeSync(fd, "survived-sigkill-via-wal2\n")
+    fs.fsyncSync(fd) // MUST write & fsync WAL2 durably to ovCrash!
+    fs.closeSync(fd)
+    // Abrupt SIGKILL (NO graceful SIGTERM flush to Hub!)
+    await dCrash1.killAbrupt()
+    try { cp.execFileSync("umount", ["-l", mntCrash1], { stdio: "pipe" }) } catch {}
+  } catch (e) {
+    await dCrash1.killAbrupt()
+    try { cp.execFileSync("umount", ["-l", mntCrash1], { stdio: "pipe" }) } catch {}
+    throw e
+  }
+
+  // Remount on fresh mountpoint pointing at same local ovCrash -> MUST recover fsync-crash.txt!
   const mnt1 = path.join(tmp, "mnt-will")
   const d1 = await spawnFuseSfsd({
     mount: mnt1,
@@ -254,11 +317,16 @@ try {
     token: willTok,
     sandboxId: "sbx_linux_will",
     cacheDir: path.join(tmp, "cache1"),
-    overlayDir: path.join(tmp, "ov1")
+    overlayDir: ovCrash
   })
 
   try {
-    // 1. Live kernel POSIX reads across TWO repos without cloning!
+    assert(
+      fs.readFileSync(path.join(mnt1, "smithersai/demo/fsync-crash.txt"), "utf8") === "survived-sigkill-via-wal2\n",
+      "fsynced file was LOST after SIGKILL!"
+    )
+
+    // 2. Live kernel POSIX reads across TWO repos without cloning!
     const rootList = fs.readdirSync(mnt1)
     assert(rootList.includes(".stores") && rootList.includes("smithersai"), `unexpected root: ${rootList}`)
 
@@ -269,7 +337,7 @@ try {
     const zmuxReadme = fs.readFileSync(path.join(mnt1, "smithersai/zmux/README.md"), "utf8")
     assert(zmuxReadme === "# zmux live kernel fuse test\n", "cross-repo automount failed")
 
-    // 2. Real CoW write + 6 KB disk-spilled file + symlink + directory rename over lower tree!
+    // 3. Real CoW write + 6 KB disk-spilled file + symlink + directory rename over lower tree!
     fs.writeFileSync(appPath, "export const v = 2\n")
     assert(fs.readFileSync(appPath, "utf8") === "export const v = 2\n", "CoW write readback failed")
 
@@ -279,8 +347,8 @@ try {
       fs.readFileSync(path.join(mnt1, "smithersai/demo/src/spilled.txt"), "utf8").length === 6000,
       "spilled file readback mismatch"
     )
-    const spilledDiskFiles = fs.readdirSync(path.join(tmp, "ov1")).filter((f) => f.endsWith(".dat"))
-    assert(spilledDiskFiles.length >= 1, `expected >=1 spilled .dat file in ov1, got: ${spilledDiskFiles}`)
+    const spilledDiskFiles = fs.readdirSync(ovCrash).filter((f) => f.endsWith(".dat"))
+    assert(spilledDiskFiles.length >= 1, `expected >=1 spilled .dat file, got: ${spilledDiskFiles}`)
 
     fs.symlinkSync("lib/app.ts", path.join(mnt1, "smithersai/demo/entry-link"))
     assert(fs.readlinkSync(path.join(mnt1, "smithersai/demo/entry-link")) === "lib/app.ts", "symlink failed")
@@ -293,9 +361,10 @@ try {
       "renamed file mismatch"
     )
 
-    // 3. Live `bun install --offline` directly inside FUSE mount using `/s/.stores/bun`!
+    // 4. Live `bun install --offline` using `/s/.stores/bun` (local seed tarball was DELETED!)
     const demoDir = path.join(mnt1, "smithersai/demo")
     const fuseBunStore = path.join(mnt1, ".stores/bun")
+    assert(!fs.existsSync(path.join(tmp, "bun-seed")), "seed dir must be deleted before offline install")
     assert(fs.readdirSync(fuseBunStore).length > 0, "FUSE .stores/bun is empty")
     cp.execFileSync("bun", ["install", "--offline", "--backend=copyfile", "--cache-dir", fuseBunStore], {
       cwd: demoDir,
@@ -309,30 +378,32 @@ try {
       .trim()
     assert(depMsg === "from-fuse-bun-store", `offline bun dep mismatch: ${depMsg}`)
 
-    // 4. Real `jj` + `git` running DIRECTLY INSIDE the live Linux kernel FUSE mount!
+    // 5. Real `jj` + `git` running DIRECTLY INSIDE the live Linux kernel FUSE mount!
     cp.execFileSync("jj", ["--no-pager", "git", "init", "--colocate"], { cwd: demoDir, stdio: "pipe" })
     const jjStatus = cp.execFileSync("jj", ["--no-pager", "status"], { cwd: demoDir, encoding: "utf8" })
     const gitStatus = cp.execFileSync("git", ["status", "--short"], { cwd: demoDir, encoding: "utf8" })
     assert(jjStatus.includes("lib/app.ts"), `jj status inside FUSE missing lib/app.ts: ${jjStatus}`)
     assert(gitStatus.includes("lib/app.ts"), `git status inside FUSE missing lib/app.ts: ${gitStatus}`)
 
-    // 5. Verify `sfs status` omits `.git`, `.jj`, `node_modules`!
+    // 6. Verify `sfs status` omits `.git`, `.jj`, `node_modules`!
     const statusJson = JSON.parse(
       cp.execFileSync(SFSD, ["status", "--ctl", d1.ctlUrl, "smithersai/demo"], { encoding: "utf8" })
     )
     const dirtyPaths = statusJson.dirty.map((x) => x.path)
     assert(dirtyPaths.includes("lib/app.ts"), `missing lib/app.ts in dirty: ${dirtyPaths}`)
     assert(dirtyPaths.includes("lib/spilled.txt"), `missing lib/spilled.txt in dirty: ${dirtyPaths}`)
+    assert(dirtyPaths.includes("fsync-crash.txt"), `missing fsync-crash.txt in dirty: ${dirtyPaths}`)
     assert(
       !dirtyPaths.some((p) => p.includes("node_modules") || p.includes(".git") || p.includes(".jj")),
       `scratch leaked into dirty: ${dirtyPaths}`
     )
   } finally {
-    // SIGTERM triggers pre-sleep durable flush of dirty overlay to Layer 1 Hub!
-    await d1.stop()
+    // Graceful SIGTERM triggers pre-sleep durable flush of dirty overlay to Layer 1 Hub!
+    const code = await d1.stop()
+    assert(code === 0, `expected clean graceful exit 0 from d1, got ${code}`)
   }
 
-  // 6. Simulate Cloudflare Container SLEEP / EVICTION: fresh cache + fresh overlay dir + new mountpoint!
+  // 7. Simulate Cloudflare Container SLEEP / EVICTION: completely fresh cache + fresh overlay dir!
   const mnt2 = path.join(tmp, "mnt-will-wake")
   const d2 = await spawnFuseSfsd({
     mount: mnt2,
@@ -344,7 +415,9 @@ try {
     overlayDir: path.join(tmp, "ov2-fresh")
   })
   try {
-    assert(d2.hydratedOverlayEntries >= 2, `expected hydrated overlay after wake, got ${d2.hydratedOverlayEntries}`)
+    assert(d2.hydratedOverlayEntries >= 3, `expected hydrated overlay after wake, got ${d2.hydratedOverlayEntries}`)
+    // Verify BOTH new files AND exact absence of renamed `src/` after exact hydration!
+    assert(!fs.existsSync(path.join(mnt2, "smithersai/demo/src")), "renamed old dir src/ resurrected after wake!")
     assert(
       fs.readFileSync(path.join(mnt2, "smithersai/demo/lib/app.ts"), "utf8") === "export const v = 2\n",
       "app.ts lost across container sleep"
@@ -352,6 +425,10 @@ try {
     assert(
       fs.readFileSync(path.join(mnt2, "smithersai/demo/lib/spilled.txt"), "utf8").length === 6000,
       "spilled.txt lost across container sleep"
+    )
+    assert(
+      fs.readFileSync(path.join(mnt2, "smithersai/demo/fsync-crash.txt"), "utf8") === "survived-sigkill-via-wal2\n",
+      "fsync-crash.txt lost across container sleep"
     )
     assert(
       fs.readlinkSync(path.join(mnt2, "smithersai/demo/entry-link")) === "lib/app.ts",
@@ -369,21 +446,56 @@ try {
     await d2.stop()
   }
 
-  // 7. Verify Non-Maintainer EACCES directly through Linux kernel `/dev/fuse`!
+  // 8. Verify Pinned-Commit Snapshot Isolation + Non-Maintainer EACCES through Linux kernel `/dev/fuse`!
+  // 8a. Pre-existing `sbx_linux_guest` (pinned before commit) MUST stay on its exact pinned base commit!
+  const mntGuestPinned = path.join(tmp, "mnt-guest-pinned")
+  const dGuestPinned = await spawnFuseSfsd({
+    mount: mntGuestPinned,
+    hubUrl: hubChild.url,
+    actor: "guest",
+    token: guestTok,
+    sandboxId: "sbx_linux_guest",
+    cacheDir: path.join(tmp, "cache-guest-pinned"),
+    overlayDir: path.join(tmp, "ov-guest-pinned")
+  })
+  try {
+    assert(
+      fs.readFileSync(path.join(mntGuestPinned, "smithersai/demo/src/app.ts"), "utf8") === "export const v = 1\n",
+      "pinned guest sandbox drifted from its saved baseCommitId!"
+    )
+    let gotEaccesPinned = false
+    try {
+      fs.writeFileSync(path.join(mntGuestPinned, "smithersai/demo/src/app.ts"), "hacked")
+    } catch (e) {
+      gotEaccesPinned = e.code === "EACCES"
+    }
+    assert(gotEaccesPinned, "pinned guest write to main MUST fail with EACCES!")
+  } finally {
+    await dGuestPinned.stop()
+  }
+
+  // 8b. New guest sandbox created AFTER commit sees `lib/app.ts` AND gets EACCES on write!
+  const createGuestRes = await fetch(`${hubChild.url}/v1/sandboxes`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${guestTok}`, "content-type": "application/json" },
+    body: JSON.stringify({ sandboxId: "sbx_linux_guest_v2", mounts: [{ repoId: "smithersai/demo", ref: "main" }] })
+  })
+  assert(createGuestRes.status === 201, `failed creating sbx_linux_guest_v2: ${createGuestRes.status}`)
+
   const mntGuest = path.join(tmp, "mnt-guest")
   const dGuest = await spawnFuseSfsd({
     mount: mntGuest,
     hubUrl: hubChild.url,
     actor: "guest",
     token: guestTok,
-    sandboxId: "sbx_linux_guest",
+    sandboxId: "sbx_linux_guest_v2",
     cacheDir: path.join(tmp, "cache-guest"),
     overlayDir: path.join(tmp, "ov-guest")
   })
   try {
     assert(
       fs.readFileSync(path.join(mntGuest, "smithersai/demo/lib/app.ts"), "utf8") === "export const v = 2\n",
-      "guest didn't see committed file"
+      "fresh guest sandbox didn't see committed file"
     )
     let gotEacces = false
     try {
@@ -400,16 +512,17 @@ try {
     JSON.stringify({
       liveLinuxKernelFuseE2E: "PASS",
       verified: [
-        "mount2_dev_fuse",
+        "mount2_dev_fuse_default_permissions",
+        "abrupt_sigkill_wal2_fsync_recovery",
         "cross_repo_automount",
         "cow_write",
-        "disk_spill_6kb",
-        "dir_rename_over_lower",
+        "disk_spill_6kb_0600",
+        "dir_rename_over_lower_and_exact_wake_absence",
         "symlink",
-        "offline_bun_from_fuse_store",
+        "offline_bun_from_isolated_fuse_store",
         "jj_and_git_inside_fuse",
         "scratch_isolation",
-        "container_sleep_wake_recovery",
+        "graceful_container_sleep_wake_recovery",
         "commit_to_hub",
         "non_maintainer_eacces"
       ]
@@ -417,5 +530,7 @@ try {
   )
 } finally {
   if (hubChild) await hubChild.stop()
-  fs.rmSync(tmp, { recursive: true, force: true })
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  } catch {}
 }

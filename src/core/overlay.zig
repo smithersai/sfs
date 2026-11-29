@@ -20,6 +20,10 @@ const assert = std.debug.assert;
 pub const Manifest = manifest_mod.Manifest;
 pub const EntryKind = manifest_mod.EntryKind;
 
+pub const max_file_size: u64 = 128 * 1024 * 1024;
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
+
 pub const FsError = error{
     NotFound,
     AlreadyExists,
@@ -28,8 +32,18 @@ pub const FsError = error{
     DirNotEmpty,
     AccessDenied,
     InvalidPath,
+    InvalidArgument,
+    CrossDevice,
+    FileTooBig,
+    CorruptData,
     BlobUnavailable,
     OutOfMemory,
+};
+
+pub const DirtySummary = struct {
+    path: []const u8,
+    op: OverlayOp,
+    size: u64,
 };
 
 pub const Attr = struct {
@@ -173,7 +187,12 @@ pub const RepoOverlay = struct {
     fn readUpperBytes(self: *const RepoOverlay, allocator: std.mem.Allocator, u: UpperEntry) FsError![]u8 {
         if (u.disk_slot != 0) {
             const sp = self.spill_store orelse return error.BlobUnavailable;
-            return sp.load(allocator, u.disk_slot);
+            const loaded = try sp.load(allocator, u.disk_slot);
+            errdefer allocator.free(loaded);
+            if (loaded.len != u.size) return error.CorruptData;
+            const actual = computeSha256(loaded);
+            if (!std.mem.eql(u8, &actual, &u.sha256)) return error.CorruptData;
+            return loaded;
         }
         return try allocator.dupe(u8, u.data);
     }
@@ -223,24 +242,82 @@ pub const RepoOverlay = struct {
 
     /// Live `rebind`: advance base manifest (e.g. after commit) and clear synced upper deltas
     /// while preserving local scratch directories (`node_modules`, `.git`, `.jj`).
-    pub fn advanceBase(self: *RepoOverlay, new_base: Manifest, clear_non_scratch: bool) void {
-        self.base.deinit();
-        self.base = new_base;
+    /// OOM-safe: builds replacement map before freeing old upper entries.
+    pub fn advanceBase(self: *RepoOverlay, new_base: Manifest, clear_non_scratch: bool) FsError!void {
         if (clear_non_scratch) {
-            var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer to_remove.deinit(self.allocator);
+            var kept: std.StringHashMapUnmanaged(UpperEntry) = .{};
+            errdefer kept.deinit(self.allocator);
             var it = self.upper.iterator();
             while (it.next()) |kv| {
+                if (kv.value_ptr.is_scratch) {
+                    try kept.put(self.allocator, kv.key_ptr.*, kv.value_ptr.*);
+                }
+            }
+            // All fallible allocations succeeded; now free non-scratch entries & swap cleanly!
+            var it2 = self.upper.iterator();
+            while (it2.next()) |kv| {
                 if (!kv.value_ptr.is_scratch) {
-                    to_remove.append(self.allocator, kv.key_ptr.*) catch unreachable;
+                    self.allocator.free(kv.key_ptr.*);
+                    self.freeUpperPayload(kv.value_ptr.*);
                 }
             }
-            for (to_remove.items) |k| {
-                if (self.upper.fetchRemove(k)) |removed| {
-                    self.allocator.free(removed.key);
-                    self.freeUpperPayload(removed.value);
-                }
-            }
+            self.upper.deinit(self.allocator);
+            self.upper = kept;
+        }
+        self.base.deinit();
+        self.base = new_base;
+        self.clock += 1;
+    }
+
+    /// Directly install an exact upper entry (used by Hub hydration to preserve modes,
+    /// whiteouts, and type replacements without lossy public-API replay).
+    pub fn hydrateEntryExact(
+        self: *RepoOverlay,
+        path: []const u8,
+        op: OverlayOp,
+        mode: u32,
+        bytes: []const u8,
+        target: []const u8,
+    ) FsError!void {
+        if (!manifest_mod.validatePath(path)) return error.InvalidPath;
+        switch (op) {
+            .put => {
+                const entry = try self.makePutEntry(path, mode, bytes);
+                errdefer self.freeUpperPayload(entry);
+                try self.putUpperOwned(path, entry);
+            },
+            .mkdir => {
+                try self.putUpperOwned(path, .{
+                    .op = .mkdir,
+                    .mode = mode,
+                    .data = &.{},
+                    .size = 0,
+                    .sha256 = manifest_mod.zero_sha256,
+                    .is_scratch = isScratchPath(path),
+                });
+            },
+            .symlink => {
+                const tcopy = if (target.len > 0) try self.allocator.dupe(u8, target) else &[_]u8{};
+                errdefer if (tcopy.len > 0) self.allocator.free(tcopy);
+                try self.putUpperOwned(path, .{
+                    .op = .symlink,
+                    .mode = if (mode != 0) mode else 0o120777,
+                    .data = tcopy,
+                    .size = tcopy.len,
+                    .sha256 = manifest_mod.zero_sha256,
+                    .is_scratch = isScratchPath(path),
+                });
+            },
+            .tombstone => {
+                try self.putUpperOwned(path, .{
+                    .op = .tombstone,
+                    .mode = 0,
+                    .data = &.{},
+                    .size = 0,
+                    .sha256 = manifest_mod.zero_sha256,
+                    .is_scratch = isScratchPath(path),
+                });
+            },
         }
         self.clock += 1;
     }
@@ -284,13 +361,13 @@ pub const RepoOverlay = struct {
         try self.upper.put(self.allocator, owned_key, entry);
     }
 
-    /// Returns true if any strict ancestor of `path` has a tombstone in upper (meaning lower
-    /// entries under that deleted ancestor are shadowed until recreated).
+    /// Returns true if `path` or ANY strict ancestor of `path` has a tombstone in upper.
+    /// Walks every ancestor (aligned with `formal/SfsFormal/Overlay.lean` `hasAncestorTombstone`).
     fn isLowerShadowed(self: *const RepoOverlay, path: []const u8) bool {
         var cur = path;
         while (true) {
             if (self.upper.get(cur)) |u| {
-                return u.op == .tombstone;
+                if (u.op == .tombstone) return true;
             }
             const p = manifest_mod.parentPath(cur);
             if (p.len == 0) return false;
@@ -489,6 +566,13 @@ pub const RepoOverlay = struct {
         if (cur_attr.kind == .dir) return error.IsDir;
         if (cur_attr.kind != .file) return error.InvalidPath;
 
+        // Zero-byte write is a POSIX no-op (never extends EOF!).
+        if (bytes.len == 0) return 0;
+
+        const add_res = @addWithOverflow(offset, @as(u64, @intCast(bytes.len)));
+        if (add_res[1] != 0 or add_res[0] > max_file_size) return error.FileTooBig;
+        const end: usize = @intCast(add_res[0]);
+
         var existing_bytes: []u8 = undefined;
         var mode: u32 = cur_attr.mode;
         if (self.upper.get(path)) |u| {
@@ -500,7 +584,6 @@ pub const RepoOverlay = struct {
         }
         defer self.allocator.free(existing_bytes);
 
-        const end: usize = @intCast(offset + bytes.len);
         const new_len = @max(existing_bytes.len, end);
         const next_buf = try self.allocator.alloc(u8, new_len);
         defer self.allocator.free(next_buf);
@@ -518,6 +601,7 @@ pub const RepoOverlay = struct {
     pub fn truncate(self: *RepoOverlay, path: []const u8, new_size: u64) FsError!void {
         if (!manifest_mod.validatePath(path)) return error.InvalidPath;
         try self.requireWritable(path);
+        if (new_size > max_file_size) return error.FileTooBig;
 
         const cur_attr = try self.getattr(path);
         if (cur_attr.kind == .dir) return error.IsDir;
@@ -679,14 +763,95 @@ pub const RepoOverlay = struct {
         self.clock += 1;
     }
 
-    /// Full POSIX rename, including atomic file replacement AND moving directories
-    /// whose descendants still live lazily in Layer 2!
+    const StagedRenameNode = struct {
+        old_path: []u8,
+        new_path: []u8,
+        kind: EntryKind,
+        mode: u32,
+        bytes: []u8, // file contents or symlink target
+    };
+
+    fn stageSubtreeForRename(
+        self: *const RepoOverlay,
+        old_dir: []const u8,
+        new_dir: []const u8,
+        dir_mode: u32,
+        out: *std.ArrayListUnmanaged(StagedRenameNode),
+    ) FsError!void {
+        try out.append(self.allocator, .{
+            .old_path = try self.allocator.dupe(u8, old_dir),
+            .new_path = try self.allocator.dupe(u8, new_dir),
+            .kind = .dir,
+            .mode = dir_mode,
+            .bytes = &.{},
+        });
+        const children = try self.readdir(self.allocator, old_dir);
+        defer {
+            for (children) |c| self.allocator.free(c.name);
+            self.allocator.free(children);
+        }
+        for (children) |child| {
+            const old_child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ old_dir, child.name });
+            errdefer self.allocator.free(old_child);
+            const new_child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ new_dir, child.name });
+            errdefer self.allocator.free(new_child);
+            switch (child.kind) {
+                .file => {
+                    const bytes = try self.readFile(self.allocator, old_child);
+                    errdefer self.allocator.free(bytes);
+                    try out.append(self.allocator, .{
+                        .old_path = old_child,
+                        .new_path = new_child,
+                        .kind = .file,
+                        .mode = child.mode,
+                        .bytes = bytes,
+                    });
+                },
+                .symlink => {
+                    const target = try self.readLink(self.allocator, old_child);
+                    errdefer self.allocator.free(target);
+                    try out.append(self.allocator, .{
+                        .old_path = old_child,
+                        .new_path = new_child,
+                        .kind = .symlink,
+                        .mode = child.mode,
+                        .bytes = target,
+                    });
+                },
+                .dir => {
+                    defer self.allocator.free(old_child);
+                    defer self.allocator.free(new_child);
+                    try self.stageSubtreeForRename(old_child, new_child, child.mode, out);
+                },
+            }
+        }
+    }
+
+    fn freeStagedNodes(self: *RepoOverlay, nodes: *std.ArrayListUnmanaged(StagedRenameNode)) void {
+        for (nodes.items) |n| {
+            self.allocator.free(n.old_path);
+            self.allocator.free(n.new_path);
+            if (n.bytes.len > 0) self.allocator.free(n.bytes);
+        }
+        nodes.deinit(self.allocator);
+    }
+
+    /// Full POSIX rename, including atomic staged replacement and directory moves over lower trees.
+    /// ALL fallible source/subtree reads complete BEFORE modifying destination or source visibility!
     pub fn rename(self: *RepoOverlay, old_path: []const u8, new_path: []const u8) FsError!void {
+        return self.renameWithFlags(old_path, new_path, 0);
+    }
+
+    pub fn renameWithFlags(self: *RepoOverlay, old_path: []const u8, new_path: []const u8, flags: u32) FsError!void {
+        if ((flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0) return error.InvalidArgument;
+        if ((flags & RENAME_NOREPLACE) != 0 and (flags & RENAME_EXCHANGE) != 0) return error.InvalidArgument;
         if (!manifest_mod.validatePath(old_path) or !manifest_mod.validatePath(new_path)) return error.InvalidPath;
         try self.requireWritable(old_path);
         try self.requireWritable(new_path);
+
         if (std.mem.eql(u8, old_path, new_path)) {
             _ = try self.getattr(old_path);
+            if ((flags & RENAME_NOREPLACE) != 0) return error.AlreadyExists;
             return;
         }
         // Prevent moving a directory inside itself
@@ -697,28 +862,51 @@ pub const RepoOverlay = struct {
         const src_attr = try self.getattr(old_path);
         try self.requireParentDir(new_path);
 
+        var dst_exists = false;
+        var dst_kind: EntryKind = .file;
+        var dst_mode: u32 = 0;
         if (self.getattr(new_path)) |dst_attr| {
-            if (src_attr.kind == .dir and dst_attr.kind != .dir) return error.NotDir;
-            if (src_attr.kind != .dir and dst_attr.kind == .dir) return error.IsDir;
-            if (dst_attr.kind == .dir) {
-                const dst_children = try self.readdir(self.allocator, new_path);
-                defer {
-                    for (dst_children) |c| self.allocator.free(c.name);
-                    self.allocator.free(dst_children);
+            dst_exists = true;
+            dst_kind = dst_attr.kind;
+            dst_mode = dst_attr.mode;
+            if ((flags & RENAME_NOREPLACE) != 0) return error.AlreadyExists;
+            if ((flags & RENAME_EXCHANGE) == 0) {
+                if (src_attr.kind == .dir and dst_attr.kind != .dir) return error.NotDir;
+                if (src_attr.kind != .dir and dst_attr.kind == .dir) return error.IsDir;
+                if (dst_attr.kind == .dir) {
+                    const dst_children = try self.readdir(self.allocator, new_path);
+                    defer {
+                        for (dst_children) |c| self.allocator.free(c.name);
+                        self.allocator.free(dst_children);
+                    }
+                    if (dst_children.len > 0) return error.DirNotEmpty;
                 }
-                if (dst_children.len > 0) return error.DirNotEmpty;
-                try self.rmdir(new_path);
-            } else {
-                try self.unlink(new_path);
             }
         } else |err| switch (err) {
-            error.NotFound => {},
+            error.NotFound => {
+                if ((flags & RENAME_EXCHANGE) != 0) return error.NotFound;
+            },
             else => return err,
         }
 
+        // Handle RENAME_EXCHANGE (atomic swap of two existing entries; supports files/symlinks)
+        if ((flags & RENAME_EXCHANGE) != 0) {
+            if (src_attr.kind == .dir or dst_kind == .dir) return error.InvalidArgument;
+            const src_bytes = if (src_attr.kind == .file) try self.readFile(self.allocator, old_path) else try self.readLink(self.allocator, old_path);
+            defer self.allocator.free(src_bytes);
+            const dst_bytes = if (dst_kind == .file) try self.readFile(self.allocator, new_path) else try self.readLink(self.allocator, new_path);
+            defer self.allocator.free(dst_bytes);
+            // Both reads succeeded — now swap atomically!
+            if (src_attr.kind == .file) try self.createFile(new_path, src_attr.mode, src_bytes) else try self.symlink(new_path, src_bytes);
+            if (dst_kind == .file) try self.createFile(old_path, dst_mode, dst_bytes) else try self.symlink(old_path, dst_bytes);
+            return;
+        }
+
+        // Phase 1: Stage ALL fallible reads BEFORE touching dst or src!
         if (src_attr.kind == .file) {
             const bytes = try self.readFile(self.allocator, old_path);
             defer self.allocator.free(bytes);
+            if (dst_exists) try self.unlink(new_path);
             try self.createFile(new_path, src_attr.mode, bytes);
             try self.unlink(old_path);
             return;
@@ -726,46 +914,60 @@ pub const RepoOverlay = struct {
         if (src_attr.kind == .symlink) {
             const target = try self.readLink(self.allocator, old_path);
             defer self.allocator.free(target);
+            if (dst_exists) try self.unlink(new_path);
             try self.symlink(new_path, target);
             try self.unlink(old_path);
             return;
         }
 
-        // Directory rename: collect full live subtree under old_path, recreate at new_path, remove old_path.
-        try self.renameDirRecursive(old_path, new_path, src_attr.mode);
-    }
+        // Directory rename: stage EVERY descendant blob BEFORE mutating a single entry!
+        var staged: std.ArrayListUnmanaged(StagedRenameNode) = .empty;
+        defer self.freeStagedNodes(&staged);
+        try self.stageSubtreeForRename(old_path, new_path, src_attr.mode, &staged);
 
-    fn renameDirRecursive(self: *RepoOverlay, old_dir: []const u8, new_dir: []const u8, dir_mode: u32) FsError!void {
-        try self.mkdir(new_dir, dir_mode);
-        const children = try self.readdir(self.allocator, old_dir);
-        defer {
-            for (children) |c| self.allocator.free(c.name);
-            self.allocator.free(children);
-        }
-        for (children) |child| {
-            const old_child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ old_dir, child.name });
-            defer self.allocator.free(old_child);
-            const new_child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ new_dir, child.name });
-            defer self.allocator.free(new_child);
-            switch (child.kind) {
-                .file => {
-                    const bytes = try self.readFile(self.allocator, old_child);
-                    defer self.allocator.free(bytes);
-                    try self.createFile(new_child, child.mode, bytes);
-                    try self.unlink(old_child);
-                },
-                .symlink => {
-                    const target = try self.readLink(self.allocator, old_child);
-                    defer self.allocator.free(target);
-                    try self.symlink(new_child, target);
-                    try self.unlink(old_child);
-                },
-                .dir => {
-                    try self.renameDirRecursive(old_child, new_child, child.mode);
-                },
+        // Phase 2: All blobs staged cleanly — now apply destination tree & remove old tree!
+        if (dst_exists) try self.rmdir(new_path);
+        for (staged.items) |node| {
+            switch (node.kind) {
+                .dir => try self.mkdir(node.new_path, node.mode),
+                .file => try self.createFile(node.new_path, node.mode, node.bytes),
+                .symlink => try self.symlink(node.new_path, node.bytes),
             }
         }
-        try self.rmdir(old_dir);
+        // Remove old entries in reverse order (children before parent dirs)
+        var i: usize = staged.items.len;
+        while (i > 0) {
+            i -= 1;
+            const node = staged.items[i];
+            if (node.kind == .dir) {
+                try self.rmdir(node.old_path);
+            } else {
+                try self.unlink(node.old_path);
+            }
+        }
+    }
+
+    /// Metadata-only dirty summary (does NOT read spilled payloads from local disk).
+    pub fn exportDirtySummary(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]DirtySummary {
+        var list: std.ArrayListUnmanaged(DirtySummary) = .empty;
+        errdefer list.deinit(allocator);
+        var it = self.upper.iterator();
+        while (it.next()) |kv| {
+            const u = kv.value_ptr.*;
+            if (u.is_scratch) continue;
+            try list.append(allocator, .{
+                .path = kv.key_ptr.*,
+                .op = u.op,
+                .size = if (u.op == .mkdir or u.op == .tombstone) 0 else if (u.op == .put) u.size else u.data.len,
+            });
+        }
+        const out = try list.toOwnedSlice(allocator);
+        std.mem.sort(DirtySummary, out, {}, struct {
+            fn lessThan(_: void, a: DirtySummary, b: DirtySummary) bool {
+                return std.mem.order(u8, a.path, b.path) == .lt;
+            }
+        }.lessThan);
+        return out;
     }
 
     /// O(dirty) export of tracked (non-scratch) overlay mutations for `status`, `diff`, `commit`,
@@ -812,18 +1014,19 @@ pub const RepoOverlay = struct {
         allocator.free(delta);
     }
 
-    /// Compact binary WAL snapshot for crash recovery & Cloudflare Container sleep/wake durability.
+    /// Checksummed binary WAL2 snapshot for crash recovery & Cloudflare Container sleep/wake durability.
+    /// Format: "WAL2" (4B) + count (u32 LE) + repeated records + trailing 32-byte SHA-256 frame digest.
     pub fn encodeWal(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]u8 {
         const delta = try self.exportDirtyDelta(allocator);
         defer freeDirtyDelta(allocator, delta);
 
-        var total: usize = 8; // "WAL1" + u32 count
+        var total: usize = 8 + 32; // "WAL2" + u32 count + trailing 32-byte SHA-256 checksum
         for (delta) |d| {
             const payload = if (d.op == .put) d.bytes else if (d.op == .symlink) d.target else "";
             total += 1 + 4 + 32 + 2 + d.path.len + 4 + payload.len;
         }
         const out = try allocator.alloc(u8, total);
-        @memcpy(out[0..4], "WAL1");
+        @memcpy(out[0..4], "WAL2");
         std.mem.writeInt(u32, out[4..8], @intCast(delta.len), .little);
         var off: usize = 8;
         for (delta) |d| {
@@ -843,22 +1046,44 @@ pub const RepoOverlay = struct {
             @memcpy(out[off .. off + payload.len], payload);
             off += payload.len;
         }
+        const frame_digest = computeSha256(out[0..off]);
+        @memcpy(out[off .. off + 32], &frame_digest);
+        off += 32;
         assert(off == total);
         return out;
     }
 
+    /// Atomic checksummed WAL2 replay: verifies whole-frame SHA-256, exact EOF, every path,
+    /// and every `put` payload digest into a temporary map BEFORE modifying `self.upper`!
     pub fn replayWal(self: *RepoOverlay, buf: []const u8) FsError!void {
-        if (buf.len < 8 or !std.mem.eql(u8, buf[0..4], "WAL1")) return error.InvalidPath;
+        if (buf.len < 40 or !std.mem.eql(u8, buf[0..4], "WAL2")) return error.CorruptData;
+        const body_end = buf.len - 32;
+        const expected_frame_sha = buf[body_end..buf.len];
+        const actual_frame_sha = computeSha256(buf[0..body_end]);
+        if (!std.mem.eql(u8, expected_frame_sha, &actual_frame_sha)) return error.CorruptData;
+
         const count = std.mem.readInt(u32, buf[4..8], .little);
         var off: usize = 8;
+
+        // Decode into an isolated staging map so any mid-buffer error leaves `self.upper` untouched!
+        var staged: std.StringHashMapUnmanaged(UpperEntry) = .{};
+        errdefer {
+            var it = staged.iterator();
+            while (it.next()) |kv| {
+                self.allocator.free(kv.key_ptr.*);
+                self.freeUpperPayload(kv.value_ptr.*);
+            }
+            staged.deinit(self.allocator);
+        }
+
         for (0..count) |_| {
-            if (off + 43 > buf.len) return error.InvalidPath;
+            if (off + 43 > body_end) return error.CorruptData;
             const op: OverlayOp = switch (buf[off]) {
                 1 => .put,
                 2 => .mkdir,
                 3 => .symlink,
                 4 => .tombstone,
-                else => return error.InvalidPath,
+                else => return error.CorruptData,
             };
             off += 1;
             const mode = std.mem.readInt(u32, buf[off..][0..4], .little);
@@ -868,32 +1093,57 @@ pub const RepoOverlay = struct {
             off += 32;
             const path_len = std.mem.readInt(u16, buf[off..][0..2], .little);
             off += 2;
-            if (off + path_len + 4 > buf.len) return error.InvalidPath;
+            if (off + path_len + 4 > body_end) return error.CorruptData;
             const path = buf[off .. off + path_len];
+            if (!manifest_mod.validatePath(path)) return error.InvalidPath;
             off += path_len;
             const payload_len = std.mem.readInt(u32, buf[off..][0..4], .little);
             off += 4;
-            if (off + payload_len > buf.len) return error.InvalidPath;
+            if (off + payload_len > body_end) return error.CorruptData;
             const payload = buf[off .. off + payload_len];
             off += payload_len;
 
+            var entry: UpperEntry = undefined;
             if (op == .put) {
-                const entry = try self.makePutEntry(path, mode, payload);
-                errdefer self.freeUpperPayload(entry);
-                try self.putUpperOwned(path, entry);
+                const actual_sha = computeSha256(payload);
+                if (!std.mem.eql(u8, &actual_sha, &sha)) return error.CorruptData;
+                entry = try self.makePutEntry(path, mode, payload);
             } else {
                 const data_copy = if (payload.len > 0) try self.allocator.dupe(u8, payload) else &[_]u8{};
-                errdefer if (data_copy.len > 0) self.allocator.free(data_copy);
-                try self.putUpperOwned(path, .{
+                entry = .{
                     .op = op,
                     .mode = mode,
                     .data = data_copy,
                     .size = data_copy.len,
                     .sha256 = sha,
                     .is_scratch = isScratchPath(path),
-                });
+                };
+            }
+            errdefer self.freeUpperPayload(entry);
+
+            if (staged.getPtr(path)) |existing| {
+                self.freeUpperPayload(existing.*);
+                existing.* = entry;
+            } else {
+                const owned_key = try self.allocator.dupe(u8, path);
+                errdefer self.allocator.free(owned_key);
+                try staged.put(self.allocator, owned_key, entry);
             }
         }
+        if (off != body_end) return error.CorruptData;
+
+        // Entire WAL2 frame verified cleanly! Commit staged entries into `self.upper`.
+        var it = staged.iterator();
+        while (it.next()) |kv| {
+            if (self.upper.getPtr(kv.key_ptr.*)) |existing| {
+                self.freeUpperPayload(existing.*);
+                existing.* = kv.value_ptr.*;
+                self.allocator.free(kv.key_ptr.*);
+            } else {
+                try self.upper.put(self.allocator, kv.key_ptr.*, kv.value_ptr.*);
+            }
+        }
+        staged.deinit(self.allocator);
         self.clock += 1;
     }
 };

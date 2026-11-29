@@ -101,6 +101,22 @@ const SpillAdapter = struct {
     }
 };
 
+const WalAdapter = struct {
+    allocator: std.mem.Allocator,
+    store: *sfs.disk_store.DiskOverlayStore,
+
+    fn asVtable(self: *WalAdapter) core.vfs.WalSyncHook {
+        return .{ .ctx = self, .syncRepoFn = syncRepoImpl };
+    }
+
+    fn syncRepoImpl(ctx: *anyopaque, repo_id: []const u8, overlay: *const core.overlay.RepoOverlay) core.overlay.FsError!void {
+        const self: *WalAdapter = @ptrCast(@alignCast(ctx));
+        const wal = try overlay.encodeWal(self.allocator);
+        defer self.allocator.free(wal);
+        if (!self.store.saveWal(repo_id, wal)) return error.BlobUnavailable;
+    }
+};
+
 const CtlThreadCtx = struct {
     listen_fd: posix.fd_t,
     state: *sfs.ctl.DaemonState,
@@ -113,11 +129,31 @@ fn runCtlLoop(ctx: CtlThreadCtx) void {
         var len: c.socklen_t = @sizeOf(c.sockaddr.in);
         const client = c.accept(ctx.listen_fd, @ptrCast(&addr), &len);
         if (client < 0) continue;
-        ctx.mutex.lock();
-        sfs.ctl.handleControlConnection(ctx.state, @intCast(client));
-        ctx.mutex.unlock();
+        const cfd: posix.fd_t = @intCast(client);
+        defer _ = c.close(cfd);
+
+        // Read & frame HTTP request OUTSIDE the global VFS mutex (slow clients never stall FUSE/NFS!)
+        switch (sfs.ctl.readControlRequest(ctx.state.allocator, cfd)) {
+            .ok => |parsed_val| {
+                var parsed = parsed_val;
+                defer parsed.deinit();
+                ctx.mutex.lock();
+                const resp = sfs.ctl.dispatchControlRequest(ctx.state, &parsed);
+                ctx.mutex.unlock();
+                defer if (resp.body.len > 0) ctx.state.allocator.free(resp.body);
+                sfs.ctl.sendHttp(cfd, resp.status, "application/json", resp.body);
+            },
+            .bad_request => sfs.ctl.sendHttp(cfd, 400, "application/json", "{\"error\":\"bad_request\"}"),
+            .payload_too_large => sfs.ctl.sendHttp(cfd, 413, "application/json", "{\"error\":\"payload_too_large\"}"),
+            .closed => {},
+        }
     }
 }
+
+var active_nfs_workers = std.atomic.Value(u32).init(0);
+const max_nfs_workers: u32 = 32;
+const max_nfs_record_bytes: usize = 4 * 1024 * 1024;
+const max_nfs_fragments: usize = 64;
 
 const NfsConnCtx = struct {
     allocator: std.mem.Allocator,
@@ -127,30 +163,53 @@ const NfsConnCtx = struct {
 };
 
 fn serveNfsConnLocked(ctx: NfsConnCtx) void {
+    defer _ = active_nfs_workers.fetchSub(1, .release);
     defer _ = c.close(ctx.client_fd);
+
+    var tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
+    _ = c.setsockopt(ctx.client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+
     while (!shutdown_flag.load(.acquire)) {
         var full_msg: std.ArrayListUnmanaged(u8) = .empty;
         defer full_msg.deinit(ctx.allocator);
 
         var last_frag = false;
+        var frag_count: usize = 0;
         while (!last_frag) {
+            if (shutdown_flag.load(.acquire)) return;
+            frag_count += 1;
+            if (frag_count > max_nfs_fragments) return;
+
             var hdr: [4]u8 = undefined;
             var got: usize = 0;
             while (got < 4) {
+                if (shutdown_flag.load(.acquire)) return;
                 const n = c.read(ctx.client_fd, hdr[got..].ptr, 4 - got);
-                if (n <= 0) return;
+                if (n < 0) {
+                    const e = posix.errno(n);
+                    if (e == .AGAIN or e == .INTR) continue;
+                    return;
+                }
+                if (n == 0) return;
                 got += @intCast(n);
             }
             const mark = std.mem.readInt(u32, &hdr, .big);
             last_frag = (mark & 0x8000_0000) != 0;
             const frag_len: usize = mark & 0x7fff_ffff;
-            if (frag_len > 4 * 1024 * 1024) return;
             const old_len = full_msg.items.len;
-            full_msg.resize(ctx.allocator, old_len + frag_len) catch return;
+            const sum = @addWithOverflow(old_len, frag_len);
+            if (sum[1] != 0 or sum[0] > max_nfs_record_bytes) return;
+            full_msg.resize(ctx.allocator, sum[0]) catch return;
             var fgot: usize = 0;
             while (fgot < frag_len) {
+                if (shutdown_flag.load(.acquire)) return;
                 const n = c.read(ctx.client_fd, full_msg.items.ptr + old_len + fgot, frag_len - fgot);
-                if (n <= 0) return;
+                if (n < 0) {
+                    const e = posix.errno(n);
+                    if (e == .AGAIN or e == .INTR) continue;
+                    return;
+                }
+                if (n == 0) return;
                 fgot += @intCast(n);
             }
         }
@@ -165,13 +224,16 @@ fn serveNfsConnLocked(ctx: NfsConnCtx) void {
 
         var rm: [4]u8 = undefined;
         std.mem.writeInt(u32, &rm, @as(u32, @intCast(reply.len)) | 0x8000_0000, .big);
-        if (c.write(ctx.client_fd, &rm, 4) != 4) return;
-        var sent: usize = 0;
-        while (sent < reply.len) {
-            const n = c.write(ctx.client_fd, reply.ptr + sent, reply.len - sent);
-            if (n <= 0) return;
-            sent += @intCast(n);
-        }
+        if (!sfs.disk_store.writeAllFd(ctx.client_fd, &rm)) return;
+        if (!sfs.disk_store.writeAllFd(ctx.client_fd, reply)) return;
+    }
+}
+
+fn waitForNfsWorkersDrain() void {
+    var spins: usize = 0;
+    while (active_nfs_workers.load(.acquire) > 0 and spins < 400) : (spins += 1) {
+        var req: c.timespec = .{ .sec = 0, .nsec = 10_000_000 }; // 10 ms
+        _ = c.nanosleep(&req, null);
     }
 }
 
@@ -192,7 +254,9 @@ pub fn main(init: std.process.Init) !void {
         var actor: []const u8 = "will";
         var bearer_token: ?[]const u8 = null;
         var sandbox_id: []const u8 = "sbx_default";
-        var cache_dir: []const u8 = "/tmp/sfs-cache";
+        var default_cache_buf: [64]u8 = undefined;
+        const default_cache_dir = std.fmt.bufPrint(&default_cache_buf, "/tmp/sfs-cache-{d}", .{c.getuid()}) catch "/tmp/sfs-cache";
+        var cache_dir: []const u8 = default_cache_dir;
         var overlay_dir: ?[]const u8 = null;
         var cache_max_bytes: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB bounded LRU
         var mode: []const u8 = "nfs";
@@ -248,11 +312,16 @@ pub fn main(init: std.process.Init) !void {
 
         var vfs = try core.vfs.Vfs.init(allocator, backend.blobSource(), backend.repoLoader());
         defer vfs.deinit();
+        vfs.instance_id = sfs.disk_store.bootEntropyU64();
 
         var disk_overlay = if (overlay_dir) |od| sfs.disk_store.DiskOverlayStore.init(allocator, od) else null;
         var spill_adapter = if (disk_overlay != null) SpillAdapter{ .store = &disk_overlay.? } else null;
+        var wal_adapter = if (disk_overlay != null) WalAdapter{ .allocator = allocator, .store = &disk_overlay.? } else null;
         if (spill_adapter != null) {
             vfs.setSpillStore(spill_adapter.?.asVtable(), 4096);
+        }
+        if (wal_adapter != null) {
+            vfs.setWalHook(wal_adapter.?.asVtable());
         }
 
         var state = sfs.ctl.DaemonState{
@@ -263,10 +332,15 @@ pub fn main(init: std.process.Init) !void {
             .bearer_token = if (bearer_token) |t| try allocator.dupe(u8, t) else null,
             .backend = &backend,
             .vfs = &vfs,
+            .overlay_store = if (disk_overlay != null) &disk_overlay.? else null,
         };
         defer state.deinit();
 
-        const hydrated = state.hydrateFromHub() catch 0;
+        const hydrated = state.hydrateFromHub() catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "{{\"stage\":\"startup_hydrate\",\"error\":\"{s}\",\"sandboxId\":\"{s}\"}}\n", .{ @errorName(err), sandbox_id }) catch "startup hydration failed\n";
+            writeStderr(msg);
+            std.process.exit(1);
+        };
 
         var mutex: OsMutex = .{};
         mutex.init();
@@ -274,18 +348,23 @@ pub fn main(init: std.process.Init) !void {
 
         const ctl_bound = try sfs.nfs.bindLoopbackTcp(ctl_port);
         defer _ = c.close(ctl_bound.fd);
+        var accept_tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
+        _ = c.setsockopt(ctl_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
 
         const ctl_thread = try std.Thread.spawn(.{}, runCtlLoop, .{CtlThreadCtx{
             .listen_fd = ctl_bound.fd,
             .state = &state,
             .mutex = &mutex,
         }});
-        ctl_thread.detach();
+        defer {
+            shutdown_flag.store(true, .release);
+            ctl_thread.join();
+        }
 
         if (std.mem.eql(u8, mode, "fuse")) {
             if (builtin.os.tag != .linux) {
                 writeStderr("fuse mode requires Linux; use --mode nfs on macOS\n");
-                return;
+                std.process.exit(1);
             }
             const mp = mountpoint orelse "/s";
             const fuse_fd = try sfs.fuse.openAndMountLinuxFuse(allocator, mp);
@@ -296,27 +375,36 @@ pub fn main(init: std.process.Init) !void {
 
             const ready_line = try std.fmt.allocPrint(
                 allocator,
-                "{{\"ready\":true,\"mode\":\"fuse\",\"mount\":\"{s}\",\"sandboxId\":\"{s}\",\"ctlPort\":{d},\"hydratedOverlayEntries\":{d}}}\n",
-                .{ mp, sandbox_id, ctl_bound.port, hydrated },
+                "{{\"ready\":true,\"mode\":\"fuse\",\"mount\":\"{s}\",\"sandboxId\":\"{s}\",\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
+                .{ mp, sandbox_id, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
             );
             defer allocator.free(ready_line);
             writeStdout(ready_line);
 
             sfs.fuse.serveDevFuseFd(allocator, &vfs, fuse_fd, &mutex, OsMutex.lockOpaque, OsMutex.unlockOpaque, &shutdown_flag);
 
+            shutdown_flag.store(true, .release);
             mutex.lock();
-            _ = state.flushOverlayToHub() catch {};
+            if (state.flushOverlayToHub()) |_| {} else |err| {
+                const wal_saved = state.persistAllLocalWals();
+                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d}}}\n", .{ @errorName(err), wal_saved }) catch "";
+                if (diag.len > 0) {
+                    writeStderr(diag);
+                    allocator.free(diag);
+                }
+            }
             mutex.unlock();
             return;
         }
 
         const nfs_bound = try sfs.nfs.bindLoopbackTcp(nfs_port);
         defer _ = c.close(nfs_bound.fd);
+        _ = c.setsockopt(nfs_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
 
         const ready_line = try std.fmt.allocPrint(
             allocator,
-            "{{\"ready\":true,\"mode\":\"nfs\",\"sandboxId\":\"{s}\",\"nfsPort\":{d},\"ctlPort\":{d},\"hydratedOverlayEntries\":{d}}}\n",
-            .{ sandbox_id, nfs_bound.port, ctl_bound.port, hydrated },
+            "{{\"ready\":true,\"mode\":\"nfs\",\"sandboxId\":\"{s}\",\"nfsPort\":{d},\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
+            .{ sandbox_id, nfs_bound.port, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
         );
         defer allocator.free(ready_line);
         writeStdout(ready_line);
@@ -326,20 +414,36 @@ pub fn main(init: std.process.Init) !void {
             var len: c.socklen_t = @sizeOf(c.sockaddr.in);
             const client = c.accept(nfs_bound.fd, @ptrCast(&addr), &len);
             if (client < 0) continue;
+            if (active_nfs_workers.load(.acquire) >= max_nfs_workers) {
+                _ = c.close(client);
+                continue;
+            }
+            _ = active_nfs_workers.fetchAdd(1, .acq_rel);
             const t = std.Thread.spawn(.{}, serveNfsConnLocked, .{NfsConnCtx{
                 .allocator = allocator,
                 .client_fd = @intCast(client),
                 .vfs = &vfs,
                 .mutex = &mutex,
             }}) catch {
+                _ = active_nfs_workers.fetchSub(1, .release);
                 _ = c.close(client);
                 continue;
             };
             t.detach();
         }
 
+        shutdown_flag.store(true, .release);
+        waitForNfsWorkersDrain();
+
         mutex.lock();
-        _ = state.flushOverlayToHub() catch {};
+        if (state.flushOverlayToHub()) |_| {} else |err| {
+            const wal_saved = state.persistAllLocalWals();
+            const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d}}}\n", .{ @errorName(err), wal_saved }) catch "";
+            if (diag.len > 0) {
+                writeStderr(diag);
+                allocator.free(diag);
+            }
+        }
         mutex.unlock();
         return;
     }
@@ -368,6 +472,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
         return;
     }
 
@@ -376,6 +481,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
         return;
     }
 
@@ -392,6 +498,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
         return;
     }
 
@@ -402,6 +509,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
         return;
     }
 
@@ -417,6 +525,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
         return;
     }
 
@@ -425,15 +534,30 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(path);
         const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", path, "cli", null, null, "");
         defer allocator.free(resp.body);
+        if (resp.status >= 400) {
+            writeStderr(resp.body);
+            std.process.exit(1);
+        }
 
         const DirtyItem = struct { path: []const u8 };
-        const StatusJson = struct { clock: u64 = 1, dirty: []DirtyItem = &.{} };
+        const StatusJson = struct { instanceId: u64 = 1, clock: u64 = 1, dirty: []DirtyItem = &.{} };
         const parsed = try std.json.parseFromSlice(StatusJson, allocator, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
-        var clk_buf: [32]u8 = undefined;
-        const clk_str = std.fmt.bufPrint(&clk_buf, "sfs:{d}\x00", .{parsed.value.clock}) catch unreachable;
+        const prev_token: ?[]const u8 = if (positional.items.len >= 3) positional.items[2] else null;
+        var prefix_buf: [48]u8 = undefined;
+        const expected_prefix = std.fmt.bufPrint(&prefix_buf, "sfs:{d}:", .{parsed.value.instanceId}) catch unreachable;
+
+        var clk_buf: [64]u8 = undefined;
+        const clk_str = std.fmt.bufPrint(&clk_buf, "sfs:{d}:{d}\x00", .{ parsed.value.instanceId, parsed.value.clock }) catch unreachable;
         writeStdout(clk_str);
+
+        // If caller passed an unknown or different-instance token (e.g. after daemon restart/rebind),
+        // emit "/" (Git fsmonitor v2 full-rescan signal) followed by dirty paths!
+        const token_matches_instance = if (prev_token) |pt| std.mem.startsWith(u8, pt, expected_prefix) else false;
+        if (!token_matches_instance and prev_token != null and !std.mem.eql(u8, prev_token.?, "0")) {
+            writeStdout("/\x00");
+        }
         for (parsed.value.dirty) |d| {
             writeStdout(d.path);
             writeStdout("\x00");
@@ -442,4 +566,5 @@ pub fn main(init: std.process.Init) !void {
     }
 
     writeStderr("unknown command or missing arguments\n");
+    std.process.exit(1);
 }

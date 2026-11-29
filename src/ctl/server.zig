@@ -1,4 +1,13 @@
 //! Local HTTP/JSON Control Plane for `sfsd`.
+//!
+//! Hardened properties:
+//! - Bounded HTTP request framing read OUTSIDE the global VFS mutex (slow clients never stall FUSE/NFS).
+//! - Exact `baseCommitId` hydration (`loadRepoAtCommit`) with server-derived `writable` permissions.
+//! - Exact upper-map snapshot reconstruction (`hydrateEntryExact`) + local `WAL2` crash recovery.
+//! - Generation-guarded overlay flush (`expectedGeneration` CAS); refuses flushing unhydrated state.
+//! - Atomic `rebind` (stages target sandbox before swapping; leaves active sandbox intact on error).
+//! - Metadata-only `/ctl/status` (`exportDirtySummary`, never loads spilled payloads from disk).
+//! - Zero double-frees, escaped JSON everywhere, and structured status/error codes (`409` conflict, etc.).
 
 const std = @import("std");
 const c = std.c;
@@ -11,6 +20,35 @@ const vfs_mod = core.vfs;
 const manifest_mod = core.manifest;
 const overlay_mod = core.overlay;
 
+pub const ControlError = error{
+    NotFound,
+    AccessDenied,
+    Conflict,
+    NotHydrated,
+    HttpError,
+    InvalidResponse,
+    OutOfMemory,
+};
+
+pub const ParsedControlRequest = struct {
+    allocator: std.mem.Allocator,
+    raw: []u8,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+
+    pub fn deinit(self: *ParsedControlRequest) void {
+        self.allocator.free(self.raw);
+    }
+};
+
+pub const ReadRequestResult = union(enum) {
+    ok: ParsedControlRequest,
+    bad_request,
+    payload_too_large,
+    closed,
+};
+
 pub const DaemonState = struct {
     allocator: std.mem.Allocator,
     sandbox_id: []u8,
@@ -19,6 +57,9 @@ pub const DaemonState = struct {
     bearer_token: ?[]u8,
     backend: *http_client.HubBackend,
     vfs: *vfs_mod.Vfs,
+    overlay_store: ?*disk_store.DiskOverlayStore = null,
+    hydrated_ok: bool = false,
+    sandbox_generation: u64 = 0,
 
     pub fn deinit(self: *DaemonState) void {
         self.allocator.free(self.sandbox_id);
@@ -27,24 +68,45 @@ pub const DaemonState = struct {
         if (self.bearer_token) |t| self.allocator.free(t);
     }
 
+    pub fn persistAllLocalWals(self: *DaemonState) usize {
+        const store = self.overlay_store orelse return 0;
+        var saved: usize = 0;
+        var it = self.vfs.repos.iterator();
+        while (it.next()) |kv| {
+            const m = kv.value_ptr.*;
+            const wal = m.overlay.encodeWal(self.allocator) catch continue;
+            defer self.allocator.free(wal);
+            if (store.saveWal(m.repo_id, wal)) saved += 1;
+        }
+        return saved;
+    }
+
     pub fn flushOverlayToHub(self: *DaemonState) !usize {
+        if (!self.hydrated_ok) return error.NotHydrated;
+
         var json_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer json_buf.deinit(self.allocator);
 
-        try json_buf.appendSlice(self.allocator, "{\"mounts\":[");
+        if (self.sandbox_generation > 0) {
+            const g_hdr = try std.fmt.allocPrint(self.allocator, "{{\"expectedGeneration\":{d},\"mounts\":[", .{self.sandbox_generation});
+            defer self.allocator.free(g_hdr);
+            try json_buf.appendSlice(self.allocator, g_hdr);
+        } else {
+            try json_buf.appendSlice(self.allocator, "{\"mounts\":[");
+        }
         var first_m = true;
         var rit = self.vfs.repos.iterator();
         while (rit.next()) |kv| {
             const m = kv.value_ptr.*;
             if (!first_m) try json_buf.append(self.allocator, ',');
             first_m = false;
-            const m_item = try std.fmt.allocPrint(
-                self.allocator,
-                "{{\"repoId\":\"{s}\",\"ref\":\"{s}\",\"baseCommitId\":\"{s}\",\"writable\":{s}}}",
-                .{ m.repo_id, m.ref_name, m.base_commit_id, if (m.overlay.writable) "true" else "false" },
-            );
-            defer self.allocator.free(m_item);
-            try json_buf.appendSlice(self.allocator, m_item);
+            try json_buf.appendSlice(self.allocator, "{\"repoId\":");
+            try http_client.appendJsonString(self.allocator, &json_buf, m.repo_id);
+            try json_buf.appendSlice(self.allocator, ",\"ref\":");
+            try http_client.appendJsonString(self.allocator, &json_buf, m.ref_name);
+            try json_buf.appendSlice(self.allocator, ",\"baseCommitId\":");
+            try http_client.appendJsonString(self.allocator, &json_buf, m.base_commit_id);
+            try json_buf.appendSlice(self.allocator, if (m.overlay.writable) ",\"writable\":true}" else ",\"writable\":false}");
         }
         try json_buf.appendSlice(self.allocator, "],\"overlay\":[");
 
@@ -86,16 +148,37 @@ pub const DaemonState = struct {
         defer self.allocator.free(path);
         const resp = try http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items);
         defer self.allocator.free(resp.body);
+        if (resp.status == 409) return error.Conflict;
+        if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status != 200 and resp.status != 201) return error.HttpError;
+
+        const GenJson = struct { generation: u64 = 0 };
+        if (std.json.parseFromSlice(GenJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true })) |p| {
+            defer p.deinit();
+            if (p.value.generation > 0) self.sandbox_generation = p.value.generation;
+        } else |_| {}
+
+        // Also persist local WAL2 checkpoints so abrupt crash still retains latest state
+        _ = self.persistAllLocalWals();
         return total_entries;
     }
 
-    pub fn hydrateFromHub(self: *DaemonState) !usize {
-        const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id});
+    /// Stage hydration of `target_sandbox_id` into an isolated mount map, verify every entry,
+    /// replay any local WAL2 crash checkpoint, and atomically swap into `self.vfs` on success!
+    pub fn hydrateSandboxAtomic(self: *DaemonState, target_sandbox_id: []const u8, allow_not_found: bool) !usize {
+        const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{target_sandbox_id});
         defer self.allocator.free(path);
         const resp = try http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "");
         defer self.allocator.free(resp.body);
-        if (resp.status == 404) return 0;
+        if (resp.status == 404) {
+            if (allow_not_found) {
+                self.hydrated_ok = true;
+                self.sandbox_generation = 0;
+                return 0;
+            }
+            return error.NotFound;
+        }
+        if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status != 200) return error.HttpError;
 
         const MountJson = struct {
@@ -113,6 +196,7 @@ pub const DaemonState = struct {
             target: ?[]const u8 = null,
         };
         const SandboxJson = struct {
+            generation: u64 = 1,
             mounts: []MountJson = &.{},
             overlay: []OverlayJson = &.{},
         };
@@ -120,47 +204,129 @@ pub const DaemonState = struct {
         const parsed = try std.json.parseFromSlice(SandboxJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
-        for (parsed.value.mounts) |m| {
-            const slash = std.mem.indexOfScalar(u8, m.repoId, '/') orelse continue;
-            const org = m.repoId[0..slash];
-            const repo = m.repoId[slash + 1 ..];
-            const loaded = try self.backend.loadRepoAtRef(self.allocator, org, repo, m.ref);
-            const mounted = try self.allocator.create(vfs_mod.MountedRepo);
-            mounted.* = .{
-                .repo_id = try self.allocator.dupe(u8, m.repoId),
-                .org = try self.allocator.dupe(u8, org),
-                .name = try self.allocator.dupe(u8, repo),
-                .ref_name = loaded.ref_name,
-                .base_commit_id = loaded.base_commit_id,
-                .overlay = overlay_mod.RepoOverlay.init(self.allocator, loaded.manifest, m.writable, self.backend.blobSource()),
-            };
-            if (self.vfs.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.vfs.spill_threshold);
-            try self.vfs.repos.put(self.allocator, mounted.repo_id, mounted);
+        var staged_repos: std.StringHashMapUnmanaged(*vfs_mod.MountedRepo) = .{};
+        errdefer {
+            var it = staged_repos.iterator();
+            while (it.next()) |kv| {
+                const m = kv.value_ptr.*;
+                m.overlay.deinit();
+                self.allocator.free(m.repo_id);
+                self.allocator.free(m.org);
+                self.allocator.free(m.name);
+                self.allocator.free(m.ref_name);
+                self.allocator.free(m.base_commit_id);
+                self.allocator.destroy(m);
+            }
+            staged_repos.deinit(self.allocator);
         }
 
-        for (parsed.value.overlay) |e| {
-            const mounted = self.vfs.repos.get(e.repoId) orelse continue;
-            if (std.mem.eql(u8, e.op, "mkdir")) {
-                mounted.overlay.mkdir(e.path, e.mode) catch {};
+        // Phase 1: Mount every saved repo at its EXACT saved `baseCommitId` with server-derived `writable`!
+        for (parsed.value.mounts) |m| {
+            const slash = std.mem.indexOfScalar(u8, m.repoId, '/') orelse return error.InvalidResponse;
+            const org = m.repoId[0..slash];
+            const repo = m.repoId[slash + 1 ..];
+            var loaded = try self.backend.loadRepoAtCommit(self.allocator, org, repo, m.ref, m.baseCommitId);
+            errdefer {
+                loaded.manifest.deinit();
+                self.allocator.free(loaded.ref_name);
+                self.allocator.free(loaded.base_commit_id);
             }
+            const mounted = try self.allocator.create(vfs_mod.MountedRepo);
+            errdefer self.allocator.destroy(mounted);
+            const rid_copy = try self.allocator.dupe(u8, m.repoId);
+            errdefer self.allocator.free(rid_copy);
+            const org_copy = try self.allocator.dupe(u8, org);
+            errdefer self.allocator.free(org_copy);
+            const name_copy = try self.allocator.dupe(u8, repo);
+            errdefer self.allocator.free(name_copy);
+
+            mounted.* = .{
+                .repo_id = rid_copy,
+                .org = org_copy,
+                .name = name_copy,
+                .ref_name = loaded.ref_name,
+                .base_commit_id = loaded.base_commit_id,
+                .overlay = overlay_mod.RepoOverlay.init(self.allocator, loaded.manifest, loaded.writable, self.backend.blobSource()),
+            };
+            if (self.vfs.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.vfs.spill_threshold);
+            try staged_repos.put(self.allocator, mounted.repo_id, mounted);
         }
+
+        // Phase 2: Reconstruct exact upper-map entries (validating every repo, op, path, and digest!)
+        var applied_count: usize = 0;
         for (parsed.value.overlay) |e| {
-            const mounted = self.vfs.repos.get(e.repoId) orelse continue;
+            const mounted = staged_repos.get(e.repoId) orelse return error.InvalidResponse;
             if (std.mem.eql(u8, e.op, "put")) {
-                const hex = e.sha256 orelse continue;
-                const sha = manifest_mod.hexToSha256(hex) catch continue;
+                const hex = e.sha256 orelse return error.InvalidResponse;
+                const sha = manifest_mod.hexToSha256(hex) catch return error.InvalidResponse;
                 const bytes = try self.backend.blobSource().read(self.allocator, sha);
                 defer self.allocator.free(bytes);
-                try mounted.overlay.createFile(e.path, e.mode, bytes);
+                try mounted.overlay.hydrateEntryExact(e.path, .put, e.mode, bytes, "");
+                applied_count += 1;
+            } else if (std.mem.eql(u8, e.op, "mkdir")) {
+                try mounted.overlay.hydrateEntryExact(e.path, .mkdir, e.mode, "", "");
+                applied_count += 1;
             } else if (std.mem.eql(u8, e.op, "symlink")) {
-                try mounted.overlay.symlink(e.path, e.target orelse "");
+                try mounted.overlay.hydrateEntryExact(e.path, .symlink, e.mode, "", e.target orelse "");
+                applied_count += 1;
             } else if (std.mem.eql(u8, e.op, "tombstone")) {
-                mounted.overlay.unlink(e.path) catch {
-                    mounted.overlay.rmdir(e.path) catch {};
-                };
+                try mounted.overlay.hydrateEntryExact(e.path, .tombstone, 0, "", "");
+                applied_count += 1;
+            } else {
+                return error.InvalidResponse;
             }
         }
-        return parsed.value.overlay.len;
+
+        // Phase 3: Replay any local fsynced WAL2 crash checkpoints on top of hydrated mounts!
+        if (self.overlay_store) |store| {
+            var it = staged_repos.iterator();
+            while (it.next()) |kv| {
+                const mounted = kv.value_ptr.*;
+                if (store.loadWal(self.allocator, mounted.repo_id)) |wal_bytes| {
+                    defer self.allocator.free(wal_bytes);
+                    mounted.overlay.replayWal(wal_bytes) catch {};
+                    const summary = mounted.overlay.exportDirtySummary(self.allocator) catch &.{};
+                    defer if (summary.len > 0) self.allocator.free(summary);
+                    if (summary.len > applied_count) applied_count = summary.len;
+                }
+            }
+        }
+
+        // Phase 4: Atomic swap into live VFS & clean up previous mounts!
+        var old_it = self.vfs.repos.iterator();
+        while (old_it.next()) |kv| {
+            const m = kv.value_ptr.*;
+            m.overlay.deinit();
+            self.allocator.free(m.repo_id);
+            self.allocator.free(m.org);
+            self.allocator.free(m.name);
+            self.allocator.free(m.ref_name);
+            self.allocator.free(m.base_commit_id);
+            self.allocator.destroy(m);
+        }
+        self.vfs.repos.deinit(self.allocator);
+        self.vfs.repos = staged_repos;
+        self.vfs.instance_id +%= 1;
+
+        self.hydrated_ok = true;
+        self.sandbox_generation = parsed.value.generation;
+        return applied_count;
+    }
+
+    pub fn hydrateFromHub(self: *DaemonState) !usize {
+        return self.hydrateSandboxAtomic(self.sandbox_id, true);
+    }
+
+    pub fn rebindSandbox(self: *DaemonState, new_sandbox_id: []const u8) !usize {
+        const new_id_copy = try self.allocator.dupe(u8, new_sandbox_id);
+        errdefer self.allocator.free(new_id_copy);
+        // Save local WAL checkpoints for current sandbox before switching
+        _ = self.persistAllLocalWals();
+        // Hydrate target (404 MUST fail and leave current sandbox active!)
+        const count = try self.hydrateSandboxAtomic(new_id_copy, false);
+        self.allocator.free(self.sandbox_id);
+        self.sandbox_id = new_id_copy;
+        return count;
     }
 
     pub fn commitRepo(self: *DaemonState, repo_id: []const u8, message: []const u8) ![]u8 {
@@ -206,21 +372,28 @@ pub const DaemonState = struct {
         const commit_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits", .{repo_id});
         defer self.allocator.free(commit_path);
         const resp = try http_client.httpRequest(self.allocator, self.hub_url, "POST", commit_path, self.actor, self.bearer_token, "application/json", body.items);
+        // Single owner on error paths (NO double-free!)
         errdefer self.allocator.free(resp.body);
-        if (resp.status == 401 or resp.status == 403) {
-            self.allocator.free(resp.body);
-            return error.AccessDenied;
-        }
-        if (resp.status != 200 and resp.status != 201) {
-            self.allocator.free(resp.body);
-            return error.HttpError;
-        }
+        if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
+        if (resp.status == 409) return error.Conflict;
+        if (resp.status != 200 and resp.status != 201) return error.HttpError;
 
-        const loaded = try self.backend.loadRepoAtRef(self.allocator, mounted.org, mounted.name, mounted.ref_name);
+        // Parse the EXACT returned commitId and fetch its pinned manifest (never mutable ref!)
+        const CommitRespJson = struct { commitId: []const u8 };
+        const parsed = std.json.parseFromSlice(CommitRespJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
+        defer parsed.deinit();
+
+        var loaded = try self.backend.loadRepoAtCommit(self.allocator, mounted.org, mounted.name, mounted.ref_name, parsed.value.commitId);
+        errdefer {
+            loaded.manifest.deinit();
+            self.allocator.free(loaded.ref_name);
+            self.allocator.free(loaded.base_commit_id);
+        }
+        try mounted.overlay.advanceBase(loaded.manifest, true);
         self.allocator.free(mounted.base_commit_id);
         self.allocator.free(loaded.ref_name);
         mounted.base_commit_id = loaded.base_commit_id;
-        mounted.overlay.advanceBase(loaded.manifest, true);
+        if (self.overlay_store) |store| store.removeWal(mounted.repo_id);
         return resp.body;
     }
 
@@ -238,189 +411,287 @@ pub const DaemonState = struct {
     }
 };
 
-fn sendHttp(fd: posix.fd_t, status: u16, content_type: []const u8, body: []const u8) void {
+pub fn sendHttp(fd: posix.fd_t, status: u16, content_type: []const u8, body: []const u8) void {
+    const reason: []const u8 = switch (status) {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        else => "Internal Server Error",
+    };
     var hdr_buf: [256]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
-        "HTTP/1.1 {d} OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ status, content_type, body.len },
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, reason, content_type, body.len },
     ) catch return;
     _ = disk_store.writeAllFd(fd, hdr);
     if (body.len > 0) _ = disk_store.writeAllFd(fd, body);
 }
 
-fn parseContentLength(header_part: []const u8) usize {
+const ContentLengthParse = union(enum) {
+    none,
+    value: usize,
+    invalid,
+};
+
+pub fn parseContentLengthStrict(header_part: []const u8) ContentLengthParse {
     var lines = std.mem.splitSequence(u8, header_part, "\r\n");
     _ = lines.next();
+    var found: ?usize = null;
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch 0;
+            const parsed = std.fmt.parseInt(usize, val, 10) catch return .invalid;
+            if (found) |prev| {
+                if (prev != parsed) return .invalid;
+            } else {
+                found = parsed;
+            }
         }
     }
-    return 0;
+    return if (found) |v| .{ .value = v } else .none;
 }
 
-pub fn handleControlConnection(state: *DaemonState, client_fd: posix.fd_t) void {
-    defer _ = c.close(client_fd);
-    const alloc = state.allocator;
+/// Read and frame a bounded HTTP request from `client_fd` WITHOUT holding the VFS mutex!
+pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t) ReadRequestResult {
+    var tv: c.timeval = .{ .sec = 5, .usec = 0 };
+    _ = c.setsockopt(client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
 
     var req_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer req_buf.deinit(alloc);
+    errdefer req_buf.deinit(allocator);
 
     var tmp: [8192]u8 = undefined;
     var header_end: ?usize = null;
     var expected_total: usize = 0;
+    const max_req_bytes: usize = 1024 * 1024;
 
-    while (req_buf.items.len < 1024 * 1024) {
+    while (req_buf.items.len <= max_req_bytes) {
         const n = c.read(client_fd, &tmp, tmp.len);
         if (n < 0) {
             if (posix.errno(n) == .INTR) continue;
-            return;
+            req_buf.deinit(allocator);
+            return .closed;
         }
         if (n == 0) break;
-        req_buf.appendSlice(alloc, tmp[0..@intCast(n)]) catch return;
+        req_buf.appendSlice(allocator, tmp[0..@intCast(n)]) catch {
+            req_buf.deinit(allocator);
+            return .payload_too_large;
+        };
         if (header_end == null) {
             if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |idx| {
                 header_end = idx;
-                const cl = parseContentLength(req_buf.items[0..idx]);
-                expected_total = idx + 4 + cl;
-                if (expected_total > 1024 * 1024) {
-                    sendHttp(client_fd, 413, "application/json", "{\"error\":\"payload_too_large\"}");
-                    return;
+                const cl = switch (parseContentLengthStrict(req_buf.items[0..idx])) {
+                    .none => @as(usize, 0),
+                    .value => |v| v,
+                    .invalid => {
+                        req_buf.deinit(allocator);
+                        return .bad_request;
+                    },
+                };
+                const sum1 = @addWithOverflow(idx, @as(usize, 4));
+                const sum2 = @addWithOverflow(sum1[0], cl);
+                if (sum1[1] != 0 or sum2[1] != 0 or sum2[0] > max_req_bytes) {
+                    req_buf.deinit(allocator);
+                    return .payload_too_large;
                 }
+                expected_total = sum2[0];
+            } else if (req_buf.items.len > 65536) {
+                req_buf.deinit(allocator);
+                return .payload_too_large;
             }
         }
         if (header_end != null and req_buf.items.len >= expected_total) break;
     }
 
-    const req = req_buf.items;
-    const hdr_end = header_end orelse return;
-    const first_eol = std.mem.indexOf(u8, req[0..hdr_end], "\r\n") orelse hdr_end;
-    var line_it = std.mem.splitScalar(u8, req[0..first_eol], ' ');
-    const method = line_it.next() orelse return;
-    const raw_path = line_it.next() orelse return;
-    const body = if (req.len >= hdr_end + 4) req[hdr_end + 4 .. @min(req.len, expected_total)] else "";
+    const hdr_end = header_end orelse {
+        req_buf.deinit(allocator);
+        return .bad_request;
+    };
+    if (req_buf.items.len < expected_total) {
+        req_buf.deinit(allocator);
+        return .bad_request;
+    }
+
+    const raw = req_buf.toOwnedSlice(allocator) catch {
+        req_buf.deinit(allocator);
+        return .closed;
+    };
+    const first_eol = std.mem.indexOf(u8, raw[0..hdr_end], "\r\n") orelse hdr_end;
+    var line_it = std.mem.splitScalar(u8, raw[0..first_eol], ' ');
+    const method = line_it.next() orelse {
+        allocator.free(raw);
+        return .bad_request;
+    };
+    const raw_path = line_it.next() orelse {
+        allocator.free(raw);
+        return .bad_request;
+    };
+    const body = raw[hdr_end + 4 .. expected_total];
+    return .{ .ok = .{
+        .allocator = allocator,
+        .raw = raw,
+        .method = method,
+        .path = raw_path,
+        .body = body,
+    } };
+}
+
+pub const ControlResponse = struct {
+    status: u16,
+    body: []u8,
+};
+
+/// Dispatch an already-parsed control request while holding the VFS mutex (zero socket reads inside lock).
+pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequest) ControlResponse {
+    const alloc = state.allocator;
+    const method = req.method;
+    const raw_path = req.path;
+    const body = req.body;
 
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, raw_path, "/ctl/stats")) {
-        const resp = std.fmt.allocPrint(
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        out.appendSlice(alloc, "{\"sandboxId\":") catch return .{ .status = 500, .body = alloc.dupe(u8, "{\"error\":\"oom\"}") catch &.{} };
+        http_client.appendJsonString(alloc, &out, state.sandbox_id) catch return .{ .status = 500, .body = &.{} };
+        out.appendSlice(alloc, ",\"actor\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, state.actor) catch return .{ .status = 500, .body = &.{} };
+        const nums = std.fmt.allocPrint(
             alloc,
-            "{{\"sandboxId\":\"{s}\",\"actor\":\"{s}\",\"mountedRepos\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
+            ",\"instanceId\":{d},\"generation\":{d},\"hydratedOk\":{s},\"mountedRepos\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"cacheSkips\":{d},\"fetchErrors\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
             .{
-                state.sandbox_id,
-                state.actor,
+                state.vfs.instance_id,
+                state.sandbox_generation,
+                if (state.hydrated_ok) "true" else "false",
                 state.vfs.repos.count(),
                 state.backend.cache.hits,
                 state.backend.cache.misses,
                 state.backend.cache.evictions,
                 state.backend.cache.corruptions,
+                state.backend.cache.skips,
+                state.backend.fetch_errors,
                 state.backend.batch_prefetches,
                 state.backend.manifests_loaded,
             },
-        ) catch return;
-        defer alloc.free(resp);
-        sendHttp(client_fd, 200, "application/json", resp);
-        return;
+        ) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(nums);
+        out.appendSlice(alloc, nums) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = out.toOwnedSlice(alloc) catch &.{} };
     }
 
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/flush")) {
-        const count = state.flushOverlayToHub() catch {
-            sendHttp(client_fd, 500, "application/json", "{\"error\":\"flush_failed\"}");
-            return;
+        const count = state.flushOverlayToHub() catch |err| {
+            const st: u16 = switch (err) {
+                error.Conflict => 409,
+                error.AccessDenied => 403,
+                error.NotHydrated => 503,
+                else => 500,
+            };
+            const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"flush_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
+            return .{ .status = st, .body = msg };
         };
-        const resp = std.fmt.allocPrint(alloc, "{{\"flushed\":{d}}}", .{count}) catch return;
-        defer alloc.free(resp);
-        sendHttp(client_fd, 200, "application/json", resp);
-        return;
+        const resp = std.fmt.allocPrint(alloc, "{{\"flushed\":{d},\"generation\":{d}}}", .{ count, state.sandbox_generation }) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = resp };
     }
 
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, raw_path, "/ctl/prefetch/")) {
         const repo_id = raw_path["/ctl/prefetch/".len..];
         const DirJson = struct { dir: []const u8 = "" };
         const parsed = std.json.parseFromSlice(DirJson, alloc, if (body.len > 0) body else "{}", .{ .ignore_unknown_fields = true }) catch {
-            sendHttp(client_fd, 400, "application/json", "{\"error\":\"bad_json\"}");
-            return;
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
         };
         defer parsed.deinit();
         const prefetched = state.prefetchRepoDir(repo_id, parsed.value.dir) catch {
-            sendHttp(client_fd, 404, "application/json", "{\"error\":\"repo_not_mounted\"}");
-            return;
+            return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"repo_not_mounted\"}") catch &.{} };
         };
-        const resp = std.fmt.allocPrint(alloc, "{{\"prefetched\":{d}}}", .{prefetched}) catch return;
-        defer alloc.free(resp);
-        sendHttp(client_fd, 200, "application/json", resp);
-        return;
+        const resp = std.fmt.allocPrint(alloc, "{{\"prefetched\":{d}}}", .{prefetched}) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = resp };
     }
 
     if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, raw_path, "/ctl/status/")) {
         const repo_id = raw_path["/ctl/status/".len..];
         const mounted = state.vfs.repos.get(repo_id) orelse {
-            sendHttp(client_fd, 404, "application/json", "{\"error\":\"repo_not_mounted\"}");
-            return;
+            return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"repo_not_mounted\"}") catch &.{} };
         };
-        const dirty = mounted.overlay.exportDirtyDelta(alloc) catch return;
-        defer overlay_mod.RepoOverlay.freeDirtyDelta(alloc, dirty);
+        // Metadata-only summary: NEVER reads spilled file payloads from disk!
+        const dirty = mounted.overlay.exportDirtySummary(alloc) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(dirty);
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        defer out.deinit(alloc);
-        const hdr = std.fmt.allocPrint(
+        errdefer out.deinit(alloc);
+        out.appendSlice(alloc, "{\"repoId\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, repo_id) catch return .{ .status = 500, .body = &.{} };
+        out.appendSlice(alloc, ",\"ref\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, mounted.ref_name) catch return .{ .status = 500, .body = &.{} };
+        out.appendSlice(alloc, ",\"baseCommitId\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, mounted.base_commit_id) catch return .{ .status = 500, .body = &.{} };
+        const mid = std.fmt.allocPrint(
             alloc,
-            "{{\"repoId\":\"{s}\",\"ref\":\"{s}\",\"baseCommitId\":\"{s}\",\"clock\":{d},\"writable\":{s},\"dirty\":[",
-            .{ repo_id, mounted.ref_name, mounted.base_commit_id, mounted.overlay.clock, if (mounted.overlay.writable) "true" else "false" },
-        ) catch return;
-        defer alloc.free(hdr);
-        out.appendSlice(alloc, hdr) catch return;
+            ",\"instanceId\":{d},\"clock\":{d},\"writable\":{s},\"dirty\":[",
+            .{ state.vfs.instance_id, mounted.overlay.clock, if (mounted.overlay.writable) "true" else "false" },
+        ) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(mid);
+        out.appendSlice(alloc, mid) catch return .{ .status = 500, .body = &.{} };
         for (dirty, 0..) |d, i| {
-            if (i > 0) out.append(alloc, ',') catch return;
+            if (i > 0) out.append(alloc, ',') catch return .{ .status = 500, .body = &.{} };
             const op_str: []const u8 = switch (d.op) {
                 .put => "put",
                 .mkdir => "mkdir",
                 .symlink => "symlink",
                 .tombstone => "tombstone",
             };
-            out.appendSlice(alloc, "{\"path\":") catch return;
-            http_client.appendJsonString(alloc, &out, d.path) catch return;
-            const item = std.fmt.allocPrint(alloc, ",\"op\":\"{s}\",\"size\":{d}}}", .{ op_str, d.size }) catch return;
+            out.appendSlice(alloc, "{\"path\":") catch return .{ .status = 500, .body = &.{} };
+            http_client.appendJsonString(alloc, &out, d.path) catch return .{ .status = 500, .body = &.{} };
+            const item = std.fmt.allocPrint(alloc, ",\"op\":\"{s}\",\"size\":{d}}}", .{ op_str, d.size }) catch return .{ .status = 500, .body = &.{} };
             defer alloc.free(item);
-            out.appendSlice(alloc, item) catch return;
+            out.appendSlice(alloc, item) catch return .{ .status = 500, .body = &.{} };
         }
-        out.appendSlice(alloc, "]}") catch return;
-        sendHttp(client_fd, 200, "application/json", out.items);
-        return;
+        out.appendSlice(alloc, "]}") catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = out.toOwnedSlice(alloc) catch &.{} };
     }
 
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, raw_path, "/ctl/commit/")) {
         const repo_id = raw_path["/ctl/commit/".len..];
         const MsgJson = struct { message: []const u8 = "commit from sfs" };
         const parsed = std.json.parseFromSlice(MsgJson, alloc, if (body.len > 0) body else "{}", .{ .ignore_unknown_fields = true }) catch {
-            sendHttp(client_fd, 400, "application/json", "{\"error\":\"bad_json\"}");
-            return;
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
         };
         defer parsed.deinit();
         const commit_json = state.commitRepo(repo_id, parsed.value.message) catch |err| {
-            const st: u16 = if (err == error.AccessDenied) 403 else if (err == error.NotFound) 404 else 500;
-            sendHttp(client_fd, st, "application/json", "{\"error\":\"commit_failed\"}");
-            return;
+            const st: u16 = switch (err) {
+                error.AccessDenied => 403,
+                error.NotFound => 404,
+                error.Conflict => 409,
+                else => 500,
+            };
+            const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"commit_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
+            return .{ .status = st, .body = msg };
         };
-        defer alloc.free(commit_json);
-        sendHttp(client_fd, 201, "application/json", commit_json);
-        return;
+        return .{ .status = 201, .body = commit_json };
     }
 
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/rebind")) {
         const RebindJson = struct { sandboxId: []const u8 };
         const parsed = std.json.parseFromSlice(RebindJson, alloc, body, .{ .ignore_unknown_fields = true }) catch {
-            sendHttp(client_fd, 400, "application/json", "{\"error\":\"bad_json\"}");
-            return;
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
         };
         defer parsed.deinit();
-        alloc.free(state.sandbox_id);
-        state.sandbox_id = alloc.dupe(u8, parsed.value.sandboxId) catch return;
-        _ = state.hydrateFromHub() catch {};
-        sendHttp(client_fd, 200, "application/json", "{\"rebound\":true}");
-        return;
+        const count = state.rebindSandbox(parsed.value.sandboxId) catch |err| {
+            const st: u16 = switch (err) {
+                error.NotFound => 404,
+                error.AccessDenied => 403,
+                else => 500,
+            };
+            const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"rebind_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
+            return .{ .status = st, .body = msg };
+        };
+        const resp = std.fmt.allocPrint(alloc, "{{\"rebound\":true,\"hydrated\":{d},\"generation\":{d}}}", .{ count, state.sandbox_generation }) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = resp };
     }
 
-    sendHttp(client_fd, 404, "application/json", "{\"error\":\"not_found\"}");
+    return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"not_found\"}") catch &.{} };
 }

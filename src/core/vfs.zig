@@ -53,18 +53,33 @@ pub const MountedStore = struct {
     overlay: RepoOverlay,
 };
 
+pub const WalSyncHook = struct {
+    ctx: *anyopaque,
+    syncRepoFn: *const fn (ctx: *anyopaque, repo_id: []const u8, overlay: *const RepoOverlay) FsError!void,
+
+    pub fn syncRepo(self: WalSyncHook, repo_id: []const u8, overlay: *const RepoOverlay) FsError!void {
+        return self.syncRepoFn(self.ctx, repo_id, overlay);
+    }
+};
+
 pub const Vfs = struct {
     allocator: std.mem.Allocator,
     blob_source: BlobSource,
     loader: RepoLoader,
     spill_store: ?overlay_mod.SpillStore = null,
     spill_threshold: usize = 4096,
+    wal_hook: ?WalSyncHook = null,
+    /// Boot-unique instance ID (embedded in NFS filehandles & fsmonitor tokens so
+    /// stale handles/tokens across daemon restarts or rebinds are cleanly rejected).
+    instance_id: u64 = 1,
     repos: std.StringHashMapUnmanaged(*MountedRepo),
     stores: std.StringHashMapUnmanaged(*MountedStore),
-    /// Stable inode table: maps full virtual path ("" for `/s/`, "smithersai", "smithersai/demo",
-    /// "smithersai/demo/src/app.ts", ".stores", ".stores/pnpm/...") <-> u64 inode (root = 1).
+    /// Active path -> inode mapping. Unlink/rmdir/rename detaches the old path->ino entry
+    /// so recreating a file at the same path mints a FRESH inode; stale handles never alias
+    /// a newly created replacement file!
     path_to_ino: std.StringHashMapUnmanaged(u64),
     ino_to_path: std.AutoHashMapUnmanaged(u64, []const u8),
+    /// Detached (unlinked/replaced) paths kept freed on deinit.
     next_ino: u64,
 
     pub fn init(allocator: std.mem.Allocator, blob_source: BlobSource, loader: RepoLoader) FsError!Vfs {
@@ -74,6 +89,8 @@ pub const Vfs = struct {
             .loader = loader,
             .spill_store = null,
             .spill_threshold = 4096,
+            .wal_hook = null,
+            .instance_id = 1,
             .repos = .{},
             .stores = .{},
             .path_to_ino = .{},
@@ -81,9 +98,25 @@ pub const Vfs = struct {
             .next_ino = 2,
         };
         const root_str = try allocator.dupe(u8, "");
-        try self.path_to_ino.put(allocator, root_str, 1);
-        try self.ino_to_path.put(allocator, 1, root_str);
+        errdefer allocator.free(root_str);
+        try self.path_to_ino.ensureUnusedCapacity(allocator, 1);
+        try self.ino_to_path.ensureUnusedCapacity(allocator, 1);
+        self.path_to_ino.putAssumeCapacity(root_str, 1);
+        self.ino_to_path.putAssumeCapacity(1, root_str);
         return self;
+    }
+
+    pub fn setWalHook(self: *Vfs, hook: WalSyncHook) void {
+        self.wal_hook = hook;
+    }
+
+    pub fn syncPathDurably(self: *Vfs, vpath: []const u8) FsError!void {
+        const hook = self.wal_hook orelse return;
+        const res = self.resolve(vpath, false) catch return;
+        switch (res) {
+            .repo_path => |rp| try hook.syncRepo(rp.mounted.repo_id, &rp.mounted.overlay),
+            else => {},
+        }
     }
 
     pub fn setSpillStore(self: *Vfs, store: overlay_mod.SpillStore, threshold: usize) void {
@@ -141,13 +174,58 @@ pub const Vfs = struct {
 
     pub fn internInode(self: *Vfs, vpath: []const u8) FsError!u64 {
         if (self.path_to_ino.get(vpath)) |ino| return ino;
+        try self.path_to_ino.ensureUnusedCapacity(self.allocator, 1);
+        try self.ino_to_path.ensureUnusedCapacity(self.allocator, 1);
+        const owned = try self.allocator.dupe(u8, vpath);
         const ino = self.next_ino;
         self.next_ino += 1;
-        const owned = try self.allocator.dupe(u8, vpath);
-        errdefer self.allocator.free(owned);
-        try self.path_to_ino.put(self.allocator, owned, ino);
-        try self.ino_to_path.put(self.allocator, ino, owned);
+        self.path_to_ino.putAssumeCapacity(owned, ino);
+        self.ino_to_path.putAssumeCapacity(ino, owned);
         return ino;
+    }
+
+    /// Detach an unlinked or replaced path from the inode table so its old inode becomes
+    /// stale (`pathForInode` returns null) and any new file created at `vpath` receives a
+    /// fresh inode number — preventing stale handles from silently accessing replacement files!
+    pub fn invalidatePathInode(self: *Vfs, vpath: []const u8) void {
+        if (self.path_to_ino.fetchRemove(vpath)) |kv| {
+            _ = self.ino_to_path.remove(kv.value);
+            self.allocator.free(kv.key);
+        }
+    }
+
+    /// Move an inode's bound path on rename (and invalidate any replaced destination inode).
+    fn rebindPathInodeOnRename(self: *Vfs, old_vpath: []const u8, new_vpath: []const u8) void {
+        // Invalidate any previous occupant at destination (old dst handles become stale!)
+        self.invalidatePathInode(new_vpath);
+        // Move source inode -> new_vpath if it was interned
+        if (self.path_to_ino.fetchRemove(old_vpath)) |kv| {
+            const ino = kv.value;
+            const new_owned = self.allocator.dupe(u8, new_vpath) catch {
+                _ = self.ino_to_path.remove(ino);
+                self.allocator.free(kv.key);
+                return;
+            };
+            self.path_to_ino.put(self.allocator, new_owned, ino) catch {
+                _ = self.ino_to_path.remove(ino);
+                self.allocator.free(new_owned);
+                self.allocator.free(kv.key);
+                return;
+            };
+            self.ino_to_path.put(self.allocator, ino, new_owned) catch {};
+            self.allocator.free(kv.key);
+        }
+        // Also invalidate any cached descendant paths under old_vpath (directory rename)
+        var stale_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer stale_keys.deinit(self.allocator);
+        var it = self.path_to_ino.iterator();
+        while (it.next()) |entry| {
+            const p = entry.key_ptr.*;
+            if (p.len > old_vpath.len and std.mem.startsWith(u8, p, old_vpath) and p[old_vpath.len] == '/') {
+                stale_keys.append(self.allocator, p) catch break;
+            }
+        }
+        for (stale_keys.items) |k| self.invalidatePathInode(k);
     }
 
     pub fn pathForInode(self: *const Vfs, ino: u64) ?[]const u8 {
@@ -156,23 +234,35 @@ pub const Vfs = struct {
 
     pub fn ensureRepoMounted(self: *Vfs, org: []const u8, repo: []const u8) FsError!*MountedRepo {
         const key = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ org, repo });
-        errdefer self.allocator.free(key);
         if (self.repos.get(key)) |existing| {
             self.allocator.free(key);
             return existing;
         }
-        const loaded = try self.loader.loadRepo(self.allocator, org, repo);
+        errdefer self.allocator.free(key);
+        var loaded = try self.loader.loadRepo(self.allocator, org, repo);
+        errdefer {
+            loaded.manifest.deinit();
+            self.allocator.free(loaded.ref_name);
+            self.allocator.free(loaded.base_commit_id);
+        }
+        const org_copy = try self.allocator.dupe(u8, org);
+        errdefer self.allocator.free(org_copy);
+        const name_copy = try self.allocator.dupe(u8, repo);
+        errdefer self.allocator.free(name_copy);
         const mounted = try self.allocator.create(MountedRepo);
+        errdefer self.allocator.destroy(mounted);
+        try self.repos.ensureUnusedCapacity(self.allocator, 1);
+
         mounted.* = .{
             .repo_id = key,
-            .org = try self.allocator.dupe(u8, org),
-            .name = try self.allocator.dupe(u8, repo),
+            .org = org_copy,
+            .name = name_copy,
             .ref_name = loaded.ref_name,
             .base_commit_id = loaded.base_commit_id,
             .overlay = RepoOverlay.init(self.allocator, loaded.manifest, loaded.writable, self.blob_source),
         };
         if (self.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.spill_threshold);
-        try self.repos.put(self.allocator, mounted.repo_id, mounted);
+        self.repos.putAssumeCapacity(mounted.repo_id, mounted);
         return mounted;
     }
 
@@ -353,28 +443,44 @@ pub const Vfs = struct {
 
     pub fn unlink(self: *Vfs, vpath: []const u8) FsError!void {
         switch (try self.resolve(vpath, true)) {
-            .repo_path => |rp| try rp.mounted.overlay.unlink(rp.rel),
+            .repo_path => |rp| {
+                try rp.mounted.overlay.unlink(rp.rel);
+                self.invalidatePathInode(vpath);
+            },
             else => return error.AccessDenied,
         }
     }
 
     pub fn rmdir(self: *Vfs, vpath: []const u8) FsError!void {
         switch (try self.resolve(vpath, true)) {
-            .repo_path => |rp| try rp.mounted.overlay.rmdir(rp.rel),
+            .repo_path => |rp| {
+                try rp.mounted.overlay.rmdir(rp.rel);
+                self.invalidatePathInode(vpath);
+            },
             else => return error.AccessDenied,
         }
     }
 
     pub fn rename(self: *Vfs, old_vpath: []const u8, new_vpath: []const u8) FsError!void {
+        return self.renameWithFlags(old_vpath, new_vpath, 0);
+    }
+
+    pub fn renameWithFlags(self: *Vfs, old_vpath: []const u8, new_vpath: []const u8, flags: u32) FsError!void {
         const src = try self.resolve(old_vpath, true);
         const dst = try self.resolve(new_vpath, true);
         switch (src) {
             .repo_path => |rp_src| switch (dst) {
                 .repo_path => |rp_dst| {
-                    if (rp_src.mounted != rp_dst.mounted) return error.AccessDenied;
-                    try rp_src.mounted.overlay.rename(rp_src.rel, rp_dst.rel);
+                    if (rp_src.mounted != rp_dst.mounted) return error.CrossDevice;
+                    try rp_src.mounted.overlay.renameWithFlags(rp_src.rel, rp_dst.rel, flags);
+                    if ((flags & overlay_mod.RENAME_EXCHANGE) != 0) {
+                        self.invalidatePathInode(old_vpath);
+                        self.invalidatePathInode(new_vpath);
+                    } else {
+                        self.rebindPathInodeOnRename(old_vpath, new_vpath);
+                    }
                 },
-                else => return error.AccessDenied,
+                else => return error.CrossDevice,
             },
             else => return error.AccessDenied,
         }

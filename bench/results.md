@@ -1,24 +1,19 @@
-# `sfs` Reproducible Benchmarks
+# `sfs` Core Benchmarks (`ReleaseFast`)
 
-## Environment & Reproduction
+- **Repro command:** `cd /Users/williamcory/sfs && ~/.zvm/0.17.1/zig build bench`
+- **Artifact:** [`results.json`](file:///Users/williamcory/sfs/bench/results.json)
+- **Compiler & build mode:** Zig `0.17.1`, both harness and `sfs_core` compiled `-Doptimize=ReleaseFast` on Apple Silicon (macOS arm64).
+- **Methodology & scope:** Measures in-memory core manifest decoding (median of 5 runs), mixed-path `getattr` (100 distinct paths across 100,000 ops), metadata-only `exportDirtySummary` (10,000 ops), overlay clone scaling across `5` / `50` / `200` dirty files (independent of 10,000-file base manifest), and checksummed `WAL2` encode + verify + atomic replay.
+- **Limitations:** Synthetic uniform paths, in-memory core only (excludes network RTT to Layer 1 Hub, kernel FUSE/NFSv3 IPC overhead, and spilled-file disk I/O).
 
-- **Command:** `cd /Users/williamcory/sfs && zig build bench` (Zig `0.17.1`, `-Doptimize=ReleaseFast`)
-- **Raw artifact:** [results.json](file:///Users/williamcory/sfs/bench/results.json)
-- **Workload:** Synthetic repositories with 1,000, 10,000, and 50,000 files (`20` files/dir), `SFS1` binary manifest decode into RAM inode/dir index, 100,000 `getattr()` lookups on the 10k-file repo, 10,000 `exportDirtyDelta()` calls with 5 dirty files, 1,000 `cloneOverlayInto()` forks, and 1,000 `WAL1` encode+replay round-trips.
-
-## Results (Apple Silicon macOS, ReleaseFast)
-
-| Metric | Measured Result |
-|---|---|
-| `SFS1` manifest size (1k / 10k / 50k files) | **72.8 KB** / **728 KB** / **3.64 MB** |
-| `SFS1` decode into RAM index (1k / 10k / 50k files) | **173 µs** / **1.12 ms** / **10.56 ms** |
-| `getattr` / `lookup` latency (10,000-file repo) | **57.3 ns** (~17.5M ops/sec) |
-| O(dirty) `status` / `fsmonitor` (10,000-file repo, 5 dirty files) | **0.57 µs** |
-| O(1) sandbox overlay fork (5 dirty files) | **1.26 µs** |
-| `WAL1` encode + replay round-trip (5 dirty files) | **1.74 µs** (**448 bytes**) |
-
-## Honest Limitations
-
-- These microbenchmarks measure the **in-process `sfs_core` engine** (RAM tree, CoW overlay, WAL codec) and exclude kernel VFS syscall crossing (`/dev/fuse` or loopback NFSv3) and cold-miss network RTT to a remote Hub/R2.
-- Cold blob fetch latency depends on network RTT to Layer 1; batch sibling prefetching (`POST /v1/blobs/batch`) amortizes RTT across directory reads.
-- `bench.zig` uses inline 24-byte dirty payloads; multi-MB dirty files spill to local disk via `DiskOverlayStore` (`--overlay-dir`), bounded by local NVMe bandwidth.
+| Benchmark | Result | Complexity |
+|---|---|---|
+| `SFS1` decode (1,000 files, 72.8 KB) | **191.0 µs** (median of 5) | O(total_entries) |
+| `SFS1` decode (10,000 files, 728.0 KB) | **1.74 ms** (median of 5) | O(total_entries) |
+| `SFS1` decode (50,000 files, 3.64 MB) | **6.08 ms** (median of 5) | O(total_entries) |
+| Mixed `getattr` on 10k-file repo (100 paths) | **56.9 ns / op** | O(1) hash lookup |
+| Metadata-only `status` (5 / 10k dirty) | **0.09 µs** | O(dirty_entries) |
+| Overlay fork (`5` dirty files, 10k base) | **1.07 µs** | O(dirty_entries + dirty_bytes) |
+| Overlay fork (`50` dirty files, 10k base) | **10.29 µs** | O(dirty_entries + dirty_bytes) |
+| Overlay fork (`200` dirty files, 10k base) | **38.87 µs** | O(dirty_entries + dirty_bytes) |
+| Checksummed `WAL2` encode + verify + replay (5 files, 480 B) | **2.51 µs** | O(dirty_entries + dirty_bytes) |

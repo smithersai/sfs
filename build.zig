@@ -107,7 +107,12 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step("fuzz", "Run 40,000-op state-machine, SFS1, WAL1, NFSv3, and FUSE fuzzer");
     fuzz_step.dependOn(&b.addRunArtifact(fuzz_exe).step);
 
-    // Reproducible benchmark runner (`zig build bench`)
+    // Reproducible benchmark runner (`zig build bench`, BOTH harness and core compiled ReleaseFast!)
+    const bench_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/mod.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
     const bench_exe = b.addExecutable(.{
         .name = "sfs-bench",
         .root_module = b.createModule(.{
@@ -116,7 +121,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "sfs_core", .module = core_mod },
+                .{ .name = "sfs_core", .module = bench_core_mod },
             },
         }),
     });

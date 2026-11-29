@@ -1,9 +1,9 @@
 //! Production Disk Storage Layer for `sfsd`:
 //! 1. `LruBlobCache`: Bounded-capacity SHA-256 content-addressed disk cache with
-//!    strict LRU eviction and SHA-256 integrity verification on every read (auto-evicts
-//!    corrupted cache entries so Layer 1 re-fetches clean bytes).
-//! 2. `DiskOverlayFiles`: Real local-file storage for dirty Layer 3 overlay files
-//!    (avoids keeping large dirty files pinned in RAM; atomic temp+rename writes).
+//!    owner-only (`0700`/`0600`) permissions, startup reconciliation across restarts,
+//!    strict LRU eviction, and SHA-256 integrity verification on every read.
+//! 2. `DiskOverlayStore`: Real local-file spill + durable `WAL2` storage for Layer 3
+//!    dirty overlay files with per-instance namespacing and atomic `fsync`+rename writes.
 
 const std = @import("std");
 const c = std.c;
@@ -13,13 +13,17 @@ const core = @import("sfs_core");
 const manifest_mod = core.manifest;
 const overlay_mod = core.overlay;
 
+extern "c" fn fsync(fd: c_int) c_int;
+
+var tmp_counter = std.atomic.Value(u64).init(1);
+
 pub fn mkdirp(allocator: std.mem.Allocator, path: []const u8) void {
     var i: usize = 1;
     while (i <= path.len) : (i += 1) {
         if (i == path.len or path[i] == '/') {
             const sub = std.fmt.allocPrintSentinel(allocator, "{s}", .{path[0..i]}, 0) catch return;
             defer allocator.free(sub);
-            _ = c.mkdir(sub.ptr, 0o755);
+            _ = c.mkdir(sub.ptr, 0o700);
         }
     }
 }
@@ -39,27 +43,42 @@ pub fn writeAllFd(fd: posix.fd_t, data: []const u8) bool {
 }
 
 pub fn readFilePosix(allocator: std.mem.Allocator, path_z: [:0]const u8) ?[]u8 {
-    const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c.mode_t, 0));
     if (fd < 0) return null;
     defer _ = c.close(fd);
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
     var buf: [16384]u8 = undefined;
     while (true) {
         const n = c.read(fd, &buf, buf.len);
-        if (n < 0) return null;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            out.deinit(allocator);
+            return null;
+        }
         if (n == 0) break;
-        out.appendSlice(allocator, buf[0..@intCast(n)]) catch return null;
+        out.appendSlice(allocator, buf[0..@intCast(n)]) catch {
+            out.deinit(allocator);
+            return null;
+        };
     }
-    return out.toOwnedSlice(allocator) catch null;
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
+    };
 }
 
+/// Atomic owner-only (`0600`) write using `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync(fd)`, and `rename`.
 pub fn writeFileAtomic(allocator: std.mem.Allocator, dest_z: [:0]const u8, bytes: []const u8) bool {
-    const tmp_z = std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}", .{ dest_z, c.getpid() }, 0) catch return false;
+    const seq = tmp_counter.fetchAdd(1, .monotonic);
+    const tmp_z = std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}.{d}", .{ dest_z, c.getpid(), seq }, 0) catch return false;
     defer allocator.free(tmp_z);
-    const fd = c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o644));
+    const fd = c.open(
+        tmp_z.ptr,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true },
+        @as(c.mode_t, 0o600),
+    );
     if (fd < 0) return false;
-    const ok = writeAllFd(fd, bytes);
+    const ok = writeAllFd(fd, bytes) and (fsync(fd) == 0);
     _ = c.close(fd);
     if (!ok) {
         _ = c.unlink(tmp_z.ptr);
@@ -72,7 +91,7 @@ pub fn writeFileAtomic(allocator: std.mem.Allocator, dest_z: [:0]const u8, bytes
     return true;
 }
 
-/// Bounded-capacity SHA-256 LRU disk blob cache with integrity verification.
+/// Bounded-capacity SHA-256 LRU disk blob cache with startup reconciliation & integrity verification.
 pub const LruBlobCache = struct {
     const Entry = struct {
         size: u64,
@@ -88,24 +107,81 @@ pub const LruBlobCache = struct {
     misses: u64 = 0,
     evictions: u64 = 0,
     corruptions: u64 = 0,
+    skips: u64 = 0,
     entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .{},
 
     pub fn init(allocator: std.mem.Allocator, dir: []const u8, max_bytes: u64) LruBlobCache {
         mkdirp(allocator, dir);
-        return .{
+        var self = LruBlobCache{
             .allocator = allocator,
             .dir = dir,
             .max_bytes = max_bytes,
         };
+        self.reconcileExistingDir();
+        return self;
     }
 
     pub fn deinit(self: *LruBlobCache) void {
         self.entries.deinit(self.allocator);
     }
 
+    /// Reconcile existing cache files on disk across restarts so total cache disk usage
+    /// remains strictly bounded by `max_bytes`.
+    fn reconcileExistingDir(self: *LruBlobCache) void {
+        const dir_z = std.fmt.allocPrintSentinel(self.allocator, "{s}", .{self.dir}, 0) catch return;
+        defer self.allocator.free(dir_z);
+        const dp = c.opendir(dir_z.ptr) orelse return;
+        defer _ = c.closedir(dp);
+
+        while (c.readdir(dp)) |de| {
+            const name_ptr: [*:0]const u8 = @ptrCast(&de.name);
+            const name = std.mem.span(name_ptr);
+            if (name.len != 64) continue;
+            const sha = manifest_mod.hexToSha256(name) catch continue;
+            const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.dir, name }, 0) catch continue;
+            defer self.allocator.free(path_z);
+            const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c.mode_t, 0));
+            if (fd < 0) continue;
+            const end_pos = c.lseek(fd, 0, c.SEEK.END);
+            _ = c.close(fd);
+            const sz: u64 = if (end_pos > 0) @intCast(end_pos) else 0;
+            self.access_seq += 1;
+            self.entries.put(self.allocator, sha, .{ .size = sz, .last_used = self.access_seq }) catch continue;
+            self.current_bytes += sz;
+        }
+        self.evictIfOverCapacity(0);
+    }
+
     fn blobPath(self: *const LruBlobCache, sha256: [32]u8) ![:0]u8 {
         const hex = manifest_mod.sha256ToHex(sha256);
         return std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.dir, &hex }, 0);
+    }
+
+    fn evictIfOverCapacity(self: *LruBlobCache, incoming_bytes: u64) void {
+        if (self.max_bytes == 0) return;
+        while (self.current_bytes + incoming_bytes > self.max_bytes and self.entries.count() > 0) {
+            var oldest_key: ?[32]u8 = null;
+            var oldest_seq: u64 = std.math.maxInt(u64);
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.last_used < oldest_seq) {
+                    oldest_seq = kv.value_ptr.last_used;
+                    oldest_key = kv.key_ptr.*;
+                }
+            }
+            const k = oldest_key orelse break;
+            var unlinked = false;
+            if (self.blobPath(k)) |pz| {
+                const rc = c.unlink(pz.ptr);
+                unlinked = (rc == 0) or (posix.errno(rc) == .NOENT);
+                self.allocator.free(pz);
+            } else |_| {}
+            if (!unlinked) break;
+            if (self.entries.fetchRemove(k)) |rem| {
+                self.current_bytes -|= rem.value.size;
+                self.evictions += 1;
+            }
+        }
     }
 
     /// Read from disk cache and verify SHA-256 integrity. Corrupted files are evicted immediately.
@@ -116,7 +192,6 @@ pub const LruBlobCache = struct {
         const bytes = readFilePosix(allocator, path_z) orelse return null;
         const actual = overlay_mod.computeSha256(bytes);
         if (!std.mem.eql(u8, &actual, &sha256)) {
-            // Corruption detected on disk: unlink and force re-fetch from Layer 1!
             allocator.free(bytes);
             _ = c.unlink(path_z.ptr);
             if (self.entries.fetchRemove(sha256)) |rem| {
@@ -133,39 +208,35 @@ pub const LruBlobCache = struct {
         } else {
             self.entries.put(self.allocator, sha256, .{ .size = bytes.len, .last_used = self.access_seq }) catch {};
             self.current_bytes += bytes.len;
+            self.evictIfOverCapacity(0);
         }
         return bytes;
     }
 
-    pub fn put(self: *LruBlobCache, sha256: [32]u8, bytes: []const u8) void {
-        if (bytes.len > self.max_bytes and self.max_bytes > 0) return;
-
-        // Evict oldest entries until we have room
-        while (self.max_bytes > 0 and self.current_bytes + bytes.len > self.max_bytes and self.entries.count() > 0) {
-            var oldest_key: ?[32]u8 = null;
-            var oldest_seq: u64 = std.math.maxInt(u64);
-            var it = self.entries.iterator();
-            while (it.next()) |kv| {
-                if (kv.value_ptr.last_used < oldest_seq) {
-                    oldest_seq = kv.value_ptr.last_used;
-                    oldest_key = kv.key_ptr.*;
-                }
-            }
-            if (oldest_key) |k| {
-                if (self.blobPath(k)) |pz| {
-                    _ = c.unlink(pz.ptr);
-                    self.allocator.free(pz);
-                } else |_| {}
-                if (self.entries.fetchRemove(k)) |rem| {
-                    self.current_bytes -|= rem.value.size;
-                    self.evictions += 1;
-                }
-            } else break;
+    /// Returns `true` iff the blob was stored into the bounded cache.
+    pub fn put(self: *LruBlobCache, sha256: [32]u8, bytes: []const u8) bool {
+        if (self.max_bytes > 0 and bytes.len > self.max_bytes) {
+            self.skips += 1;
+            return false;
         }
 
-        const path_z = self.blobPath(sha256) catch return;
+        const existing_size: u64 = if (self.entries.get(sha256)) |e| e.size else 0;
+        const net_growth: u64 = if (bytes.len > existing_size) bytes.len - existing_size else 0;
+        self.evictIfOverCapacity(net_growth);
+        if (self.max_bytes > 0 and self.current_bytes + net_growth > self.max_bytes) {
+            self.skips += 1;
+            return false;
+        }
+
+        const path_z = self.blobPath(sha256) catch {
+            self.skips += 1;
+            return false;
+        };
         defer self.allocator.free(path_z);
-        if (!writeFileAtomic(self.allocator, path_z, bytes)) return;
+        if (!writeFileAtomic(self.allocator, path_z, bytes)) {
+            self.skips += 1;
+            return false;
+        }
 
         self.access_seq += 1;
         if (self.entries.getPtr(sha256)) |e| {
@@ -173,97 +244,155 @@ pub const LruBlobCache = struct {
             e.size = bytes.len;
             e.last_used = self.access_seq;
         } else {
-            self.entries.put(self.allocator, sha256, .{ .size = bytes.len, .last_used = self.access_seq }) catch return;
+            self.entries.put(self.allocator, sha256, .{ .size = bytes.len, .last_used = self.access_seq }) catch {
+                self.skips += 1;
+                return false;
+            };
         }
         self.current_bytes += bytes.len;
+        return true;
     }
 };
 
-/// Real local-disk backing store for Layer 3 dirty overlay files (spills dirty file bytes
-/// to real local files so editing multi-MB files never bloats `sfsd` RAM).
+pub fn bootEntropyU64() u64 {
+    var buf: [8]u8 = undefined;
+    const fd = c.open("/dev/urandom", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd >= 0) {
+        defer _ = c.close(fd);
+        if (c.read(fd, &buf, 8) == 8) {
+            const v = std.mem.readInt(u64, &buf, .little);
+            if (v != 0) return v;
+        }
+    }
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    const seq = tmp_counter.fetchAdd(1, .monotonic);
+    return (@as(u64, @intCast(@as(u64, @bitCast(@as(i64, ts.sec))) ^ @as(u64, @bitCast(@as(i64, ts.nsec))))) ^ (@as(u64, @intCast(c.getpid())) << 32) ^ seq) | 1;
+}
+
+/// Real local-disk backing store for Layer 3 dirty overlay files + durable WAL2 checkpoints.
+/// Spill files are namespaced by `(instance_nonce, slot)` so multiple daemons never collide.
 pub const DiskOverlayStore = struct {
     allocator: std.mem.Allocator,
     dir: []const u8,
+    instance_tag: u64,
     next_slot: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator, dir: []const u8) DiskOverlayStore {
         mkdirp(allocator, dir);
-        return .{ .allocator = allocator, .dir = dir };
+        return .{ .allocator = allocator, .dir = dir, .instance_tag = bootEntropyU64() };
     }
 
     pub fn spill(self: *DiskOverlayStore, bytes: []const u8) !u64 {
         const slot = self.next_slot;
         self.next_slot += 1;
-        const path_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{d}.dat", .{ self.dir, slot }, 0);
+        const path_z = try std.fmt.allocPrintSentinel(
+            self.allocator,
+            "{s}/{x}-{d}.dat",
+            .{ self.dir, self.instance_tag, slot },
+            0,
+        );
         defer self.allocator.free(path_z);
         if (!writeFileAtomic(self.allocator, path_z, bytes)) return error.IoFailed;
         return slot;
     }
 
     pub fn load(self: *const DiskOverlayStore, allocator: std.mem.Allocator, slot: u64) ?[]u8 {
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{d}.dat", .{ self.dir, slot }, 0) catch return null;
+        const path_z = std.fmt.allocPrintSentinel(
+            self.allocator,
+            "{s}/{x}-{d}.dat",
+            .{ self.dir, self.instance_tag, slot },
+            0,
+        ) catch return null;
         defer self.allocator.free(path_z);
         return readFilePosix(allocator, path_z);
     }
 
     pub fn remove(self: *const DiskOverlayStore, slot: u64) void {
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{d}.dat", .{ self.dir, slot }, 0) catch return;
+        const path_z = std.fmt.allocPrintSentinel(
+            self.allocator,
+            "{s}/{x}-{d}.dat",
+            .{ self.dir, self.instance_tag, slot },
+            0,
+        ) catch return;
         defer self.allocator.free(path_z);
         _ = c.unlink(path_z.ptr);
     }
 
-    pub fn saveWal(self: *const DiskOverlayStore, repo_safe_name: []const u8, wal_bytes: []const u8) bool {
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.wal", .{ self.dir, repo_safe_name }, 0) catch return false;
+    pub fn sanitizeRepoKey(allocator: std.mem.Allocator, repo_id: []const u8) ![]u8 {
+        const out = try allocator.alloc(u8, repo_id.len);
+        for (repo_id, 0..) |ch, i| {
+            out[i] = if (ch == '/' or ch == '\\' or ch == ':') '_' else ch;
+        }
+        return out;
+    }
+
+    pub fn saveWal(self: *const DiskOverlayStore, repo_id: []const u8, wal_bytes: []const u8) bool {
+        const safe = sanitizeRepoKey(self.allocator, repo_id) catch return false;
+        defer self.allocator.free(safe);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return false;
         defer self.allocator.free(path_z);
         return writeFileAtomic(self.allocator, path_z, wal_bytes);
     }
 
-    pub fn loadWal(self: *const DiskOverlayStore, allocator: std.mem.Allocator, repo_safe_name: []const u8) ?[]u8 {
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.wal", .{ self.dir, repo_safe_name }, 0) catch return null;
-        defer self.allocator.free(path_z);
+    pub fn loadWal(self: *const DiskOverlayStore, allocator: std.mem.Allocator, repo_id: []const u8) ?[]u8 {
+        const safe = sanitizeRepoKey(allocator, repo_id) catch return null;
+        defer allocator.free(safe);
+        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return null;
+        defer allocator.free(path_z);
         return readFilePosix(allocator, path_z);
+    }
+
+    pub fn removeWal(self: *const DiskOverlayStore, repo_id: []const u8) void {
+        const safe = sanitizeRepoKey(self.allocator, repo_id) catch return;
+        defer self.allocator.free(safe);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return;
+        defer self.allocator.free(path_z);
+        _ = c.unlink(path_z.ptr);
     }
 };
 
-test "LruBlobCache enforces bounded capacity eviction and detects disk corruption" {
+test "LruBlobCache enforces bounded capacity across restarts and detects disk corruption" {
     const alloc = std.testing.allocator;
     var tmp_buf: [128]u8 = undefined;
     const dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/sfs-lru-test-{d}", .{c.getpid()});
-    var cache = LruBlobCache.init(alloc, dir, 15); // holds at most ~2 small 7-byte blobs
-    defer cache.deinit();
+    {
+        var cache = LruBlobCache.init(alloc, dir, 15);
+        defer cache.deinit();
 
-    const b1 = "blob-01";
-    const b2 = "blob-02";
-    const b3 = "blob-03";
-    const s1 = overlay_mod.computeSha256(b1);
-    const s2 = overlay_mod.computeSha256(b2);
-    const s3 = overlay_mod.computeSha256(b3);
+        const b1 = "blob-01";
+        const b2 = "blob-02";
+        const b3 = "blob-03";
+        const s1 = overlay_mod.computeSha256(b1);
+        const s2 = overlay_mod.computeSha256(b2);
+        const s3 = overlay_mod.computeSha256(b3);
 
-    cache.put(s1, b1);
-    cache.put(s2, b2);
-    // Touch b1 so b2 becomes least-recently-used
-    const got1 = cache.get(alloc, s1).?;
-    defer alloc.free(got1);
-    try std.testing.expectEqualStrings(b1, got1);
+        try std.testing.expect(cache.put(s1, b1));
+        try std.testing.expect(cache.put(s2, b2));
+        const got1 = cache.get(alloc, s1).?;
+        defer alloc.free(got1);
+        try std.testing.expectEqualStrings(b1, got1);
 
-    // Putting b3 must evict b2 (keeping b1 and b3 within 15 bytes!)
-    cache.put(s3, b3);
-    try std.testing.expectEqual(@as(u64, 1), cache.evictions);
-    try std.testing.expect(cache.get(alloc, s2) == null);
+        try std.testing.expect(cache.put(s3, b3));
+        try std.testing.expectEqual(@as(u64, 1), cache.evictions);
+        try std.testing.expect(cache.get(alloc, s2) == null);
 
-    // Corrupt b3 on disk -> cache.get MUST detect mismatch, unlink, and return null
-    const hex3 = manifest_mod.sha256ToHex(s3);
-    const p3 = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, &hex3 }, 0);
-    defer alloc.free(p3);
-    try std.testing.expect(writeFileAtomic(alloc, p3, "CORRUPT"));
-    try std.testing.expect(cache.get(alloc, s3) == null);
-    try std.testing.expectEqual(@as(u64, 1), cache.corruptions);
+        // Corrupt b3 on disk -> cache.get MUST detect mismatch, unlink, and return null
+        const hex3 = manifest_mod.sha256ToHex(s3);
+        const p3 = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, &hex3 }, 0);
+        defer alloc.free(p3);
+        try std.testing.expect(writeFileAtomic(alloc, p3, "CORRUPT"));
+        try std.testing.expect(cache.get(alloc, s3) == null);
+        try std.testing.expectEqual(@as(u64, 1), cache.corruptions);
+    }
 
-    // Cleanup test files
-    const hex1 = manifest_mod.sha256ToHex(s1);
-    const p1 = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, &hex1 }, 0);
-    defer alloc.free(p1);
-    _ = c.unlink(p1.ptr);
+    // Restart reconciliation: a new cache with max_bytes=5 MUST reconcile & evict the remaining 7-byte b1!
+    {
+        var cache2 = LruBlobCache.init(alloc, dir, 5);
+        defer cache2.deinit();
+        try std.testing.expect(cache2.current_bytes <= 5);
+        try std.testing.expectEqual(@as(u64, 1), cache2.evictions);
+    }
     const dir_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{dir}, 0);
     defer alloc.free(dir_z);
     _ = c.rmdir(dir_z.ptr);

@@ -1,6 +1,6 @@
 //! Compact binary SFS1 Tree Manifest codec & in-memory read-only directory tree.
 //!
-//! Wire-compatible byte-for-byte with `@smithers/piper` (`src/Manifest.ts`).
+//! Wire-compatible byte-for-byte with `@smithers/hub` (`src/Manifest.ts`).
 //! TigerStyle invariants: explicit upper bounds, zero hidden I/O, deterministic ordering.
 
 const std = @import("std");
@@ -9,7 +9,7 @@ const assert = std.debug.assert;
 pub const magic = "SFS1".*;
 pub const version: u32 = 1;
 pub const header_size: usize = 16;
-pub const max_entries: u32 = 2_000_000;
+pub const max_entries: u32 = 1_000_000;
 pub const zero_sha256: [32]u8 = @splat(0);
 
 pub const EntryKind = enum(u8) {
@@ -40,9 +40,13 @@ pub const DecodeError = error{
     TooShort,
     InvalidMagic,
     UnsupportedVersion,
+    UnsupportedFlags,
     TooManyEntries,
     InvalidKind,
     InvalidPath,
+    DuplicatePath,
+    InvalidTarget,
+    InvalidTreeStructure,
     Truncated,
     TrailingBytes,
     OutOfMemory,
@@ -51,6 +55,10 @@ pub const DecodeError = error{
 pub fn validatePath(path: []const u8) bool {
     if (path.len == 0 or path.len > std.math.maxInt(u16)) return false;
     if (path[0] == '/' or path[path.len - 1] == '/') return false;
+    if (!std.unicode.utf8ValidateSlice(path)) return false;
+    for (path) |ch| {
+        if (ch == 0) return false;
+    }
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
         if (seg.len == 0) return false;
@@ -139,13 +147,15 @@ pub const Manifest = struct {
         if (ver != version) return error.UnsupportedVersion;
         const count = std.mem.readInt(u32, buf[8..12], .little);
         if (count > max_entries) return error.TooManyEntries;
+        const flags = std.mem.readInt(u32, buf[12..16], .little);
+        if (flags != 0) return error.UnsupportedFlags;
 
         // Pass 1: validate framing & compute exact string storage size.
         var offset: usize = header_size;
         var total_str_bytes: usize = 0;
         for (0..count) |_| {
             if (offset + 49 > buf.len) return error.Truncated;
-            _ = try EntryKind.fromByte(buf[offset]);
+            const kind = try EntryKind.fromByte(buf[offset]);
             offset += 1 + 4 + 8 + 32;
             const path_len = std.mem.readInt(u16, buf[offset..][0..2], .little);
             offset += 2;
@@ -156,6 +166,7 @@ pub const Manifest = struct {
             const target_len = std.mem.readInt(u16, buf[offset..][0..2], .little);
             offset += 2;
             if (offset + target_len > buf.len) return error.Truncated;
+            if (kind != .symlink and target_len > 0) return error.InvalidTarget;
             offset += target_len;
             total_str_bytes += path_len + target_len;
         }
@@ -213,6 +224,7 @@ pub const Manifest = struct {
                 .path = dst_path,
                 .target = dst_target,
             };
+            if (by_path.contains(dst_path)) return error.DuplicatePath;
             by_path.putAssumeCapacity(dst_path, i);
 
             const parent = parentPath(dst_path);
@@ -221,6 +233,16 @@ pub const Manifest = struct {
                 gop.value_ptr.* = .empty;
             }
             try gop.value_ptr.append(allocator, i);
+        }
+
+        // Validate tree structure: no non-directory entry may be an ancestor of another entry.
+        for (entries) |e| {
+            var anc = parentPath(e.path);
+            while (anc.len > 0) : (anc = parentPath(anc)) {
+                if (by_path.get(anc)) |aidx| {
+                    if (entries[aidx].kind != .dir) return error.InvalidTreeStructure;
+                }
+            }
         }
 
         assert(str_off == total_str_bytes);

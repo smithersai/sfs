@@ -23,11 +23,14 @@ const NFS3ERR_NOENT: u32 = 2;
 const NFS3ERR_IO: u32 = 5;
 const NFS3ERR_ACCES: u32 = 13;
 const NFS3ERR_EXIST: u32 = 17;
+const NFS3ERR_XDEV: u32 = 18;
 const NFS3ERR_NOTDIR: u32 = 20;
 const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_INVAL: u32 = 22;
+const NFS3ERR_FBIG: u32 = 27;
 const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
+const NFS3ERR_NOT_SYNC: u32 = 10002;
 const NFS3ERR_NOTSUPP: u32 = 10004;
 
 // NFSv3 file types
@@ -39,12 +42,14 @@ fn errToNfs3(err: overlay_mod.FsError) u32 {
     return switch (err) {
         error.NotFound => NFS3ERR_NOENT,
         error.AlreadyExists => NFS3ERR_EXIST,
+        error.CrossDevice => NFS3ERR_XDEV,
         error.NotDir => NFS3ERR_NOTDIR,
         error.IsDir => NFS3ERR_ISDIR,
         error.DirNotEmpty => NFS3ERR_NOTEMPTY,
         error.AccessDenied => NFS3ERR_ACCES,
-        error.InvalidPath => NFS3ERR_INVAL,
-        error.BlobUnavailable, error.OutOfMemory => NFS3ERR_IO,
+        error.InvalidPath, error.InvalidArgument => NFS3ERR_INVAL,
+        error.FileTooBig => NFS3ERR_FBIG,
+        error.BlobUnavailable, error.CorruptData, error.OutOfMemory => NFS3ERR_IO,
     };
 }
 
@@ -75,10 +80,21 @@ pub const XdrReader = struct {
         return slice;
     }
 
+    pub fn readFhInoFor(self: *XdrReader, expected_instance: u64) error{ Truncated, BadFh }!u64 {
+        const fh = try self.readOpaque();
+        if (fh.len == 16) {
+            const inst = std.mem.readInt(u64, fh[0..8], .big);
+            if (inst != expected_instance) return error.BadFh;
+            return std.mem.readInt(u64, fh[8..16], .big);
+        }
+        return error.BadFh;
+    }
+
     pub fn readFhIno(self: *XdrReader) error{ Truncated, BadFh }!u64 {
         const fh = try self.readOpaque();
-        if (fh.len != 8) return error.BadFh;
-        return std.mem.readInt(u64, fh[0..8], .big);
+        if (fh.len == 16) return std.mem.readInt(u64, fh[8..16], .big);
+        if (fh.len == 8) return std.mem.readInt(u64, fh[0..8], .big);
+        return error.BadFh;
     }
 
     pub fn skipAuth(self: *XdrReader) error{Truncated}!void {
@@ -114,10 +130,15 @@ pub const XdrWriter = struct {
         for (0..pad) |_| try self.buf.append(self.allocator, 0);
     }
 
-    pub fn writeFhIno(self: *XdrWriter, ino: u64) !void {
-        var fh: [8]u8 = undefined;
-        std.mem.writeInt(u64, &fh, ino, .big);
+    pub fn writeFhInoFor(self: *XdrWriter, instance_id: u64, ino: u64) !void {
+        var fh: [16]u8 = undefined;
+        std.mem.writeInt(u64, fh[0..8], instance_id, .big);
+        std.mem.writeInt(u64, fh[8..16], ino, .big);
         try self.writeOpaque(&fh);
+    }
+
+    pub fn writeFhIno(self: *XdrWriter, ino: u64) !void {
+        try self.writeFhInoFor(1, ino);
     }
 
     pub fn writeFattr3(self: *XdrWriter, ino: u64, attr: overlay_mod.Attr, mtime_clock: u64) !void {
@@ -159,9 +180,13 @@ pub const XdrWriter = struct {
         }
     }
 
-    pub fn writeWccData(self: *XdrWriter, ino: u64, after: ?overlay_mod.Attr) !void {
+    pub fn writeWccDataClock(self: *XdrWriter, ino: u64, after: ?overlay_mod.Attr, clock: u64) !void {
         try self.writeU32(0); // pre_op_attr absent
-        try self.writePostOpAttr(ino, after);
+        try self.writePostOpAttrClock(ino, after, clock);
+    }
+
+    pub fn writeWccData(self: *XdrWriter, ino: u64, after: ?overlay_mod.Attr) !void {
+        try self.writeWccDataClock(ino, after, 1);
     }
 };
 
@@ -218,11 +243,15 @@ fn handleMount3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *
     switch (proc) {
         0 => {}, // MOUNTPROC3_NULL
         1 => {
-            // MOUNTPROC3_MNT
-            _ = try r.readOpaque(); // dirpath (e.g. "/s")
+            // MOUNTPROC3_MNT — validate export path strictly ("/s" or "/")
+            const dirpath = try r.readOpaque();
+            if (!std.mem.eql(u8, dirpath, "/s") and !std.mem.eql(u8, dirpath, "/")) {
+                try w.writeU32(NFS3ERR_NOENT);
+                return;
+            }
             const root_ino = vfs.internInode("") catch 1;
             try w.writeU32(0); // MNT3_OK
-            try w.writeFhIno(root_ino);
+            try w.writeFhInoFor(vfs.instance_id, root_ino);
             try w.writeU32(1); // 1 auth flavor
             try w.writeU32(0); // AUTH_NONE
         },
@@ -243,7 +272,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         0 => {}, // NFSPROC3_NULL
         1 => {
             // GETATTR
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 return;
             };
@@ -260,7 +289,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         2 => {
             // SETATTR
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -288,30 +317,37 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 _ = try r.readU32();
             }
             if ((try r.readU32()) == 1) {
-                _ = try r.readU32();
-                _ = try r.readU32();
-            } // guard
+                // guard.check == true: verify ctime matches current clock before mutating!
+                const guard_sec = try r.readU32();
+                _ = try r.readU32(); // guard_nsec
+                const cur_ts: u32 = @intCast(1_760_000_000 + (vfs.mutationClock(path) & 0x0fff_ffff));
+                if (guard_sec != cur_ts) {
+                    try w.writeU32(NFS3ERR_NOT_SYNC);
+                    try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+                    return;
+                }
+            }
 
             if (set_size) |sz| {
                 vfs.truncate(path, sz) catch |err| {
                     try w.writeU32(errToNfs3(err));
-                    try w.writeWccData(ino, vfs.getattr(path) catch null);
+                    try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
                     return;
                 };
             }
             if (set_mode) |m| {
                 vfs.chmod(path, m) catch |err| {
                     try w.writeU32(errToNfs3(err));
-                    try w.writeWccData(ino, vfs.getattr(path) catch null);
+                    try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
                     return;
                 };
             }
             try w.writeU32(NFS3_OK);
-            try w.writeWccData(ino, vfs.getattr(path) catch null);
+            try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
         },
         3 => {
             // LOOKUP
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -337,13 +373,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             };
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
-            try w.writeFhIno(child_ino);
-            try w.writePostOpAttr(child_ino, attr);
-            try w.writePostOpAttr(dir_ino, vfs.getattr(dir_path) catch null);
+            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writePostOpAttrClock(child_ino, attr, vfs.mutationClock(child_path));
+            try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         4 => {
             // ACCESS
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -367,7 +403,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         5 => {
             // READLINK
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -389,7 +425,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         6 => {
             // READ
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -421,14 +457,14 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         7 => {
             // WRITE
-            const ino = r.readFhIno() catch {
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
             };
             const offset = try r.readU64();
             _ = try r.readU32(); // count
-            _ = try r.readU32(); // stable
+            const req_stable = try r.readU32(); // 0=UNSTABLE, 1=DATA_SYNC, 2=FILE_SYNC
             const payload = try r.readOpaque();
             const path = vfs.pathForInode(ino) orelse {
                 try w.writeU32(NFS3ERR_STALE);
@@ -437,27 +473,57 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             };
             const written = vfs.writeAt(path, offset, payload) catch |err| {
                 try w.writeU32(errToNfs3(err));
-                try w.writeWccData(ino, vfs.getattr(path) catch null);
+                try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
                 return;
             };
+            var committed: u32 = 0; // UNSTABLE
+            if (req_stable != 0) {
+                vfs.syncPathDurably(path) catch |err| {
+                    try w.writeU32(errToNfs3(err));
+                    try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+                    return;
+                };
+                committed = 2; // FILE_SYNC (WAL2 fsynced to local disk)
+            }
             try w.writeU32(NFS3_OK);
-            try w.writeWccData(ino, vfs.getattr(path) catch null);
+            try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
             try w.writeU32(@intCast(written));
-            try w.writeU32(2); // FILE_SYNC
-            try w.writeU64(0x5f51); // writeverf (8 bytes)
+            try w.writeU32(committed);
+            try w.writeU64(vfs.instance_id); // boot-unique writeverf
         },
         8 => {
-            // CREATE
-            const dir_ino = r.readFhIno() catch {
+            // CREATE: RFC 1813 §3.3.8 — UNCHECKED(0), GUARDED(1), EXCLUSIVE(2)
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
             };
             const name = try r.readOpaque();
             const how = try r.readU32();
+            if (how > 2) {
+                try w.writeU32(NFS3ERR_INVAL);
+                try w.writeWccData(dir_ino, null);
+                return;
+            }
             var mode: u32 = 0o644;
+            var set_size: ?u64 = null;
             if (how == 0 or how == 1) {
+                // Parse full sattr3 cleanly
                 if ((try r.readU32()) == 1) mode = try r.readU32();
+                if ((try r.readU32()) == 1) _ = try r.readU32(); // uid
+                if ((try r.readU32()) == 1) _ = try r.readU32(); // gid
+                if ((try r.readU32()) == 1) set_size = try r.readU64();
+                if ((try r.readU32()) == 2) {
+                    _ = try r.readU32();
+                    _ = try r.readU32();
+                }
+                if ((try r.readU32()) == 2) {
+                    _ = try r.readU32();
+                    _ = try r.readU32();
+                }
+            } else {
+                // EXCLUSIVE: 8-byte createverf3
+                _ = try r.readU64();
             }
             const dir_path = vfs.pathForInode(dir_ino) orelse {
                 try w.writeU32(NFS3ERR_STALE);
@@ -467,30 +533,39 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_path = try joinChildPath(allocator, dir_path, name);
             defer allocator.free(child_path);
 
-            if (how == 1) {
-                // GUARDED: fail with NFS3ERR_EXIST if already exists
-                if (vfs.getattr(child_path)) |_| {
-                    try w.writeU32(NFS3ERR_EXIST);
-                    try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
-                    return;
-                } else |_| {}
-            }
-
-            vfs.createFile(child_path, mode, "") catch |err| {
-                try w.writeU32(errToNfs3(err));
-                try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+            const exists = if (vfs.getattr(child_path)) |_| true else |_| false;
+            if (how == 1 and exists) {
+                try w.writeU32(NFS3ERR_EXIST);
+                try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
                 return;
-            };
+            }
+            if (!exists) {
+                vfs.createFile(child_path, mode, "") catch |err| {
+                    try w.writeU32(errToNfs3(err));
+                    try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                    return;
+                };
+            } else if (how == 0) {
+                // UNCHECKED on existing file: preserve existing bytes UNLESS sattr3.size explicitly requested truncation!
+                if (set_size) |sz| {
+                    vfs.truncate(child_path, sz) catch |err| {
+                        try w.writeU32(errToNfs3(err));
+                        try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                        return;
+                    };
+                }
+            }
+            // EXCLUSIVE retry on existing file returns NFS3_OK WITHOUT truncating data!
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1); // post_op_fh3 present
-            try w.writeFhIno(child_ino);
-            try w.writePostOpAttr(child_ino, vfs.getattr(child_path) catch null);
-            try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
+            try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         9 => {
             // MKDIR
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -514,13 +589,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1);
-            try w.writeFhIno(child_ino);
-            try w.writePostOpAttr(child_ino, vfs.getattr(child_path) catch null);
-            try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
+            try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         10 => {
             // SYMLINK
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -555,13 +630,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1);
-            try w.writeFhIno(child_ino);
-            try w.writePostOpAttr(child_ino, vfs.getattr(child_path) catch null);
-            try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
+            try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         12 => {
             // REMOVE
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -584,7 +659,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         13 => {
             // RMDIR
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -607,14 +682,14 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         14 => {
             // RENAME
-            const from_ino = r.readFhIno() catch {
+            const from_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 try w.writeWccData(0, null);
                 return;
             };
             const from_name = try r.readOpaque();
-            const to_ino = r.readFhIno() catch {
+            const to_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 try w.writeWccData(0, null);
@@ -649,17 +724,18 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeWccData(to_ino, vfs.getattr(to_dir) catch null);
         },
         16, 17 => {
-            // READDIR (16) and READDIRPLUS (17)
+            // READDIR (16) and READDIRPLUS (17) with real `maxcount` pagination & continuation cookies
             const is_plus = proc == 17;
-            const dir_ino = r.readFhIno() catch {
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
             };
             const cookie = try r.readU64();
             _ = try r.readU64(); // cookieverf
-            _ = try r.readU32(); // dircount / count
-            if (is_plus) _ = try r.readU32(); // maxcount
+            const dircount = try r.readU32();
+            const maxcount: usize = if (is_plus) @intCast(try r.readU32()) else @intCast(dircount);
+            const byte_budget: usize = if (maxcount >= 256) maxcount else 8192;
 
             const dir_path = vfs.pathForInode(dir_ino) orelse {
                 try w.writeU32(NFS3ERR_STALE);
@@ -668,7 +744,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             };
             const entries = vfs.readdir(allocator, dir_path) catch |err| {
                 try w.writeU32(errToNfs3(err));
-                try w.writePostOpAttr(dir_ino, vfs.getattr(dir_path) catch null);
+                try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
                 return;
             };
             defer {
@@ -676,13 +752,21 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 allocator.free(entries);
             }
 
+            const start_pos = w.buf.items.len;
             try w.writeU32(NFS3_OK);
-            try w.writePostOpAttr(dir_ino, vfs.getattr(dir_path) catch null);
-            try w.writeU64(0x5f51); // cookieverf
+            try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+            try w.writeU64(vfs.instance_id); // cookieverf
 
             const start_idx: usize = @intCast(cookie);
+            var reached_end = true;
+            var emitted: usize = 0;
             for (entries, 0..) |e, idx| {
                 if (idx < start_idx) continue;
+                const est_entry_bytes: usize = 32 + ((e.name.len + 3) & ~@as(usize, 3)) + (if (is_plus) @as(usize, 128) else 0);
+                if (emitted > 0 and (w.buf.items.len - start_pos) + est_entry_bytes + 16 > byte_budget) {
+                    reached_end = false;
+                    break;
+                }
                 const child_path = try joinChildPath(allocator, dir_path, e.name);
                 defer allocator.free(child_path);
                 const child_ino = try vfs.internInode(child_path);
@@ -692,20 +776,29 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writeU64(@intCast(idx + 1)); // next cookie
                 if (is_plus) {
                     const attr = vfs.getattr(child_path) catch null;
-                    try w.writePostOpAttr(child_ino, attr);
+                    try w.writePostOpAttrClock(child_ino, attr, vfs.mutationClock(child_path));
                     try w.writeU32(1); // fh present
-                    try w.writeFhIno(child_ino);
+                    try w.writeFhInoFor(vfs.instance_id, child_ino);
                 }
+                emitted += 1;
             }
             try w.writeU32(0); // end of list
-            try w.writeU32(1); // eof = true
+            try w.writeU32(if (reached_end) 1 else 0); // eof
         },
         18 => {
-            // FSSTAT
-            const ino = r.readFhIno() catch 1;
-            const path = vfs.pathForInode(ino) orelse "";
+            // FSSTAT — validate handle strictly (NO fallback to root!)
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
+            const path = vfs.pathForInode(ino) orelse {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
             try w.writeU32(NFS3_OK);
-            try w.writePostOpAttr(ino, vfs.getattr(path) catch null);
+            try w.writePostOpAttrClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
             try w.writeU64(1024 * 1024 * 1024 * 100); // tbytes
             try w.writeU64(1024 * 1024 * 1024 * 90); // fbytes
             try w.writeU64(1024 * 1024 * 1024 * 90); // abytes
@@ -715,11 +808,19 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeU32(0); // invarsec
         },
         19 => {
-            // FSINFO
-            const ino = r.readFhIno() catch 1;
-            const path = vfs.pathForInode(ino) orelse "";
+            // FSINFO — validate handle strictly and advertise only implemented capabilities
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
+            const path = vfs.pathForInode(ino) orelse {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
             try w.writeU32(NFS3_OK);
-            try w.writePostOpAttr(ino, vfs.getattr(path) catch null);
+            try w.writePostOpAttrClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
             try w.writeU32(65536); // rtmax
             try w.writeU32(32768); // rtpref
             try w.writeU32(4096); // rtmult
@@ -727,18 +828,26 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeU32(32768); // wtpref
             try w.writeU32(4096); // wtmult
             try w.writeU32(8192); // dtpref
-            try w.writeU64(std.math.maxInt(u64) >> 1); // maxfilesize
+            try w.writeU64(overlay_mod.max_file_size); // maxfilesize (matches Hub/overlay limit!)
             try w.writeU32(0); // time_delta.sec
             try w.writeU32(1000); // time_delta.nsec
-            try w.writeU32(0x001b); // FSF3_LINK|SYMLINK|HOMOGENEOUS|CANSETTIME
+            try w.writeU32(0x001a); // FSF3_SYMLINK|HOMOGENEOUS|CANSETTIME (no FSF3_LINK!)
         },
         20 => {
-            // PATHCONF
-            const ino = r.readFhIno() catch 1;
-            const path = vfs.pathForInode(ino) orelse "";
+            // PATHCONF — validate handle strictly
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
+            const path = vfs.pathForInode(ino) orelse {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writePostOpAttr(0, null);
+                return;
+            };
             try w.writeU32(NFS3_OK);
-            try w.writePostOpAttr(ino, vfs.getattr(path) catch null);
-            try w.writeU32(256); // linkmax
+            try w.writePostOpAttrClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+            try w.writeU32(1); // linkmax (no hardlinks)
             try w.writeU32(255); // name_max
             try w.writeU32(1); // no_trunc
             try w.writeU32(1); // chown_restricted
@@ -746,12 +855,25 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeU32(1); // case_preserving
         },
         21 => {
-            // COMMIT
-            const ino = r.readFhIno() catch 1;
-            const path = vfs.pathForInode(ino) orelse "";
+            // COMMIT — validate handle strictly, fsync WAL2 durably, emit boot-unique verf!
+            const ino = r.readFhInoFor(vfs.instance_id) catch {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writeWccData(0, null);
+                return;
+            };
+            const path = vfs.pathForInode(ino) orelse {
+                try w.writeU32(NFS3ERR_STALE);
+                try w.writeWccData(0, null);
+                return;
+            };
+            vfs.syncPathDurably(path) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+                return;
+            };
             try w.writeU32(NFS3_OK);
-            try w.writeWccData(ino, vfs.getattr(path) catch null);
-            try w.writeU64(0x5f51); // verf
+            try w.writeWccDataClock(ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+            try w.writeU64(vfs.instance_id); // boot-unique verf
         },
         else => {
             try w.writeU32(NFS3ERR_NOTSUPP);
