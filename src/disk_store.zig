@@ -424,17 +424,25 @@ pub const DiskOverlayStore = struct {
         return readFilePosixStrict(allocator, path_z);
     }
 
-    pub fn removeMountIndex(
+    pub fn removeMountIndexStrict(
         self: *const DiskOverlayStore,
         hub_url: []const u8,
         actor: []const u8,
         sandbox_id: []const u8,
         generation: u64,
-    ) void {
+    ) bool {
         const key_hex = mountIndexKeyHex(hub_url, actor, sandbox_id, generation);
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/mounts-{s}.json", .{ self.dir, key_hex[0..32] }, 0) catch return;
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/mounts-{s}.json", .{ self.dir, key_hex[0..32] }, 0) catch return false;
         defer self.allocator.free(path_z);
-        _ = c.unlink(path_z.ptr);
+        const rc = c.unlink(path_z.ptr);
+        if (rc != 0 and posix.errno(rc) != .NOENT) return false;
+        const dir_z = std.fmt.allocPrintSentinel(self.allocator, "{s}", .{self.dir}, 0) catch return false;
+        defer self.allocator.free(dir_z);
+        const dir_fd = c.open(dir_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (dir_fd < 0) return false;
+        const ok = fsync(dir_fd) == 0;
+        _ = c.close(dir_fd);
+        return ok;
     }
 
     pub fn saveWalScoped(

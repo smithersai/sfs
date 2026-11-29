@@ -294,13 +294,17 @@ pub const DaemonState = struct {
         }
         try json_buf.appendSlice(self.allocator, "]}");
 
+        // Persist `g+1` mount-index intent BEFORE sending the PUT over the wire so a crash or restart
+        // at ANY point (before, during, or after the PUT) ALWAYS preserves `g+1` ambiguity on recovery!
+        if (self.sandbox_generation > 0) {
+            self.ambiguous_next_generation = self.sandbox_generation + 1;
+            if (!self.persistLocalMountIndex()) return error.IoFailed;
+        }
+
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}/overlay", .{self.sandbox_id});
         defer self.allocator.free(path);
         const resp = http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items) catch |err| {
-            // Transport error after sending PUT: Hub may or may not commit `generation + 1` (even after a probe still sees `g`!).
-            // Mirror WAL2 + mount-index to BOTH `g` and `g+1` until a confirmed flush or a probe seeing `g+1` resolves it!
             if (self.sandbox_generation > 0) {
-                self.ambiguous_next_generation = self.sandbox_generation + 1;
                 const probe_path = std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id}) catch null;
                 if (probe_path) |pp| {
                     defer self.allocator.free(pp);
@@ -310,18 +314,18 @@ pub const DaemonState = struct {
                             const ProbeJson = struct { generation: u64 = 0, callerActor: []const u8 = "" };
                             if (std.json.parseFromSlice(ProbeJson, self.allocator, pr.body, .{ .ignore_unknown_fields = true })) |parsed_p| {
                                 defer parsed_p.deinit();
-                                if (parsed_p.value.callerActor.len > 0) self.setVerifiedPrincipal(parsed_p.value.callerActor) catch {};
-                                if (parsed_p.value.generation == self.sandbox_generation + 1) {
-                                    self.sandbox_generation = parsed_p.value.generation;
-                                    self.ambiguous_next_generation = 0;
+                                const caller_ok = (self.bearer_token == null) or (parsed_p.value.callerActor.len > 0);
+                                if (caller_ok) {
+                                    if (parsed_p.value.callerActor.len > 0) self.setVerifiedPrincipal(parsed_p.value.callerActor) catch {};
+                                    if (parsed_p.value.generation == self.sandbox_generation + 1) {
+                                        self.sandbox_generation = parsed_p.value.generation;
+                                        self.ambiguous_next_generation = 0;
+                                    }
                                 }
-                                // Note: if probe still sees `g`, DO NOT clear `ambiguous_next_generation` —
-                                // the timed-out PUT may still commit `g+1` in flight!
                             } else |_| {}
                         }
                     } else |_| {}
                 }
-                if (self.ambiguous_next_generation != 0) _ = self.persistLocalMountIndex();
             }
             return err;
         };
@@ -329,33 +333,29 @@ pub const DaemonState = struct {
         if (resp.status == 409) return error.Conflict;
         if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status != 200 and resp.status != 201) {
-            // 5xx (e.g. proxy-generated 504 Gateway Timeout after upstream commit) is ALSO ambiguous!
-            if (resp.status >= 500 and self.sandbox_generation > 0) {
-                self.ambiguous_next_generation = self.sandbox_generation + 1;
-                _ = self.persistLocalMountIndex();
-            }
+            // 5xx (e.g. proxy-generated 504) keeps the pre-persisted `ambiguous_next_generation = g + 1`!
             return error.HttpError;
         }
 
         const GenJson = struct { generation: u64 = 0, callerActor: []const u8 = "" };
-        if (std.json.parseFromSlice(GenJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true })) |p| {
-            defer p.deinit();
-            if (p.value.generation > 0) self.sandbox_generation = p.value.generation;
-            if (p.value.callerActor.len > 0) self.setVerifiedPrincipal(p.value.callerActor) catch {};
-        } else |_| {}
+        const gp = std.json.parseFromSlice(GenJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
+        defer gp.deinit();
+        if (self.bearer_token != null and gp.value.callerActor.len == 0) return error.InvalidResponse;
+        if (gp.value.callerActor.len > 0) try self.setVerifiedPrincipal(gp.value.callerActor);
+        if (gp.value.generation > 0) self.sandbox_generation = gp.value.generation;
         self.ambiguous_next_generation = 0;
 
         // Advance each mount's hydrated_clock now that Hub durably holds this state,
-        // and refresh local WAL2 + mount index under the new generation (unlinking any stale
-        // pre-written `g+1` mount index if refresh fails so restart NEVER rolls back Hub's base!).
+        // and refresh local WAL2 + mount index under the new generation (durably unlinking
+        // any stale pre-written `g+1` mount index — failing closed if unlink+fsync also fails!).
         var mit = self.vfs.repos.valueIterator();
         while (mit.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
         const post_rep = self.persistAllLocalWalsStrict();
         if (post_rep.failed > 0) {
-            if (self.overlay_store) |store| {
-                if (self.walPrincipal()) |principal| {
-                    store.removeMountIndex(self.hub_url, principal, self.sandbox_id, self.sandbox_generation);
-                }
+            const store = self.overlay_store orelse return error.IoFailed;
+            const principal = self.walPrincipal() orelse return error.IoFailed;
+            if (!store.removeMountIndexStrict(self.hub_url, principal, self.sandbox_id, self.sandbox_generation)) {
+                return error.IoFailed;
             }
         }
         return total_entries;
@@ -394,13 +394,17 @@ pub const DaemonState = struct {
                 }
                 if (cr.status != 200 and cr.status != 201) return error.HttpError;
                 var next_gen: u64 = 1;
+                var got_caller = false;
                 const GenJson = struct { generation: u64 = 1, callerActor: []const u8 = "" };
                 if (std.json.parseFromSlice(GenJson, self.allocator, cr.body, .{ .ignore_unknown_fields = true })) |gp| {
                     defer gp.deinit();
                     if (gp.value.generation > 0) next_gen = gp.value.generation;
-                    if (gp.value.callerActor.len > 0) try self.setVerifiedPrincipal(gp.value.callerActor);
+                    if (gp.value.callerActor.len > 0) {
+                        try self.setVerifiedPrincipal(gp.value.callerActor);
+                        got_caller = true;
+                    }
                 } else |_| {}
-                if (self.bearer_token != null and self.verified_principal == null) return error.InvalidResponse;
+                if (self.bearer_token != null and !got_caller) return error.InvalidResponse;
                 self.hydrated_ok = true;
                 self.sandbox_generation = next_gen;
                 self.ambiguous_next_generation = 0;
