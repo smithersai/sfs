@@ -9,6 +9,9 @@ export interface SfsStats {
   mountedRepos: number
   cacheHits: number
   cacheMisses: number
+  cacheEvictions: number
+  cacheCorruptions: number
+  batchPrefetches: number
   manifestsLoaded: number
 }
 
@@ -41,10 +44,11 @@ export service SfsControl {
   status(repoId: string): SfsRepoStatus!SfsError
   commit(repoId: string, message: string): SfsCommitResult!SfsError
   flush(): { flushed: number }!SfsError
+  prefetch(repoId: string, dir?: string): { prefetched: number }!SfsError
   rebind(sandboxId: string): { rebound: boolean }!SfsError
 }
 
-export function SfsControlHttp(ctlBaseUrl: string) {
+export function SfsControlHttp(ctlBaseUrl: string): Layer.Layer<SfsControl> {
   const base = ctlBaseUrl.replace(/\/+$/, "")
 
   function requestJson<T>(method: string, path: string, body?: unknown): T!SfsError {
@@ -95,6 +99,9 @@ export function SfsControlHttp(ctlBaseUrl: string) {
     },
     flush() {
       return requestJson<{ flushed: number }>("POST", "/ctl/flush", {})
+    },
+    prefetch(repoId, dir) {
+      return requestJson<{ prefetched: number }>("POST", `/ctl/prefetch/${repoId}`, { dir: dir ?? "" })
     },
     rebind(sandboxId) {
       return requestJson<{ rebound: boolean }>("POST", "/ctl/rebind", { sandboxId })

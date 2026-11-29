@@ -57,6 +57,8 @@ pub const Vfs = struct {
     allocator: std.mem.Allocator,
     blob_source: BlobSource,
     loader: RepoLoader,
+    spill_store: ?overlay_mod.SpillStore = null,
+    spill_threshold: usize = 4096,
     repos: std.StringHashMapUnmanaged(*MountedRepo),
     stores: std.StringHashMapUnmanaged(*MountedStore),
     /// Stable inode table: maps full virtual path ("" for `/s/`, "smithersai", "smithersai/demo",
@@ -70,6 +72,8 @@ pub const Vfs = struct {
             .allocator = allocator,
             .blob_source = blob_source,
             .loader = loader,
+            .spill_store = null,
+            .spill_threshold = 4096,
             .repos = .{},
             .stores = .{},
             .path_to_ino = .{},
@@ -80,6 +84,29 @@ pub const Vfs = struct {
         try self.path_to_ino.put(allocator, root_str, 1);
         try self.ino_to_path.put(allocator, 1, root_str);
         return self;
+    }
+
+    pub fn setSpillStore(self: *Vfs, store: overlay_mod.SpillStore, threshold: usize) void {
+        self.spill_store = store;
+        self.spill_threshold = threshold;
+        var it = self.repos.valueIterator();
+        while (it.next()) |m| m.*.overlay.setSpillStore(store, threshold);
+    }
+
+    pub fn mutationClock(self: *Vfs, vpath: []const u8) u64 {
+        const res = self.resolve(vpath, false) catch return 1;
+        return switch (res) {
+            .repo_path => |rp| rp.mounted.overlay.clock,
+            else => 1,
+        };
+    }
+
+    pub fn isPathWritable(self: *Vfs, vpath: []const u8) bool {
+        const res = self.resolve(vpath, false) catch return false;
+        return switch (res) {
+            .repo_path => |rp| rp.mounted.overlay.writable or overlay_mod.isScratchPath(rp.rel),
+            else => false,
+        };
     }
 
     pub fn deinit(self: *Vfs) void {
@@ -144,6 +171,7 @@ pub const Vfs = struct {
             .base_commit_id = loaded.base_commit_id,
             .overlay = RepoOverlay.init(self.allocator, loaded.manifest, loaded.writable, self.blob_source),
         };
+        if (self.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.spill_threshold);
         try self.repos.put(self.allocator, mounted.repo_id, mounted);
         return mounted;
     }

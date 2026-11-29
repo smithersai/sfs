@@ -205,11 +205,14 @@ export interface SpawnedSfsd {
 export function spawnSfsd(opts: {
   readonly hubUrl: string
   readonly actor: string
+  readonly token?: string | undefined
   readonly sandboxId: string
   readonly cacheDir: string
+  readonly overlayDir?: string | undefined
+  readonly cacheMaxBytes?: number | undefined
 }): Promise<SpawnedSfsd> {
   return new Promise((resolve, reject) => {
-    const proc = nodeChild.spawn(SFSD_BIN, [
+    const args = [
       "daemon",
       "--hub",
       opts.hubUrl,
@@ -223,7 +226,11 @@ export function spawnSfsd(opts: {
       "0",
       "--ctl-port",
       "0"
-    ])
+    ]
+    if (opts.token !== undefined) args.push("--token", opts.token)
+    if (opts.overlayDir !== undefined) args.push("--overlay-dir", opts.overlayDir)
+    if (opts.cacheMaxBytes !== undefined) args.push("--cache-max-bytes", String(opts.cacheMaxBytes))
+    const proc = nodeChild.spawn(SFSD_BIN, args)
     let stdout = ""
     let stderr = ""
     let settled = false

@@ -1,8 +1,8 @@
 /**
  * Real End-to-End Verification Suite:
- *   Layer 1 (Piper Cloud Hub + Local Hub) <-> Hub-to-Hub Sync <->
- *   Layer 2+3 (Real compiled Zig `sfsd` daemon: NFSv3 + Control Plane + Local LRU Cache) <->
- *   @smithers/sfs Effect SDK + sfs_core.wasm + Static Linux musl binary + Real `git` + Real `jj` + Real `pnpm` store linking.
+ *   Layer 1 (`@smithers/hub` Cloud Hub + Local Hub with signed HMAC Bearer auth) <-> Hub-to-Hub Sync <->
+ *   Layer 2+3 (Real compiled Zig `sfsd` daemon: NFSv3 + Disk Spill Overlay + Bounded LRU + Batch Prefetch) <->
+ *   @smithers/sfs Effect SDK + sfs_core.wasm + Static Linux FUSE binary + Real `git` + Real `jj` + Real `pnpm` store linking.
  */
 import * as nodeChild from "node:child_process"
 import * as nodeFs from "node:fs"
@@ -11,27 +11,32 @@ import * as nodePath from "node:path"
 import { describe, expect, it } from "@effect/vitest"
 import {
   decodeSfs1Manifest,
+  Hub,
+  HubLive,
   ingestPackageStoreDirectory,
-  makePiperHttpPeer,
+  makeHubHttpPeer,
   MetadataStoreSqlite,
   ObjectStoreDisk,
-  Piper,
-  PiperLive,
-  startNodePiperServer
-} from "../../../../piper/dist/esm/index.js"
+  signAuthToken,
+  startNodeHubServer
+} from "../../../../hub/dist/esm/index.js"
 import { loadSfsWasm, SfsControl, SfsControlHttp, SfsProtocolError } from "../src/index.ts"
 import { LINUX_SFSD_BIN, LiveNfsClient, SFS_BIN, spawnSfsd, WASM_PATH } from "./nfs-helper.ts"
 
-describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + pnpm store)", () => {
-  it.live("verifies Hub-to-Hub sync, lazy cross-repo mount, ACLs, sleep/wake recovery, commit, git+jj fsmonitor, WASM, Linux binary, and pnpm store", () => {
+describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Spill + Prefetch + WASM + git + jj + pnpm)", () => {
+  it.live("verifies authenticated Hub-to-Hub sync, lazy mount, batch prefetch, disk-spill overlay, ACLs, sleep/wake recovery, commit, git+jj fsmonitor, WASM, Linux binary, and pnpm store", () => {
     const tmpDir = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "smithers-citc-e2e-")))
+    const authSecret = "e2e-production-hmac-secret-2026-xyz"
     try {
-      // Verify static x86_64-linux-musl binary exists for Cloudflare Containers & bare metal
       expect(sync((p) => nodeFs.existsSync(p), LINUX_SFSD_BIN)).toBe(true)
 
-      // 1. Start Hub A ("Cloud Hub" — Disk + SQLite) & populate 2 repos + a real pnpm store!
+      const now = sync(() => Date.now())
+      const willToken = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 300_000 }), authSecret, now)
+      const guestToken = sync((s, n) => signAuthToken(s, { actor: "guest", iatMs: n, expMs: n + 300_000 }), authSecret, now)
+
+      // 1. Start Hub A ("Cloud Hub" — Disk + SQLite + Signed HMAC Auth)
       const hubADir = sync((d) => nodePath.join(d, "cloud-hub"), tmpDir)
-      const hubALayer = PiperLive.pipe(
+      const hubALayer = HubLive.pipe(
         Layer.provide(
           Layer.mergeAll(
             ObjectStoreDisk(sync((d) => nodePath.join(d, "objects"), hubADir)),
@@ -42,28 +47,31 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
 
       const cloud = do {
         provide hubALayer {
-          Piper.createRepo({ actor: "will", org: "smithersai", name: "demo", visibility: "public" })
-          Piper.createRepo({ actor: "will", org: "smithersai", name: "zmux", visibility: "public" })
+          Hub.createRepo({ actor: "will", org: "smithersai", name: "demo", visibility: "public" })
+          Hub.createRepo({ actor: "will", org: "smithersai", name: "zmux", visibility: "public" })
 
           const f1 = sync(() => new TextEncoder().encode("export const version = 1\n"))
           const f2 = sync(() => new TextEncoder().encode("export const untouched = 'never-downloaded'\n"))
+          const f3 = sync(() => new TextEncoder().encode("export const sibling = 'prefetched'\n"))
           const zmuxReadme = sync(() => new TextEncoder().encode("# zmux virtual monorepo test\n"))
 
-          const s1 = Piper.putBlob(f1)
-          const s2 = Piper.putBlob(f2)
-          const sz = Piper.putBlob(zmuxReadme)
+          const s1 = Hub.putBlob("will", f1)
+          const s2 = Hub.putBlob("will", f2)
+          const s3 = Hub.putBlob("will", f3)
+          const sz = Hub.putBlob("will", zmuxReadme)
 
-          const demoCommit = Piper.commit({
+          const demoCommit = Hub.commit({
             actor: "will",
             repoId: "smithersai/demo",
             targetRef: "main",
             message: "feat: initial demo files",
             delta: [
               { path: "src/app.ts", op: "put", mode: 0o100644, size: f1.byteLength, sha256: s1 },
-              { path: "src/untouched.ts", op: "put", mode: 0o100644, size: f2.byteLength, sha256: s2 }
+              { path: "src/untouched.ts", op: "put", mode: 0o100644, size: f2.byteLength, sha256: s2 },
+              { path: "lib/helper.ts", op: "put", mode: 0o100644, size: f3.byteLength, sha256: s3 }
             ]
           })
-          Piper.commit({
+          Hub.commit({
             actor: "will",
             repoId: "smithersai/zmux",
             targetRef: "main",
@@ -107,25 +115,19 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
             storeDir: pnpmStoreDir
           })
 
-          // Verify 8.7 KB Zig WASM module decodes Piper's exact SFS1 binary manifest!
-          const demoSfs1 = Piper.getTreeSfs1("will", "smithersai/demo", demoCommit.commitId)
+          // Verify 8.7 KB Zig WASM module decodes Hub's exact SFS1 binary manifest!
+          const demoSfs1 = Hub.getTreeSfs1("will", "smithersai/demo", demoCommit.commitId)
           const wasmBytes = sync((p) => new Uint8Array(nodeFs.readFileSync(p)), WASM_PATH)
           const wasmInst = loadSfsWasm(wasmBytes)
-          expect(wasmInst.manifestEntryCount(demoSfs1)).toBe(3)
+          expect(wasmInst.manifestEntryCount(demoSfs1)).toBe(5) // dir:lib, file:lib/helper.ts, dir:src, file:src/app.ts, file:src/untouched.ts
 
-          Piper.createSandbox({
-            actor: "will",
-            sandboxId: "sbx_will",
-            mounts: [{ repoId: "smithersai/demo", ref: "main" }]
-          })
-
-          startNodePiperServer(0)
+          startNodeHubServer(0, "127.0.0.1", { authSecret })
         }
       }
 
-      // 2. Start Hub B ("Local Hub" — Disk + SQLite) and sync from Cloud Hub!
+      // 2. Start Hub B ("Local Hub" — Disk + SQLite + Signed Auth) and sync from Cloud Hub with Bearer token!
       const hubBDir = sync((d) => nodePath.join(d, "local-hub"), tmpDir)
-      const hubBLayer = PiperLive.pipe(
+      const hubBLayer = HubLive.pipe(
         Layer.provide(
           Layer.mergeAll(
             ObjectStoreDisk(sync((d) => nodePath.join(d, "objects"), hubBDir)),
@@ -136,9 +138,9 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
 
       const localHub = do {
         provide hubBLayer {
-          const peer = makePiperHttpPeer(cloud.url)
-          Piper.syncFromPeer({ actor: "will", peer, repoId: "smithersai/demo", ref: "main" })
-          Piper.syncFromPeer({ actor: "will", peer, repoId: "smithersai/zmux", ref: "main" })
+          const peer = makeHubHttpPeer(cloud.url, willToken)
+          Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/demo", ref: "main" })
+          Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/zmux", ref: "main" })
 
           const storeSfs1 = try(
             async (u) => {
@@ -152,10 +154,10 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
           for (const entry of storeEntries) {
             if (entry.kind === "file") {
               const blob = peer.getBlob("will", entry.sha256)
-              Piper.putBlob(blob, entry.sha256)
+              Hub.putBlob("system:pkgstore", blob, entry.sha256)
             }
           }
-          Piper.registerPackageStore({
+          Hub.registerPackageStore({
             manager: "pnpm",
             key: "e2e_v1",
             os: "darwin",
@@ -163,28 +165,32 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
             lockfileHash: "e2e_lock",
             entries: storeEntries
           })
-          Piper.createSandbox({
+          Hub.createSandbox({
             actor: "will",
             sandboxId: "sbx_will",
             mounts: [{ repoId: "smithersai/demo", ref: "main" }]
           })
-          Piper.createSandbox({
+          Hub.createSandbox({
             actor: "guest",
             sandboxId: "sbx_guest_ro",
             mounts: [{ repoId: "smithersai/demo", ref: "main" }]
           })
-          startNodePiperServer(0)
+          startNodeHubServer(0, "127.0.0.1", { authSecret })
         }
       }
 
       try {
-        // 3. Launch real Zig `sfsd` #1 for maintainer `will` pointed at Local Hub
+        // 3. Launch real Zig `sfsd` #1 with signed Bearer token + real disk-spill overlay!
         const cache1 = sync((d) => nodePath.join(d, "cache-1"), tmpDir)
+        const overlay1 = sync((d) => nodePath.join(d, "overlay-1"), tmpDir)
         const sfsd1 = try(
-          async (u, c) => spawnSfsd({ hubUrl: u, actor: "will", sandboxId: "sbx_will", cacheDir: c }),
+          async (u, tok, c, ov) =>
+            spawnSfsd({ hubUrl: u, actor: "will", token: tok, sandboxId: "sbx_will", cacheDir: c, overlayDir: ov }),
           (cause) => new SfsProtocolError({ operation: "e2e.spawn1", message: String(cause), cause }),
           localHub.url,
-          cache1
+          willToken,
+          cache1,
+          overlay1
         )
 
         try {
@@ -212,8 +218,13 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
                 const pnpmStoreFh = (await nfs.lookup(storesFh, "pnpm")).fh
                 const storeTop = await nfs.readdir(pnpmStoreFh)
 
-                // Copy-on-Write edit of src/app.ts + scratch file in node_modules (excluded from dirty!)
+                // Copy-on-Write edit of src/app.ts + a 6 KB file that spills to local overlay disk!
                 const writeStatus = await nfs.write(appFh, 0n, "export const version = 2\n")
+                const bigFh = (await nfs.create(srcFh, "large.txt")).fh
+                const bigPayload = "X".repeat(6000)
+                await nfs.write(bigFh, 0n, bigPayload)
+
+                // Scratch file in node_modules (excluded from dirty!)
                 const nmFh = (await nfs.mkdir(demoFh, "node_modules")).fh
                 const nmFileFh = (await nfs.create(nmFh, "ephemeral.js")).fh
                 await nfs.write(nmFileFh, 0n, "module.exports = 'scratch'")
@@ -240,16 +251,24 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
           expect(nfsResult.storeTop.length).toBeGreaterThan(0)
           expect(nfsResult.writeStatus).toBe(0)
 
-          // 5. Verify via @smithers/sfs Effect SDK: ZERO cloning (only touched blobs fetched!),
-          //    O(dirty) status sees ONLY src/app.ts (NOT node_modules/ephemeral.js!), and flush!
+          // Verify 6 KB dirty file actually spilled to local overlay disk (not pinned in RAM)!
+          const spilledFiles = sync((d) => nodeFs.readdirSync(d).filter((f) => f.endsWith(".dat")), overlay1)
+          expect(spilledFiles.length).toBeGreaterThanOrEqual(1)
+
+          // 5. Verify via @smithers/sfs Effect SDK: ZERO cloning, batch prefetch, O(dirty) status, fsmonitor, flush!
           const ctlLayer = SfsControlHttp(sfsd1.ctlUrl)
           provide ctlLayer {
             const stats = SfsControl.stats()
             expect(stats.mountedRepos).toBe(2)
-            expect(stats.cacheMisses).toBe(2) // ONLY app.ts + zmux/README.md (untouched.ts NEVER fetched!)
+            expect(stats.cacheMisses).toBe(2) // ONLY app.ts + zmux/README.md (untouched.ts & lib/helper.ts NEVER fetched!)
+
+            // Test batch sibling prefetch (`POST /v1/blobs/batch`) on `lib`!
+            const prefetched = SfsControl.prefetch("smithersai/demo", "lib")
+            expect(prefetched.prefetched).toBe(1)
+            expect(SfsControl.stats().batchPrefetches).toBe(1)
 
             const st = SfsControl.status("smithersai/demo")
-            expect(st.dirty.map((d) => d.path)).toEqual(["src/app.ts"])
+            expect(st.dirty.map((d) => d.path)).toEqual(["src/app.ts", "src/large.txt"])
 
             const fsm = sync(
               (bin, url) =>
@@ -260,7 +279,7 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
             expect(fsm).toContain("src/app.ts\0")
 
             const flushed = SfsControl.flush()
-            expect(flushed.flushed).toBe(1)
+            expect(flushed.flushed).toBe(2)
           }
         } finally {
           try(async (s) => s.stop(), () => undefined, sfsd1)
@@ -269,13 +288,14 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
         // 6. Simulate Cloudflare Container SLEEP / EVICTION: fresh container & fresh cache!
         const cache2 = sync((d) => nodePath.join(d, "cache-2-fresh-container"), tmpDir)
         const sfsd2 = try(
-          async (u, c) => spawnSfsd({ hubUrl: u, actor: "will", sandboxId: "sbx_will", cacheDir: c }),
+          async (u, tok, c) => spawnSfsd({ hubUrl: u, actor: "will", token: tok, sandboxId: "sbx_will", cacheDir: c }),
           (cause) => new SfsProtocolError({ operation: "e2e.spawn2", message: String(cause), cause }),
           localHub.url,
+          willToken,
           cache2
         )
         try {
-          expect(sfsd2.hydratedOverlayEntries).toBe(1)
+          expect(sfsd2.hydratedOverlayEntries).toBe(2)
           const afterWake = try(
             async (port) => {
               const nfs = await LiveNfsClient.connect(port)
@@ -285,7 +305,11 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
                 const demoFh = (await nfs.lookup(orgFh, "demo")).fh
                 const srcFh = (await nfs.lookup(demoFh, "src")).fh
                 const appFh = (await nfs.lookup(srcFh, "app.ts")).fh
-                return (await nfs.read(appFh)).data.toString("utf8")
+                const bigFh = (await nfs.lookup(srcFh, "large.txt")).fh
+                return {
+                  app: (await nfs.read(appFh)).data.toString("utf8"),
+                  bigLen: (await nfs.read(bigFh)).data.length
+                }
               } finally {
                 nfs.close()
               }
@@ -293,9 +317,10 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
             (cause) => new SfsProtocolError({ operation: "e2e.nfs2", message: String(cause), cause }),
             sfsd2.nfsPort
           )
-          expect(afterWake).toBe("export const version = 2\n")
+          expect(afterWake.app).toBe("export const version = 2\n")
+          expect(afterWake.bigLen).toBe(6000)
 
-          // Commit straight from `sfsd` -> Layer 1 Hub!
+          // Commit straight from `sfsd` -> authenticated Layer 1 Hub!
           const ctl2 = SfsControlHttp(sfsd2.ctlUrl)
           provide ctl2 {
             const committed = SfsControl.commit("smithersai/demo", "feat: bump version to 2")
@@ -310,9 +335,10 @@ describe("CitC Virtual Monorepo Full E2E (Piper + Zig sfsd + WASM + git + jj + p
         // 7. Verify Non-Maintainer ACL enforcement at NFSv3 boundary (`NFS3ERR_ACCES` = 13 on `main`!)
         const cacheGuest = sync((d) => nodePath.join(d, "cache-guest"), tmpDir)
         const sfsdGuest = try(
-          async (u, c) => spawnSfsd({ hubUrl: u, actor: "guest", sandboxId: "sbx_guest_ro", cacheDir: c }),
+          async (u, tok, c) => spawnSfsd({ hubUrl: u, actor: "guest", token: tok, sandboxId: "sbx_guest_ro", cacheDir: c }),
           (cause) => new SfsProtocolError({ operation: "e2e.spawnGuest", message: String(cause), cause }),
           localHub.url,
+          guestToken,
           cacheGuest
         )
         try {

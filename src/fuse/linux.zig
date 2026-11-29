@@ -35,6 +35,10 @@ pub const Opcode = enum(u32) {
     statfs = 17,
     release = 18,
     fsync = 20,
+    setxattr = 21,
+    getxattr = 22,
+    listxattr = 23,
+    removexattr = 24,
     flush = 25,
     init = 26,
     opendir = 27,
@@ -43,7 +47,20 @@ pub const Opcode = enum(u32) {
     access = 34,
     create = 35,
     destroy = 38,
+    readdirplus = 44,
+    rename2 = 45,
     _,
+};
+
+pub const FuseRename2In = extern struct {
+    newdir: u64,
+    flags: u32,
+    padding: u32,
+};
+
+pub const FuseDirentplus = extern struct {
+    entry_out: FuseEntryOut,
+    dirent: FuseDirent,
 };
 
 pub const FuseInHeader = extern struct {
@@ -210,21 +227,24 @@ fn fsErrToErrno(err: overlay_mod.FsError) i32 {
     };
 }
 
-fn toFuseAttr(ino: u64, attr: overlay_mod.Attr) FuseAttr {
+fn toFuseAttr(ino: u64, attr: overlay_mod.Attr, mtime_clock: u64) FuseAttr {
+    const uid: u32 = if (builtin.os.tag == .linux) @intCast(c.getuid()) else 0;
+    const gid: u32 = if (builtin.os.tag == .linux) @intCast(c.getgid()) else 0;
+    const ts: u64 = 1_760_000_000 + mtime_clock;
     return .{
         .ino = ino,
         .size = attr.size,
         .blocks = (attr.size + 511) / 512,
-        .atime = 1_760_000_000,
-        .mtime = 1_760_000_000,
-        .ctime = 1_760_000_000,
+        .atime = ts,
+        .mtime = ts,
+        .ctime = ts,
         .atimensec = 0,
         .mtimensec = 0,
         .ctimensec = 0,
         .mode = attr.mode,
         .nlink = if (attr.kind == .dir) 2 else 1,
-        .uid = 0,
-        .gid = 0,
+        .uid = uid,
+        .gid = gid,
         .rdev = 0,
         .blksize = 4096,
         .padding = 0,
@@ -281,10 +301,10 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
             const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             const out = FuseAttrOut{
-                .attr_valid = 1,
+                .attr_valid = 0,
                 .attr_valid_nsec = 0,
                 .dummy = 0,
-                .attr = toFuseAttr(hdr.nodeid, attr),
+                .attr = toFuseAttr(hdr.nodeid, attr, vfs.mutationClock(path)),
             };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
@@ -299,7 +319,7 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
                 vfs.chmod(path, arg.mode) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             }
             const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
-            const out = FuseAttrOut{ .attr_valid = 1, .attr_valid_nsec = 0, .dummy = 0, .attr = toFuseAttr(hdr.nodeid, attr) };
+            const out = FuseAttrOut{ .attr_valid = 0, .attr_valid_nsec = 0, .dummy = 0, .attr = toFuseAttr(hdr.nodeid, attr, vfs.mutationClock(path)) };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
         .lookup => {
@@ -312,11 +332,11 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const out = FuseEntryOut{
                 .nodeid = child_ino,
                 .generation = 1,
-                .entry_valid = 1,
-                .attr_valid = 1,
+                .entry_valid = 0,
+                .attr_valid = 0,
                 .entry_valid_nsec = 0,
                 .attr_valid_nsec = 0,
-                .attr = toFuseAttr(child_ino, attr),
+                .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
             };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
@@ -326,11 +346,36 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             defer allocator.free(target);
             return try replyBytes(allocator, hdr.unique, 0, target);
         },
-        .open, .opendir => {
+        .open => {
+            // Check write-open permission on read-only repos!
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            if (payload.len >= 4) {
+                const flags = std.mem.readInt(u32, payload[0..4], .little);
+                const accmode = flags & 3;
+                if ((accmode == 1 or accmode == 2) and !vfs.isPathWritable(path)) {
+                    return try replyBytes(allocator, hdr.unique, -13, ""); // EACCES
+                }
+            }
+            const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = 1, .padding = 0 }; // FOPEN_DIRECT_IO
+            return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
+        },
+        .opendir => {
             const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = 0, .padding = 0 };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
-        .release, .releasedir, .flush, .fsync, .access, .destroy => {
+        .getxattr, .listxattr => return try replyBytes(allocator, hdr.unique, -61, ""), // ENODATA
+        .setxattr, .removexattr => return try replyBytes(allocator, hdr.unique, -95, ""), // ENOTSUP
+        .access => {
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            if (payload.len >= 4) {
+                const mask = std.mem.readInt(u32, payload[0..4], .little);
+                if ((mask & 2) != 0 and !vfs.isPathWritable(path)) { // W_OK = 2
+                    return try replyBytes(allocator, hdr.unique, -13, "");
+                }
+            }
+            return try replyBytes(allocator, hdr.unique, 0, "");
+        },
+        .release, .releasedir, .flush, .fsync, .destroy => {
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
         .read => {
@@ -367,13 +412,13 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const entry_out = FuseEntryOut{
                 .nodeid = child_ino,
                 .generation = 1,
-                .entry_valid = 1,
-                .attr_valid = 1,
+                .entry_valid = 0,
+                .attr_valid = 0,
                 .entry_valid_nsec = 0,
                 .attr_valid_nsec = 0,
-                .attr = toFuseAttr(child_ino, attr),
+                .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
             };
-            const open_out = FuseOpenOut{ .fh = child_ino, .open_flags = 0, .padding = 0 };
+            const open_out = FuseOpenOut{ .fh = child_ino, .open_flags = 1, .padding = 0 };
             var combined: [@sizeOf(FuseEntryOut) + @sizeOf(FuseOpenOut)]u8 = undefined;
             @memcpy(combined[0..@sizeOf(FuseEntryOut)], std.mem.asBytes(&entry_out));
             @memcpy(combined[@sizeOf(FuseEntryOut)..], std.mem.asBytes(&open_out));
@@ -392,11 +437,11 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const entry_out = FuseEntryOut{
                 .nodeid = child_ino,
                 .generation = 1,
-                .entry_valid = 1,
-                .attr_valid = 1,
+                .entry_valid = 0,
+                .attr_valid = 0,
                 .entry_valid_nsec = 0,
                 .attr_valid_nsec = 0,
-                .attr = toFuseAttr(child_ino, attr),
+                .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
             };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&entry_out));
         },
@@ -413,11 +458,11 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const entry_out = FuseEntryOut{
                 .nodeid = child_ino,
                 .generation = 1,
-                .entry_valid = 1,
-                .attr_valid = 1,
+                .entry_valid = 0,
+                .attr_valid = 0,
                 .entry_valid_nsec = 0,
                 .attr_valid_nsec = 0,
-                .attr = toFuseAttr(child_ino, attr),
+                .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
             };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&entry_out));
         },
@@ -437,15 +482,19 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             vfs.rmdir(child_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
-        .rename => {
-            if (payload.len < @sizeOf(FuseRenameIn)) return try replyBytes(allocator, hdr.unique, -22, "");
-            const arg = std.mem.bytesToValue(FuseRenameIn, payload[0..@sizeOf(FuseRenameIn)]);
-            const names = payload[@sizeOf(FuseRenameIn)..];
+        .rename, .rename2 => {
+            const hdr_sz: usize = if (op == .rename2) @sizeOf(FuseRename2In) else @sizeOf(FuseRenameIn);
+            if (payload.len < hdr_sz) return try replyBytes(allocator, hdr.unique, -22, "");
+            const newdir: u64 = if (op == .rename2)
+                std.mem.bytesToValue(FuseRename2In, payload[0..@sizeOf(FuseRename2In)]).newdir
+            else
+                std.mem.bytesToValue(FuseRenameIn, payload[0..@sizeOf(FuseRenameIn)]).newdir;
+            const names = payload[hdr_sz..];
             const z = std.mem.indexOfScalar(u8, names, 0) orelse return try replyBytes(allocator, hdr.unique, -22, "");
             const old_name = names[0..z];
             const new_name = trimCString(names[z + 1 ..]);
             const old_dir = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
-            const new_dir = vfs.pathForInode(arg.newdir) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const new_dir = vfs.pathForInode(newdir) orelse return try replyBytes(allocator, hdr.unique, -2, "");
             const old_path = try joinChild(allocator, old_dir, old_name);
             defer allocator.free(old_path);
             const new_path = try joinChild(allocator, new_dir, new_name);
@@ -453,7 +502,8 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             vfs.rename(old_path, new_path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
-        .readdir => {
+        .readdir, .readdirplus => {
+            const is_plus = op == .readdirplus;
             if (payload.len < @sizeOf(FuseReadIn)) return try replyBytes(allocator, hdr.unique, -22, "");
             const arg = std.mem.bytesToValue(FuseReadIn, payload[0..@sizeOf(FuseReadIn)]);
             const dir_path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
@@ -470,8 +520,6 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
                 const child_path = try joinChild(allocator, dir_path, e.name);
                 defer allocator.free(child_path);
                 const child_ino = try vfs.internInode(child_path);
-                const rec_len = (@sizeOf(FuseDirent) + e.name.len + 7) & ~@as(usize, 7);
-                if (buf.items.len + rec_len > arg.size) break;
                 const de = FuseDirent{
                     .ino = child_ino,
                     .off = @intCast(idx + 1),
@@ -482,10 +530,34 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
                         .symlink => 10, // DT_LNK
                     },
                 };
-                try buf.appendSlice(allocator, std.mem.asBytes(&de));
-                try buf.appendSlice(allocator, e.name);
-                const pad = rec_len - (@sizeOf(FuseDirent) + e.name.len);
-                for (0..pad) |_| try buf.append(allocator, 0);
+                if (is_plus) {
+                    const rec_len = (@sizeOf(FuseDirentplus) + e.name.len + 7) & ~@as(usize, 7);
+                    if (buf.items.len + rec_len > arg.size) break;
+                    const attr = vfs.getattr(child_path) catch continue;
+                    const dep = FuseDirentplus{
+                        .entry_out = .{
+                            .nodeid = child_ino,
+                            .generation = 1,
+                            .entry_valid = 0,
+                            .attr_valid = 0,
+                            .entry_valid_nsec = 0,
+                            .attr_valid_nsec = 0,
+                            .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
+                        },
+                        .dirent = de,
+                    };
+                    try buf.appendSlice(allocator, std.mem.asBytes(&dep));
+                    try buf.appendSlice(allocator, e.name);
+                    const pad = rec_len - (@sizeOf(FuseDirentplus) + e.name.len);
+                    for (0..pad) |_| try buf.append(allocator, 0);
+                } else {
+                    const rec_len = (@sizeOf(FuseDirent) + e.name.len + 7) & ~@as(usize, 7);
+                    if (buf.items.len + rec_len > arg.size) break;
+                    try buf.appendSlice(allocator, std.mem.asBytes(&de));
+                    try buf.appendSlice(allocator, e.name);
+                    const pad = rec_len - (@sizeOf(FuseDirent) + e.name.len);
+                    for (0..pad) |_| try buf.append(allocator, 0);
+                }
             }
             return try replyBytes(allocator, hdr.unique, 0, buf.items);
         },
@@ -508,14 +580,64 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
     }
 }
 
+/// Open `/dev/fuse` and mount directly via Linux `mount(2)` — works inside Cloudflare
+/// Containers and unprivileged Linux user+mount namespaces (`unshare -Urm`) with ZERO
+/// external `fusermount3` binary or `libfuse3.so` dependency.
+pub fn openAndMountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u8) !posix.fd_t {
+    if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    const mp_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{mountpoint}, 0);
+    defer allocator.free(mp_z);
+    _ = c.mkdir(mp_z.ptr, 0o755);
+
+    const fd_raw = c.open("/dev/fuse", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd_raw < 0) return error.OpenFuseFailed;
+    const fd: posix.fd_t = @intCast(fd_raw);
+    errdefer _ = c.close(fd);
+
+    const opts_z = try std.fmt.allocPrintSentinel(
+        allocator,
+        "fd={d},rootmode=40000,user_id={d},group_id={d}",
+        .{ fd, c.getuid(), c.getgid() },
+        0,
+    );
+    defer allocator.free(opts_z);
+
+    const MS_NOSUID: u32 = 2;
+    const MS_NODEV: u32 = 4;
+    const rc = std.os.linux.mount("sfsd", mp_z.ptr, "fuse.sfs", MS_NOSUID | MS_NODEV, @intFromPtr(opts_z.ptr));
+    if (@as(isize, @bitCast(rc)) < 0) return error.MountFailed;
+    return fd;
+}
+
+pub fn unmountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u8) void {
+    if (builtin.os.tag != .linux) return;
+    const mp_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{mountpoint}, 0) catch return;
+    defer allocator.free(mp_z);
+    const MNT_DETACH: u32 = 2;
+    _ = std.os.linux.umount2(mp_z.ptr, MNT_DETACH);
+}
+
 /// Linux runtime loop reading raw FUSE packets from an already-mounted `/dev/fuse` fd.
-pub fn serveDevFuseFd(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, fuse_fd: posix.fd_t) void {
+pub fn serveDevFuseFd(
+    allocator: std.mem.Allocator,
+    vfs: *vfs_mod.Vfs,
+    fuse_fd: posix.fd_t,
+    lock_ctx: *anyopaque,
+    lockFn: *const fn (*anyopaque) void,
+    unlockFn: *const fn (*anyopaque) void,
+    shutdown_flag: *std.atomic.Value(bool),
+) void {
     if (builtin.os.tag != .linux) return;
     var buf: [256 * 1024]u8 = undefined;
-    while (true) {
+    while (!shutdown_flag.load(.acquire)) {
         const n = c.read(fuse_fd, &buf, buf.len);
         if (n <= 0) break;
-        const maybe_reply = dispatchFusePacket(allocator, vfs, buf[0..@intCast(n)]) catch continue;
+        lockFn(lock_ctx);
+        const maybe_reply = dispatchFusePacket(allocator, vfs, buf[0..@intCast(n)]) catch {
+            unlockFn(lock_ctx);
+            continue;
+        };
+        unlockFn(lock_ctx);
         if (maybe_reply) |reply| {
             defer allocator.free(reply);
             _ = c.write(fuse_fd, reply.ptr, reply.len);

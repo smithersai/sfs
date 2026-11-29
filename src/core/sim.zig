@@ -333,7 +333,7 @@ test "TigerStyle deterministic simulation: 2000 randomized POSIX + rename + cras
     try ov.mkdir("node_modules", 0o755);
     try ov.createFile("node_modules/pkg.js", 0o644, "module.exports = 1");
     const dirty = try ov.exportDirtyDelta(alloc);
-    defer alloc.free(dirty);
+    defer overlay_mod.RepoOverlay.freeDirtyDelta(alloc, dirty);
     for (dirty) |d| {
         try std.testing.expect(!overlay_mod.isScratchPath(d.path));
     }

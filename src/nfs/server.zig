@@ -120,34 +120,40 @@ pub const XdrWriter = struct {
         try self.writeOpaque(&fh);
     }
 
-    pub fn writeFattr3(self: *XdrWriter, ino: u64, attr: overlay_mod.Attr) !void {
+    pub fn writeFattr3(self: *XdrWriter, ino: u64, attr: overlay_mod.Attr, mtime_clock: u64) !void {
         const ftype: u32 = switch (attr.kind) {
             .file => NF3REG,
             .dir => NF3DIR,
             .symlink => NF3LNK,
         };
+        const uid: u32 = @intCast(c.getuid());
+        const gid: u32 = @intCast(c.getgid());
+        const ts: u32 = @intCast(1_760_000_000 + (mtime_clock & 0x0fff_ffff));
         try self.writeU32(ftype); // type
         try self.writeU32(attr.mode & 0o7777); // mode
         try self.writeU32(if (attr.kind == .dir) 2 else 1); // nlink
-        try self.writeU32(501); // uid
-        try self.writeU32(20); // gid
+        try self.writeU32(uid); // uid
+        try self.writeU32(gid); // gid
         try self.writeU64(attr.size); // size
         try self.writeU64(attr.size); // used
         try self.writeU32(0); // rdev.specdata1
         try self.writeU32(0); // rdev.specdata2
         try self.writeU64(0x5f51); // fsid
         try self.writeU64(ino); // fileid
-        // atime, mtime, ctime (sec, nsec)
         for (0..3) |_| {
-            try self.writeU32(1_760_000_000);
+            try self.writeU32(ts);
             try self.writeU32(0);
         }
     }
 
     pub fn writePostOpAttr(self: *XdrWriter, ino: u64, attr: ?overlay_mod.Attr) !void {
+        return self.writePostOpAttrClock(ino, attr, 1);
+    }
+
+    pub fn writePostOpAttrClock(self: *XdrWriter, ino: u64, attr: ?overlay_mod.Attr, clock: u64) !void {
         if (attr) |a| {
             try self.writeU32(1);
-            try self.writeFattr3(ino, a);
+            try self.writeFattr3(ino, a, clock);
         } else {
             try self.writeU32(0);
         }
@@ -250,7 +256,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 return;
             };
             try w.writeU32(NFS3_OK);
-            try w.writeFattr3(ino, attr);
+            try w.writeFattr3(ino, attr, vfs.mutationClock(path));
         },
         2 => {
             // SETATTR
@@ -354,8 +360,10 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 return;
             };
             try w.writeU32(NFS3_OK);
-            try w.writePostOpAttr(ino, attr);
-            try w.writeU32(req_access);
+            try w.writePostOpAttrClock(ino, attr, vfs.mutationClock(path));
+            // ACCESS3_MODIFY(0x04) | ACCESS3_EXTEND(0x08) | ACCESS3_DELETE(0x10) only if writable!
+            const granted = if (vfs.isPathWritable(path)) req_access else (req_access & ~@as(u32, 0x1c));
+            try w.writeU32(granted);
         },
         5 => {
             // READLINK
@@ -458,6 +466,15 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             };
             const child_path = try joinChildPath(allocator, dir_path, name);
             defer allocator.free(child_path);
+
+            if (how == 1) {
+                // GUARDED: fail with NFS3ERR_EXIST if already exists
+                if (vfs.getattr(child_path)) |_| {
+                    try w.writeU32(NFS3ERR_EXIST);
+                    try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+                    return;
+                } else |_| {}
+            }
 
             vfs.createFile(child_path, mode, "") catch |err| {
                 try w.writeU32(errToNfs3(err));

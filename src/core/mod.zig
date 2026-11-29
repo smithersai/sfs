@@ -7,4 +7,5 @@ test {
     _ = overlay;
     _ = vfs;
     _ = @import("sim.zig");
+    _ = @import("unit_tests.zig");
 }

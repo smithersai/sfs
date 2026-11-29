@@ -1,6 +1,7 @@
 .zig-cache/
 zig-out/
 zig-out-linux/
+formal/.lake/
 sdk/effect/node_modules/
 sdk/effect/dist/
 .sfs-data/

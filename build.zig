@@ -89,4 +89,37 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(full_tests).step);
+
+    // Multi-seed state-machine + wire-protocol fuzzer (`zig build fuzz`)
+    const fuzz_exe = b.addExecutable(.{
+        .name = "sfs-fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fuzz.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "sfs", .module = sfs_mod },
+                .{ .name = "sfs_core", .module = core_mod },
+            },
+        }),
+    });
+    const fuzz_step = b.step("fuzz", "Run 40,000-op state-machine, SFS1, WAL1, NFSv3, and FUSE fuzzer");
+    fuzz_step.dependOn(&b.addRunArtifact(fuzz_exe).step);
+
+    // Reproducible benchmark runner (`zig build bench`)
+    const bench_exe = b.addExecutable(.{
+        .name = "sfs-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "sfs_core", .module = core_mod },
+            },
+        }),
+    });
+    const bench_step = b.step("bench", "Run reproducible SFS1/overlay/status/fork/WAL benchmarks");
+    bench_step.dependOn(&b.addRunArtifact(bench_exe).step);
 }

@@ -1,10 +1,12 @@
 pub const core = @import("sfs_core");
+pub const disk_store = @import("disk_store.zig");
 pub const http_client = @import("http_client.zig");
 pub const nfs = @import("nfs/server.zig");
 pub const fuse = @import("fuse/linux.zig");
 pub const ctl = @import("ctl/server.zig");
 
 test {
+    _ = disk_store;
     _ = http_client;
     _ = nfs;
     _ = fuse;

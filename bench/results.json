@@ -1,0 +1,1 @@
+{"manifestBytes":{"1k":72816,"10k":728016,"50k":3640016},"decodeUs":{"1k":173.0,"10k":1120.0,"50k":10560.0},"getattr10kNs":57.3,"dirtyStatus10k5FilesUs":0.57,"overlayFork5FilesUs":1.26,"walRoundtrip5FilesUs":1.74,"walBytes5Files":448}

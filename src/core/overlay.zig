@@ -47,13 +47,32 @@ pub const DirEntry = struct {
     size: u64,
 };
 
-/// Injected read-through blob source (Layer 2 local LRU cache -> Layer 1 Piper).
+/// Injected read-through blob source (Layer 2 local LRU cache -> Layer 1 Hub).
 pub const BlobSource = struct {
     ctx: *anyopaque,
     readFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, sha256: [32]u8) FsError![]u8,
 
     pub fn read(self: BlobSource, allocator: std.mem.Allocator, sha256: [32]u8) FsError![]u8 {
         return self.readFn(self.ctx, allocator, sha256);
+    }
+};
+
+/// Optional local-disk spill store for Layer 3 dirty file contents (so large dirty
+/// files live as real local files on disk instead of staying pinned in RAM).
+pub const SpillStore = struct {
+    ctx: *anyopaque,
+    spillFn: *const fn (ctx: *anyopaque, bytes: []const u8) FsError!u64,
+    loadFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, slot: u64) FsError![]u8,
+    removeFn: *const fn (ctx: *anyopaque, slot: u64) void,
+
+    pub fn spill(self: SpillStore, bytes: []const u8) FsError!u64 {
+        return self.spillFn(self.ctx, bytes);
+    }
+    pub fn load(self: SpillStore, allocator: std.mem.Allocator, slot: u64) FsError![]u8 {
+        return self.loadFn(self.ctx, allocator, slot);
+    }
+    pub fn remove(self: SpillStore, slot: u64) void {
+        self.removeFn(self.ctx, slot);
     }
 };
 
@@ -67,7 +86,11 @@ pub const OverlayOp = enum(u8) {
 pub const UpperEntry = struct {
     op: OverlayOp,
     mode: u32,
-    data: []const u8, // owned bytes for .put (file content) or .symlink (target); empty otherwise
+    /// Inline owned bytes when `disk_slot == 0`, or empty when spilled to disk.
+    data: []const u8,
+    /// Non-zero when `.put` file bytes are spilled to a real local file via `SpillStore`.
+    disk_slot: u64 = 0,
+    size: u64 = 0,
     sha256: [32]u8,
     is_scratch: bool,
 };
@@ -114,9 +137,12 @@ pub const RepoOverlay = struct {
     base: Manifest,
     writable: bool,
     blob_source: BlobSource,
+    spill_store: ?SpillStore = null,
+    /// Spill files larger than this threshold to real local files when `spill_store != null`.
+    spill_threshold: usize = 4096,
     /// Map from owned normalized relative path -> UpperEntry.
     upper: std.StringHashMapUnmanaged(UpperEntry),
-    /// Monotonic clock incremented on every mutation for O(dirty) `fsmonitor`.
+    /// Monotonic clock incremented on every mutation for O(dirty) `fsmonitor` and cache coherence.
     clock: u64,
 
     pub fn init(allocator: std.mem.Allocator, base: Manifest, writable: bool, blob_source: BlobSource) RepoOverlay {
@@ -125,8 +151,58 @@ pub const RepoOverlay = struct {
             .base = base,
             .writable = writable,
             .blob_source = blob_source,
+            .spill_store = null,
+            .spill_threshold = 4096,
             .upper = .{},
             .clock = 1,
+        };
+    }
+
+    pub fn setSpillStore(self: *RepoOverlay, store: SpillStore, threshold: usize) void {
+        self.spill_store = store;
+        self.spill_threshold = threshold;
+    }
+
+    fn freeUpperPayload(self: *RepoOverlay, entry: UpperEntry) void {
+        if (entry.data.len > 0) self.allocator.free(entry.data);
+        if (entry.disk_slot != 0) {
+            if (self.spill_store) |sp| sp.remove(entry.disk_slot);
+        }
+    }
+
+    fn readUpperBytes(self: *const RepoOverlay, allocator: std.mem.Allocator, u: UpperEntry) FsError![]u8 {
+        if (u.disk_slot != 0) {
+            const sp = self.spill_store orelse return error.BlobUnavailable;
+            return sp.load(allocator, u.disk_slot);
+        }
+        return try allocator.dupe(u8, u.data);
+    }
+
+    fn makePutEntry(self: *RepoOverlay, path: []const u8, mode: u32, bytes: []const u8) FsError!UpperEntry {
+        const sha = computeSha256(bytes);
+        if (self.spill_store) |sp| {
+            if (bytes.len >= self.spill_threshold) {
+                const slot = try sp.spill(bytes);
+                return .{
+                    .op = .put,
+                    .mode = mode,
+                    .data = &.{},
+                    .disk_slot = slot,
+                    .size = bytes.len,
+                    .sha256 = sha,
+                    .is_scratch = isScratchPath(path),
+                };
+            }
+        }
+        const copy = if (bytes.len > 0) try self.allocator.dupe(u8, bytes) else &[_]u8{};
+        return .{
+            .op = .put,
+            .mode = mode,
+            .data = copy,
+            .disk_slot = 0,
+            .size = bytes.len,
+            .sha256 = sha,
+            .is_scratch = isScratchPath(path),
         };
     }
 
@@ -134,7 +210,7 @@ pub const RepoOverlay = struct {
         var it = self.upper.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
-            if (kv.value_ptr.data.len > 0) self.allocator.free(kv.value_ptr.data);
+            self.freeUpperPayload(kv.value_ptr.*);
         }
         self.upper.deinit(self.allocator);
         self.base.deinit();
@@ -162,7 +238,7 @@ pub const RepoOverlay = struct {
             for (to_remove.items) |k| {
                 if (self.upper.fetchRemove(k)) |removed| {
                     self.allocator.free(removed.key);
-                    if (removed.value.data.len > 0) self.allocator.free(removed.value.data);
+                    self.freeUpperPayload(removed.value);
                 }
             }
         }
@@ -174,6 +250,13 @@ pub const RepoOverlay = struct {
         var it = self.upper.iterator();
         while (it.next()) |kv| {
             if (kv.value_ptr.is_scratch) continue;
+            if (kv.value_ptr.op == .put) {
+                const bytes = try self.readUpperBytes(dest.allocator, kv.value_ptr.*);
+                defer dest.allocator.free(bytes);
+                const entry = try dest.makePutEntry(kv.key_ptr.*, kv.value_ptr.mode, bytes);
+                try dest.putUpperOwned(kv.key_ptr.*, entry);
+                continue;
+            }
             const copy_data = if (kv.value_ptr.data.len > 0)
                 try dest.allocator.dupe(u8, kv.value_ptr.data)
             else
@@ -183,6 +266,7 @@ pub const RepoOverlay = struct {
                 .op = kv.value_ptr.op,
                 .mode = kv.value_ptr.mode,
                 .data = copy_data,
+                .size = copy_data.len,
                 .sha256 = kv.value_ptr.sha256,
                 .is_scratch = false,
             });
@@ -191,7 +275,7 @@ pub const RepoOverlay = struct {
 
     fn putUpperOwned(self: *RepoOverlay, path: []const u8, entry: UpperEntry) FsError!void {
         if (self.upper.getPtr(path)) |existing| {
-            if (existing.data.len > 0) self.allocator.free(existing.data);
+            self.freeUpperPayload(existing.*);
             existing.* = entry;
             return;
         }
@@ -229,7 +313,7 @@ pub const RepoOverlay = struct {
         if (self.upper.get(path)) |u| {
             return switch (u.op) {
                 .tombstone => error.NotFound,
-                .put => .{ .kind = .file, .mode = u.mode, .size = u.data.len, .sha256 = u.sha256, .from_overlay = true },
+                .put => .{ .kind = .file, .mode = u.mode, .size = u.size, .sha256 = u.sha256, .from_overlay = true },
                 .mkdir => .{ .kind = .dir, .mode = u.mode, .size = 0, .sha256 = manifest_mod.zero_sha256, .from_overlay = true },
                 .symlink => .{ .kind = .symlink, .mode = u.mode, .size = u.data.len, .sha256 = manifest_mod.zero_sha256, .from_overlay = true },
             };
@@ -256,7 +340,7 @@ pub const RepoOverlay = struct {
                 .tombstone => error.NotFound,
                 .mkdir => error.IsDir,
                 .symlink => error.NotFound,
-                .put => try allocator.dupe(u8, u.data),
+                .put => self.readUpperBytes(allocator, u),
             };
         }
         if (self.isLowerShadowed(path)) return error.NotFound;
@@ -326,7 +410,7 @@ pub const RepoOverlay = struct {
                     .tombstone => unreachable,
                 };
                 existing.mode = u.mode;
-                existing.size = if (u.op == .mkdir) 0 else u.data.len;
+                existing.size = if (u.op == .mkdir) 0 else if (u.op == .put) u.size else u.data.len;
             } else {
                 const owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(owned);
@@ -339,7 +423,7 @@ pub const RepoOverlay = struct {
                         .tombstone => unreachable,
                     },
                     .mode = u.mode,
-                    .size = if (u.op == .mkdir) 0 else u.data.len,
+                    .size = if (u.op == .mkdir) 0 else if (u.op == .put) u.size else u.data.len,
                 });
             }
         }
@@ -388,17 +472,10 @@ pub const RepoOverlay = struct {
             else => return err,
         }
 
-        const data_copy = if (initial_bytes.len > 0) try self.allocator.dupe(u8, initial_bytes) else &[_]u8{};
-        errdefer if (data_copy.len > 0) self.allocator.free(data_copy);
-        const sha = computeSha256(data_copy);
         const final_mode = if (mode == 0) @as(u32, 0o100644) else (0o100000 | (mode & 0o777));
-        try self.putUpperOwned(path, .{
-            .op = .put,
-            .mode = final_mode,
-            .data = data_copy,
-            .sha256 = sha,
-            .is_scratch = isScratchPath(path),
-        });
+        const entry = try self.makePutEntry(path, final_mode, initial_bytes);
+        errdefer self.freeUpperPayload(entry);
+        try self.putUpperOwned(path, entry);
         self.clock += 1;
     }
 
@@ -417,7 +494,7 @@ pub const RepoOverlay = struct {
         if (self.upper.get(path)) |u| {
             assert(u.op == .put);
             mode = u.mode;
-            existing_bytes = try self.allocator.dupe(u8, u.data);
+            existing_bytes = try self.readUpperBytes(self.allocator, u);
         } else {
             existing_bytes = try self.readFile(self.allocator, path);
         }
@@ -426,19 +503,14 @@ pub const RepoOverlay = struct {
         const end: usize = @intCast(offset + bytes.len);
         const new_len = @max(existing_bytes.len, end);
         const next_buf = try self.allocator.alloc(u8, new_len);
-        errdefer self.allocator.free(next_buf);
+        defer self.allocator.free(next_buf);
         @memset(next_buf, 0);
         @memcpy(next_buf[0..existing_bytes.len], existing_bytes);
         @memcpy(next_buf[@intCast(offset)..end], bytes);
 
-        const sha = computeSha256(next_buf);
-        try self.putUpperOwned(path, .{
-            .op = .put,
-            .mode = mode,
-            .data = next_buf,
-            .sha256 = sha,
-            .is_scratch = isScratchPath(path),
-        });
+        const entry = try self.makePutEntry(path, mode, next_buf);
+        errdefer self.freeUpperPayload(entry);
+        try self.putUpperOwned(path, entry);
         self.clock += 1;
         return bytes.len;
     }
@@ -462,16 +534,11 @@ pub const RepoOverlay = struct {
             @memcpy(b[0..copy_len], existing[0..copy_len]);
             break :blk b;
         } else &[_]u8{};
-        errdefer if (next_buf.len > 0) self.allocator.free(next_buf);
+        defer if (next_buf.len > 0) self.allocator.free(next_buf);
 
-        const sha = computeSha256(next_buf);
-        try self.putUpperOwned(path, .{
-            .op = .put,
-            .mode = cur_attr.mode,
-            .data = next_buf,
-            .sha256 = sha,
-            .is_scratch = isScratchPath(path),
-        });
+        const entry = try self.makePutEntry(path, cur_attr.mode, next_buf);
+        errdefer self.freeUpperPayload(entry);
+        try self.putUpperOwned(path, entry);
         self.clock += 1;
     }
 
@@ -481,15 +548,10 @@ pub const RepoOverlay = struct {
         const cur_attr = try self.getattr(path);
         if (cur_attr.kind == .file) {
             const bytes = try self.readFile(self.allocator, path);
-            errdefer if (bytes.len > 0) self.allocator.free(bytes);
-            const sha = computeSha256(bytes);
-            try self.putUpperOwned(path, .{
-                .op = .put,
-                .mode = 0o100000 | (new_mode & 0o777),
-                .data = bytes,
-                .sha256 = sha,
-                .is_scratch = isScratchPath(path),
-            });
+            defer self.allocator.free(bytes);
+            const entry = try self.makePutEntry(path, 0o100000 | (new_mode & 0o777), bytes);
+            errdefer self.freeUpperPayload(entry);
+            try self.putUpperOwned(path, entry);
         } else if (cur_attr.kind == .dir) {
             try self.putUpperOwned(path, .{
                 .op = .mkdir,
@@ -584,7 +646,7 @@ pub const RepoOverlay = struct {
             });
         } else if (self.upper.fetchRemove(path)) |removed| {
             self.allocator.free(removed.key);
-            if (removed.value.data.len > 0) self.allocator.free(removed.value.data);
+            self.freeUpperPayload(removed.value);
         }
         self.clock += 1;
     }
@@ -612,7 +674,7 @@ pub const RepoOverlay = struct {
             });
         } else if (self.upper.fetchRemove(path)) |removed| {
             self.allocator.free(removed.key);
-            if (removed.value.data.len > 0) self.allocator.free(removed.value.data);
+            self.freeUpperPayload(removed.value);
         }
         self.clock += 1;
     }
@@ -707,23 +769,30 @@ pub const RepoOverlay = struct {
     }
 
     /// O(dirty) export of tracked (non-scratch) overlay mutations for `status`, `diff`, `commit`,
-    /// `flush`, and `fsmonitor`.
+    /// `flush`, and `fsmonitor`. Caller must call `freeDirtyDelta` on the returned slice.
     pub fn exportDirtyDelta(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]DirtyDelta {
         var list: std.ArrayListUnmanaged(DirtyDelta) = .empty;
-        errdefer list.deinit(allocator);
+        errdefer {
+            for (list.items) |d| {
+                if (d.bytes.len > 0) allocator.free(d.bytes);
+            }
+            list.deinit(allocator);
+        }
 
         var it = self.upper.iterator();
         while (it.next()) |kv| {
             const u = kv.value_ptr.*;
             if (u.is_scratch) continue;
+            const owned_bytes: []const u8 = if (u.op == .put) try self.readUpperBytes(allocator, u) else &[_]u8{};
+            errdefer if (owned_bytes.len > 0) allocator.free(owned_bytes);
             try list.append(allocator, .{
                 .path = kv.key_ptr.*,
                 .op = u.op,
                 .mode = u.mode,
-                .size = if (u.op == .mkdir or u.op == .tombstone) 0 else u.data.len,
+                .size = if (u.op == .mkdir or u.op == .tombstone) 0 else if (u.op == .put) u.size else u.data.len,
                 .sha256 = u.sha256,
                 .target = if (u.op == .symlink) u.data else "",
-                .bytes = if (u.op == .put) u.data else "",
+                .bytes = owned_bytes,
             });
         }
 
@@ -736,10 +805,17 @@ pub const RepoOverlay = struct {
         return out;
     }
 
+    pub fn freeDirtyDelta(allocator: std.mem.Allocator, delta: []DirtyDelta) void {
+        for (delta) |d| {
+            if (d.bytes.len > 0) allocator.free(d.bytes);
+        }
+        allocator.free(delta);
+    }
+
     /// Compact binary WAL snapshot for crash recovery & Cloudflare Container sleep/wake durability.
     pub fn encodeWal(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]u8 {
         const delta = try self.exportDirtyDelta(allocator);
-        defer allocator.free(delta);
+        defer freeDirtyDelta(allocator, delta);
 
         var total: usize = 8; // "WAL1" + u32 count
         for (delta) |d| {
@@ -801,15 +877,22 @@ pub const RepoOverlay = struct {
             const payload = buf[off .. off + payload_len];
             off += payload_len;
 
-            const data_copy = if (payload.len > 0) try self.allocator.dupe(u8, payload) else &[_]u8{};
-            errdefer if (data_copy.len > 0) self.allocator.free(data_copy);
-            try self.putUpperOwned(path, .{
-                .op = op,
-                .mode = mode,
-                .data = data_copy,
-                .sha256 = sha,
-                .is_scratch = isScratchPath(path),
-            });
+            if (op == .put) {
+                const entry = try self.makePutEntry(path, mode, payload);
+                errdefer self.freeUpperPayload(entry);
+                try self.putUpperOwned(path, entry);
+            } else {
+                const data_copy = if (payload.len > 0) try self.allocator.dupe(u8, payload) else &[_]u8{};
+                errdefer if (data_copy.len > 0) self.allocator.free(data_copy);
+                try self.putUpperOwned(path, .{
+                    .op = op,
+                    .mode = mode,
+                    .data = data_copy,
+                    .size = data_copy.len,
+                    .sha256 = sha,
+                    .is_scratch = isScratchPath(path),
+                });
+            }
         }
         self.clock += 1;
     }
