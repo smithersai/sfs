@@ -294,11 +294,16 @@ pub const DaemonState = struct {
         }
         try json_buf.appendSlice(self.allocator, "]}");
 
-        // Persist `g+1` mount-index intent BEFORE sending the PUT over the wire so a crash or restart
-        // at ANY point (before, during, or after the PUT) ALWAYS preserves `g+1` ambiguity on recovery!
+        // Durably persist BOTH the current WAL2 payloads AND mount index at `(g, g+1)` BEFORE sending
+        // the PUT over the wire! This guarantees:
+        // 1. No crash/restart window before/during/after PUT can lose `g+1` ambiguity.
+        // 2. Any prior mirrored `g+1` WAL from an earlier ambiguous PUT is atomically replaced with
+        //    the exact snapshot being flushed BEFORE Hub commits `g+1` (zero rollback possible!).
         if (self.sandbox_generation > 0) {
             self.ambiguous_next_generation = self.sandbox_generation + 1;
-            if (!self.persistLocalMountIndex()) return error.IoFailed;
+            const pre_rep = self.persistAllLocalWalsStrict();
+            if (pre_rep.failed > 0) return error.IoFailed;
+            if (self.vfs.repos.count() == 0 and !self.persistLocalMountIndex()) return error.IoFailed;
         }
 
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}/overlay", .{self.sandbox_id});
@@ -347,13 +352,24 @@ pub const DaemonState = struct {
 
         // Advance each mount's hydrated_clock now that Hub durably holds this state,
         // and refresh local WAL2 + mount index under the new generation (durably unlinking
-        // any stale pre-written `g+1` mount index — failing closed if unlink+fsync also fails!).
+        // BOTH WAL2 files and mount index for `self.sandbox_generation` fail-closed if refresh fails!).
         var mit = self.vfs.repos.valueIterator();
         while (mit.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
         const post_rep = self.persistAllLocalWalsStrict();
         if (post_rep.failed > 0) {
             const store = self.overlay_store orelse return error.IoFailed;
             const principal = self.walPrincipal() orelse return error.IoFailed;
+            var rit_clean = self.vfs.repos.valueIterator();
+            while (rit_clean.next()) |m| {
+                if (!store.removeWalScopedStrict(
+                    self.hub_url,
+                    principal,
+                    self.sandbox_id,
+                    self.sandbox_generation,
+                    m.*.repo_id,
+                    m.*.base_commit_id,
+                )) return error.IoFailed;
+            }
             if (!store.removeMountIndexStrict(self.hub_url, principal, self.sandbox_id, self.sandbox_generation)) {
                 return error.IoFailed;
             }
