@@ -61,6 +61,9 @@ pub const DaemonState = struct {
     allocator: std.mem.Allocator,
     sandbox_id: []u8,
     actor: []u8,
+    /// Hub-verified principal (populated from Hub's authenticated sandbox `owner` response so
+    /// bearer-token runs never rely on an unverified `--actor` CLI flag for WAL keying!).
+    verified_principal: ?[]u8 = null,
     hub_url: []u8,
     bearer_token: ?[]u8,
     ctl_token: ?[]u8 = null,
@@ -69,17 +72,33 @@ pub const DaemonState = struct {
     overlay_store: ?*disk_store.DiskOverlayStore = null,
     hydrated_ok: bool = false,
     sandbox_generation: u64 = 0,
+    /// Non-zero when a previous `flushOverlayToHub` suffered an ambiguous transport error and
+    /// Hub could not yet be probed: WAL2 + mount-index writes mirror to BOTH `sandbox_generation`
+    /// and `ambiguous_next_generation` so a lost flush response can NEVER strand an fsynced write!
+    ambiguous_next_generation: u64 = 0,
 
     pub fn deinit(self: *DaemonState) void {
         self.allocator.free(self.sandbox_id);
         self.allocator.free(self.actor);
+        if (self.verified_principal) |p| self.allocator.free(p);
         self.allocator.free(self.hub_url);
         if (self.bearer_token) |t| self.allocator.free(t);
         if (self.ctl_token) |t| self.allocator.free(t);
     }
 
+    pub fn walPrincipal(self: *const DaemonState) []const u8 {
+        return self.verified_principal orelse self.actor;
+    }
+
+    fn setVerifiedPrincipal(self: *DaemonState, owner: []const u8) !void {
+        if (owner.len == 0) return;
+        const copy = try self.allocator.dupe(u8, owner);
+        if (self.verified_principal) |old| self.allocator.free(old);
+        self.verified_principal = copy;
+    }
+
     /// Persist the current active mount index (`repoId`, `ref`, `baseCommitId`) atomically to local
-    /// disk so crash recovery ALWAYS discovers lazy mounts that received `fsync` before a Hub flush!
+    /// disk so crash recovery ALWAYS discovers lazy mounts and post-commit bases that received `fsync`!
     pub fn persistLocalMountIndex(self: *const DaemonState) bool {
         const store = self.overlay_store orelse return false;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -100,7 +119,44 @@ pub const DaemonState = struct {
             buf.append(self.allocator, '}') catch return false;
         }
         buf.appendSlice(self.allocator, "]}") catch return false;
-        return store.saveMountIndex(self.hub_url, self.actor, self.sandbox_id, self.sandbox_generation, buf.items);
+        const principal = self.walPrincipal();
+        if (!store.saveMountIndex(self.hub_url, principal, self.sandbox_id, self.sandbox_generation, buf.items)) {
+            return false;
+        }
+        if (self.ambiguous_next_generation != 0 and self.ambiguous_next_generation != self.sandbox_generation) {
+            if (!store.saveMountIndex(self.hub_url, principal, self.sandbox_id, self.ambiguous_next_generation, buf.items)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn saveRepoWalAndIndex(self: *const DaemonState, mounted: *const vfs_mod.MountedRepo) bool {
+        const store = self.overlay_store orelse return false;
+        const wal = mounted.overlay.encodeWal(self.allocator) catch return false;
+        defer self.allocator.free(wal);
+        const principal = self.walPrincipal();
+        if (!store.saveWalScoped(
+            self.hub_url,
+            principal,
+            self.sandbox_id,
+            self.sandbox_generation,
+            mounted.repo_id,
+            mounted.base_commit_id,
+            wal,
+        )) return false;
+        if (self.ambiguous_next_generation != 0 and self.ambiguous_next_generation != self.sandbox_generation) {
+            if (!store.saveWalScoped(
+                self.hub_url,
+                principal,
+                self.sandbox_id,
+                self.ambiguous_next_generation,
+                mounted.repo_id,
+                mounted.base_commit_id,
+                wal,
+            )) return false;
+        }
+        return self.persistLocalMountIndex();
     }
 
     pub fn persistAllLocalWalsStrict(self: *DaemonState) WalPersistReport {
@@ -129,15 +185,28 @@ pub const DaemonState = struct {
                 continue;
             };
             defer self.allocator.free(wal);
-            if (store.saveWalScoped(
+            const principal = self.walPrincipal();
+            var ok = store.saveWalScoped(
                 self.hub_url,
-                self.actor,
+                principal,
                 self.sandbox_id,
                 self.sandbox_generation,
                 m.repo_id,
                 m.base_commit_id,
                 wal,
-            )) {
+            );
+            if (ok and self.ambiguous_next_generation != 0 and self.ambiguous_next_generation != self.sandbox_generation) {
+                ok = store.saveWalScoped(
+                    self.hub_url,
+                    principal,
+                    self.sandbox_id,
+                    self.ambiguous_next_generation,
+                    m.repo_id,
+                    m.base_commit_id,
+                    wal,
+                );
+            }
+            if (ok) {
                 report.saved += 1;
             } else {
                 report.failed += 1;
@@ -220,17 +289,47 @@ pub const DaemonState = struct {
 
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}/overlay", .{self.sandbox_id});
         defer self.allocator.free(path);
-        const resp = try http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items);
+        const resp = http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items) catch |err| {
+            // Transport error after sending PUT: Hub may or may not have committed `generation + 1`!
+            // Reconcile immediately if reachable; otherwise mirror WAL2 writes to BOTH `gen` and `gen + 1`
+            // so a lost flush response can NEVER strand subsequent acknowledged writes!
+            if (self.sandbox_generation > 0) {
+                self.ambiguous_next_generation = self.sandbox_generation + 1;
+                const probe_path = std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id}) catch null;
+                if (probe_path) |pp| {
+                    defer self.allocator.free(pp);
+                    if (http_client.httpRequest(self.allocator, self.hub_url, "GET", pp, self.actor, self.bearer_token, null, "")) |pr| {
+                        defer self.allocator.free(pr.body);
+                        if (pr.status == 200) {
+                            const ProbeJson = struct { generation: u64 = 0, owner: []const u8 = "" };
+                            if (std.json.parseFromSlice(ProbeJson, self.allocator, pr.body, .{ .ignore_unknown_fields = true })) |parsed_p| {
+                                defer parsed_p.deinit();
+                                if (parsed_p.value.owner.len > 0) self.setVerifiedPrincipal(parsed_p.value.owner) catch {};
+                                if (parsed_p.value.generation == self.sandbox_generation + 1) {
+                                    self.sandbox_generation = parsed_p.value.generation;
+                                    self.ambiguous_next_generation = 0;
+                                } else if (parsed_p.value.generation == self.sandbox_generation) {
+                                    self.ambiguous_next_generation = 0;
+                                }
+                            } else |_| {}
+                        }
+                    } else |_| {}
+                }
+            }
+            return err;
+        };
         defer self.allocator.free(resp.body);
         if (resp.status == 409) return error.Conflict;
         if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status != 200 and resp.status != 201) return error.HttpError;
 
-        const GenJson = struct { generation: u64 = 0 };
+        const GenJson = struct { generation: u64 = 0, owner: []const u8 = "" };
         if (std.json.parseFromSlice(GenJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true })) |p| {
             defer p.deinit();
             if (p.value.generation > 0) self.sandbox_generation = p.value.generation;
+            if (p.value.owner.len > 0) self.setVerifiedPrincipal(p.value.owner) catch {};
         } else |_| {}
+        self.ambiguous_next_generation = 0;
 
         // Advance each mount's hydrated_clock now that Hub durably holds this state,
         // and persist local WAL2 + mount index under the new generation!
@@ -273,13 +372,15 @@ pub const DaemonState = struct {
                 }
                 if (cr.status != 200 and cr.status != 201) return error.HttpError;
                 var next_gen: u64 = 1;
-                const GenJson = struct { generation: u64 = 1 };
+                const GenJson = struct { generation: u64 = 1, owner: []const u8 = "" };
                 if (std.json.parseFromSlice(GenJson, self.allocator, cr.body, .{ .ignore_unknown_fields = true })) |gp| {
                     defer gp.deinit();
                     if (gp.value.generation > 0) next_gen = gp.value.generation;
+                    if (gp.value.owner.len > 0) try self.setVerifiedPrincipal(gp.value.owner);
                 } else |_| {}
                 self.hydrated_ok = true;
                 self.sandbox_generation = next_gen;
+                self.ambiguous_next_generation = 0;
                 return 0;
             }
             return error.NotFound;
@@ -302,6 +403,7 @@ pub const DaemonState = struct {
             target: ?[]const u8 = null,
         };
         const SandboxJson = struct {
+            owner: []const u8 = "",
             generation: u64 = 1,
             mounts: []MountJson = &.{},
             overlay: []OverlayJson = &.{},
@@ -309,6 +411,7 @@ pub const DaemonState = struct {
 
         const parsed = try std.json.parseFromSlice(SandboxJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
+        const effective_principal = if (parsed.value.owner.len > 0) parsed.value.owner else self.walPrincipal();
 
         var staged_repos: std.StringHashMapUnmanaged(*vfs_mod.MountedRepo) = .{};
         errdefer {
@@ -384,10 +487,10 @@ pub const DaemonState = struct {
             }
         }
 
-        // Phase 2b: Discover any local lazy mounts recorded in the per-sandbox mount index for this
-        // exact `(hub_url, actor, target_sandbox_id, generation)` (so fsynced lazy mounts survive crash!).
+        // Phase 2b: Discover any local lazy mounts OR post-commit base advancements recorded in the
+        // per-sandbox mount index for this exact `(hub_url, verified_principal, target_sandbox_id, generation)`!
         if (self.overlay_store) |store| {
-            switch (store.loadMountIndexStrict(self.allocator, self.hub_url, self.actor, target_sandbox_id, parsed.value.generation)) {
+            switch (store.loadMountIndexStrict(self.allocator, self.hub_url, effective_principal, target_sandbox_id, parsed.value.generation)) {
                 .not_found => {},
                 .io_error => return error.IoFailed,
                 .ok => |idx_bytes| {
@@ -403,7 +506,27 @@ pub const DaemonState = struct {
                     const idx_parsed = std.json.parseFromSlice(LocalIndexJson, self.allocator, idx_bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
                     defer idx_parsed.deinit();
                     for (idx_parsed.value.mounts) |lm| {
-                        if (staged_repos.contains(lm.repoId)) continue;
+                        // If Hub already lists this repo at the exact same baseCommitId, keep it;
+                        // if local mount index recorded a DIFFERENT post-commit baseCommitId AND a
+                        // matching WAL2 exists for it, upgrade `staged_repos` to that committed base!
+                        if (staged_repos.get(lm.repoId)) |existing_m| {
+                            if (std.mem.eql(u8, existing_m.base_commit_id, lm.baseCommitId)) continue;
+                            switch (store.loadWalScopedStrict(
+                                self.allocator,
+                                self.hub_url,
+                                effective_principal,
+                                target_sandbox_id,
+                                parsed.value.generation,
+                                lm.repoId,
+                                lm.baseCommitId,
+                            )) {
+                                .not_found => continue,
+                                .io_error => return error.IoFailed,
+                                .ok => |probe_wal| {
+                                    self.allocator.free(probe_wal);
+                                },
+                            }
+                        }
                         const slash = std.mem.indexOfScalar(u8, lm.repoId, '/') orelse return error.InvalidResponse;
                         const org = lm.repoId[0..slash];
                         const repo = lm.repoId[slash + 1 ..];
@@ -431,14 +554,24 @@ pub const DaemonState = struct {
                             .overlay = overlay_mod.RepoOverlay.init(self.allocator, loaded.manifest, loaded.writable, self.backend.blobSource()),
                         };
                         if (self.vfs.spill_store) |sp| mounted.overlay.setSpillStore(sp, self.vfs.spill_threshold);
+                        if (staged_repos.fetchRemove(lm.repoId)) |old_kv| {
+                            const om = old_kv.value;
+                            om.overlay.deinit();
+                            self.allocator.free(om.repo_id);
+                            self.allocator.free(om.org);
+                            self.allocator.free(om.name);
+                            self.allocator.free(om.ref_name);
+                            self.allocator.free(om.base_commit_id);
+                            self.allocator.destroy(om);
+                        }
                         try staged_repos.put(self.allocator, mounted.repo_id, mounted);
                     }
                 },
             }
         }
 
-        // Phase 3: Replay any local fsynced WAL2 crash checkpoints scoped to the exact identity
-        // `(hub_url, actor, target_sandbox_id, generation, repo_id, base_commit_id)`!
+        // Phase 3: Replay any local fsynced WAL2 crash checkpoints scoped to the exact verified identity
+        // `(hub_url, effective_principal, target_sandbox_id, generation, repo_id, base_commit_id)`!
         // Distinguish ENOENT from real read errors & fail loudly on corrupt checkpoints!
         if (self.overlay_store) |store| {
             var it = staged_repos.iterator();
@@ -447,7 +580,7 @@ pub const DaemonState = struct {
                 switch (store.loadWalScopedStrict(
                     self.allocator,
                     self.hub_url,
-                    self.actor,
+                    effective_principal,
                     target_sandbox_id,
                     parsed.value.generation,
                     mounted.repo_id,
@@ -469,6 +602,9 @@ pub const DaemonState = struct {
         // Snapshot each mount's hydrated_clock before going live
         var h_it = staged_repos.valueIterator();
         while (h_it.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
+
+        if (parsed.value.owner.len > 0) try self.setVerifiedPrincipal(parsed.value.owner);
+        self.ambiguous_next_generation = 0;
 
         // Phase 4: Atomic swap into live VFS, invalidate ALL non-root inodes (blocking open handles
         // from Sandbox A from ever writing into Sandbox B!), and clean up previous mounts!
@@ -575,20 +711,34 @@ pub const DaemonState = struct {
         }
         try mounted.overlay.advanceBase(loaded.manifest, true);
         if (self.overlay_store) |store| {
+            const principal = self.walPrincipal();
             store.removeWalScoped(
                 self.hub_url,
-                self.actor,
+                principal,
                 self.sandbox_id,
                 self.sandbox_generation,
                 mounted.repo_id,
                 mounted.base_commit_id,
             );
+            if (self.ambiguous_next_generation != 0) {
+                store.removeWalScoped(
+                    self.hub_url,
+                    principal,
+                    self.sandbox_id,
+                    self.ambiguous_next_generation,
+                    mounted.repo_id,
+                    mounted.base_commit_id,
+                );
+            }
         }
         self.allocator.free(mounted.base_commit_id);
         self.allocator.free(loaded.ref_name);
         mounted.base_commit_id = loaded.base_commit_id;
         mounted.hydrated_clock = mounted.overlay.clock;
-        _ = self.persistLocalMountIndex();
+        // Flush updated sandbox mount baseCommitId to Hub (best-effort) and always update local mount index!
+        _ = self.flushOverlayToHub() catch {
+            _ = self.persistLocalMountIndex();
+        };
         return resp.body;
     }
 

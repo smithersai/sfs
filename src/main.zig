@@ -102,8 +102,6 @@ const SpillAdapter = struct {
 };
 
 const WalAdapter = struct {
-    allocator: std.mem.Allocator,
-    store: *sfs.disk_store.DiskOverlayStore,
     state: *const sfs.ctl.DaemonState,
 
     fn asVtable(self: *WalAdapter) core.vfs.WalSyncHook {
@@ -112,19 +110,7 @@ const WalAdapter = struct {
 
     fn syncRepoImpl(ctx: *anyopaque, mounted: *const core.vfs.MountedRepo) core.overlay.FsError!void {
         const self: *WalAdapter = @ptrCast(@alignCast(ctx));
-        const wal = try mounted.overlay.encodeWal(self.allocator);
-        defer self.allocator.free(wal);
-        if (!self.store.saveWalScoped(
-            self.state.hub_url,
-            self.state.actor,
-            self.state.sandbox_id,
-            self.state.sandbox_generation,
-            mounted.repo_id,
-            mounted.base_commit_id,
-            wal,
-        )) return error.BlobUnavailable;
-        // Persist mount index atomically so lazy mounts are ALWAYS discovered after crash!
-        if (!self.state.persistLocalMountIndex()) return error.BlobUnavailable;
+        if (!self.state.saveRepoWalAndIndex(mounted)) return error.BlobUnavailable;
     }
 };
 
@@ -396,8 +382,6 @@ pub fn main(init: std.process.Init) !void {
         defer state.deinit();
 
         var wal_adapter = WalAdapter{
-            .allocator = allocator,
-            .store = &disk_overlay,
             .state = &state,
         };
         vfs.setWalHook(wal_adapter.asVtable());
