@@ -424,6 +424,19 @@ pub const DiskOverlayStore = struct {
         return readFilePosixStrict(allocator, path_z);
     }
 
+    pub fn removeMountIndex(
+        self: *const DiskOverlayStore,
+        hub_url: []const u8,
+        actor: []const u8,
+        sandbox_id: []const u8,
+        generation: u64,
+    ) void {
+        const key_hex = mountIndexKeyHex(hub_url, actor, sandbox_id, generation);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/mounts-{s}.json", .{ self.dir, key_hex[0..32] }, 0) catch return;
+        defer self.allocator.free(path_z);
+        _ = c.unlink(path_z.ptr);
+    }
+
     pub fn saveWalScoped(
         self: *const DiskOverlayStore,
         hub_url: []const u8,
