@@ -55,10 +55,20 @@ pub const MountedStore = struct {
 
 pub const WalSyncHook = struct {
     ctx: *anyopaque,
-    syncRepoFn: *const fn (ctx: *anyopaque, repo_id: []const u8, overlay: *const RepoOverlay) FsError!void,
+    syncRepoFn: *const fn (
+        ctx: *anyopaque,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+        overlay: *const RepoOverlay,
+    ) FsError!void,
 
-    pub fn syncRepo(self: WalSyncHook, repo_id: []const u8, overlay: *const RepoOverlay) FsError!void {
-        return self.syncRepoFn(self.ctx, repo_id, overlay);
+    pub fn syncRepo(
+        self: WalSyncHook,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+        overlay: *const RepoOverlay,
+    ) FsError!void {
+        return self.syncRepoFn(self.ctx, repo_id, base_commit_id, overlay);
     }
 };
 
@@ -69,6 +79,8 @@ pub const Vfs = struct {
     spill_store: ?overlay_mod.SpillStore = null,
     spill_threshold: usize = 4096,
     wal_hook: ?WalSyncHook = null,
+    /// Optional local owner UID for NFSv3 AUTH_SYS caller authorization (prevents cross-user loopback access).
+    expected_uid: ?u32 = null,
     /// Boot-unique instance ID (embedded in NFS filehandles & fsmonitor tokens so
     /// stale handles/tokens across daemon restarts or rebinds are cleanly rejected).
     instance_id: u64 = 1,
@@ -79,7 +91,8 @@ pub const Vfs = struct {
     /// a newly created replacement file!
     path_to_ino: std.StringHashMapUnmanaged(u64),
     ino_to_path: std.AutoHashMapUnmanaged(u64, []const u8),
-    /// Detached (unlinked/replaced) paths kept freed on deinit.
+    /// RFC 1813 CREATE EXCLUSIVE createverf3 tracker (owned path -> 8-byte verifier).
+    exclusive_verfs: std.StringHashMapUnmanaged(u64),
     next_ino: u64,
 
     pub fn init(allocator: std.mem.Allocator, blob_source: BlobSource, loader: RepoLoader) FsError!Vfs {
@@ -90,11 +103,13 @@ pub const Vfs = struct {
             .spill_store = null,
             .spill_threshold = 4096,
             .wal_hook = null,
+            .expected_uid = null,
             .instance_id = 1,
             .repos = .{},
             .stores = .{},
             .path_to_ino = .{},
             .ino_to_path = .{},
+            .exclusive_verfs = .{},
             .next_ino = 2,
         };
         const root_str = try allocator.dupe(u8, "");
@@ -110,13 +125,57 @@ pub const Vfs = struct {
         self.wal_hook = hook;
     }
 
+    /// Durably checkpoint the repo containing `vpath` to local WAL2 storage.
+    /// Fail-closed: returns `error.BlobUnavailable` if no durable WAL hook is configured or path fails to resolve!
     pub fn syncPathDurably(self: *Vfs, vpath: []const u8) FsError!void {
-        const hook = self.wal_hook orelse return;
-        const res = self.resolve(vpath, false) catch return;
+        const hook = self.wal_hook orelse return error.BlobUnavailable;
+        const res = try self.resolve(vpath, false);
         switch (res) {
-            .repo_path => |rp| try hook.syncRepo(rp.mounted.repo_id, &rp.mounted.overlay),
-            else => {},
+            .repo_path => |rp| try hook.syncRepo(rp.mounted.repo_id, rp.mounted.base_commit_id, &rp.mounted.overlay),
+            else => return error.AccessDenied,
         }
+    }
+
+    pub fn recordExclusiveCreateVerf(self: *Vfs, vpath: []const u8, verf: u64) FsError!void {
+        if (self.exclusive_verfs.getPtr(vpath)) |slot| {
+            slot.* = verf;
+            return;
+        }
+        const key = try self.allocator.dupe(u8, vpath);
+        errdefer self.allocator.free(key);
+        try self.exclusive_verfs.put(self.allocator, key, verf);
+    }
+
+    pub fn checkExclusiveCreateVerf(self: *const Vfs, vpath: []const u8, verf: u64) bool {
+        const existing = self.exclusive_verfs.get(vpath) orelse return false;
+        return existing == verf;
+    }
+
+    pub fn clearExclusiveCreateVerf(self: *Vfs, vpath: []const u8) void {
+        if (self.exclusive_verfs.fetchRemove(vpath)) |kv| {
+            self.allocator.free(kv.key);
+        }
+    }
+
+    /// Invalidate EVERY non-root inode & bump `instance_id` on sandbox rebind so no open
+    /// FUSE descriptor or NFS filehandle from Sandbox A can ever read or write Sandbox B!
+    pub fn clearInodesExceptRoot(self: *Vfs) void {
+        var pit = self.path_to_ino.iterator();
+        while (pit.next()) |kv| {
+            if (kv.value_ptr.* != 1) self.allocator.free(kv.key_ptr.*);
+        }
+        const root_str = self.ino_to_path.get(1);
+        self.path_to_ino.clearRetainingCapacity();
+        self.ino_to_path.clearRetainingCapacity();
+        if (root_str) |rs| {
+            self.path_to_ino.putAssumeCapacity(rs, 1);
+            self.ino_to_path.putAssumeCapacity(1, rs);
+        }
+        var vit = self.exclusive_verfs.iterator();
+        while (vit.next()) |kv| self.allocator.free(kv.key_ptr.*);
+        self.exclusive_verfs.clearRetainingCapacity();
+        self.instance_id +%= 1;
+        if (self.instance_id == 0) self.instance_id = 1;
     }
 
     pub fn setSpillStore(self: *Vfs, store: overlay_mod.SpillStore, threshold: usize) void {
@@ -169,6 +228,9 @@ pub const Vfs = struct {
         while (pit.next()) |kv| self.allocator.free(kv.key_ptr.*);
         self.path_to_ino.deinit(self.allocator);
         self.ino_to_path.deinit(self.allocator);
+        var vit = self.exclusive_verfs.iterator();
+        while (vit.next()) |kv| self.allocator.free(kv.key_ptr.*);
+        self.exclusive_verfs.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -192,6 +254,7 @@ pub const Vfs = struct {
             _ = self.ino_to_path.remove(kv.value);
             self.allocator.free(kv.key);
         }
+        self.clearExclusiveCreateVerf(vpath);
     }
 
     /// Move an inode's bound path on rename (and invalidate any replaced destination inode).

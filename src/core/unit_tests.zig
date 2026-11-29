@@ -270,3 +270,91 @@ test "Atomic rename preserves dst on Hub outage, RENAME_NOREPLACE/EXCHANGE, zero
     defer alloc.free(dup_enc);
     try std.testing.expectError(error.DuplicatePath, manifest_mod.Manifest.decode(alloc, dup_enc));
 }
+
+test "Pass 2 fixes: RENAME_EXCHANGE file<->symlink, mode 0000, WAL2 atomic replace, fail-closed syncPathDurably, and rebind inode invalidation" {
+    const alloc = std.testing.allocator;
+    const sha_a = overlay_mod.computeSha256("lower-a");
+    const entries = [_]manifest_mod.Entry{
+        .{ .kind = .file, .mode = 0o100644, .size = 7, .sha256 = sha_a, .path = "a.txt", .target = "" },
+    };
+    const enc = try manifest_mod.encode(alloc, &entries);
+    defer alloc.free(enc);
+
+    const DummyBlob = struct {
+        fn read(_: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            return a.dupe(u8, "lower-a");
+        }
+    };
+    var db: u8 = 0;
+    const m = try manifest_mod.Manifest.decode(alloc, enc);
+    var ov = overlay_mod.RepoOverlay.init(alloc, m, true, .{ .ctx = &db, .readFn = DummyBlob.read });
+    defer ov.deinit();
+
+    // 1. RENAME_EXCHANGE between regular file and symlink (previously failed with AlreadyExists!)
+    try ov.createFile("f.txt", 0o644, "file-body");
+    try ov.symlink("l.lnk", "target-path");
+    try ov.renameWithFlags("f.txt", "l.lnk", overlay_mod.RENAME_EXCHANGE);
+    const f_attr = try ov.getattr("f.txt");
+    const l_attr = try ov.getattr("l.lnk");
+    try std.testing.expectEqual(manifest_mod.EntryKind.symlink, f_attr.kind);
+    try std.testing.expectEqual(manifest_mod.EntryKind.file, l_attr.kind);
+    const l_body = try ov.readFile(alloc, "l.lnk");
+    defer alloc.free(l_body);
+    try std.testing.expectEqualStrings("file-body", l_body);
+    const f_tgt = try ov.readLink(alloc, "f.txt");
+    defer alloc.free(f_tgt);
+    try std.testing.expectEqualStrings("target-path", f_tgt);
+
+    // 2. Explicit mode 0o000 preserved on createFile and mkdir (never silently rewritten to 0644/0755!)
+    try ov.createFile("zero_file", 0o000, "");
+    try ov.mkdir("zero_dir", 0o000);
+    try std.testing.expectEqual(@as(u32, 0o100000), (try ov.getattr("zero_file")).mode);
+    try std.testing.expectEqual(@as(u32, 0o040000), (try ov.getattr("zero_dir")).mode);
+
+    // 3. WAL2 replay atomically replaces tracked entries (removes stale tracked edits not in WAL2, keeps scratch!)
+    const wal = try ov.encodeWal(alloc);
+    defer alloc.free(wal);
+    try ov.createFile("extra_stale.txt", 0o644, "should-disappear");
+    try ov.mkdir("node_modules", 0o755);
+    try ov.createFile("node_modules/keep.js", 0o644, "scratch-kept");
+    try ov.replayWal(wal);
+    try std.testing.expectError(error.NotFound, ov.getattr("extra_stale.txt"));
+    const kept = try ov.readFile(alloc, "node_modules/keep.js");
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("scratch-kept", kept);
+
+    // 4. Vfs.syncPathDurably FAILS CLOSED without WAL hook & clearInodesExceptRoot invalidates all handles!
+    const Loader = struct {
+        enc_bytes: []const u8,
+        fn loadRepo(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .manifest = manifest_mod.Manifest.decode(a, self.enc_bytes) catch return error.OutOfMemory,
+                .base_commit_id = a.dupe(u8, "base1") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var loader = Loader{ .enc_bytes = enc };
+    var vfs = try vfs_mod.Vfs.init(alloc, .{ .ctx = &db, .readFn = DummyBlob.read }, .{
+        .ctx = &loader,
+        .loadRepoFn = Loader.loadRepo,
+        .loadStoreFn = Loader.loadStore,
+    });
+    defer vfs.deinit();
+
+    const ino_a = try vfs.internInode("acme/app/a.txt");
+    // Without wal_hook, syncPathDurably MUST fail closed!
+    try std.testing.expectError(error.BlobUnavailable, vfs.syncPathDurably("acme/app/a.txt"));
+
+    // clearInodesExceptRoot invalidates all non-root handles & bumps instance_id (blocks cross-sandbox writes!)
+    const prev_inst = vfs.instance_id;
+    vfs.clearInodesExceptRoot();
+    try std.testing.expect(vfs.pathForInode(ino_a) == null);
+    try std.testing.expect(vfs.pathForInode(1) != null);
+    try std.testing.expect(vfs.instance_id != prev_inst);
+}

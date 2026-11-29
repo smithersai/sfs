@@ -25,6 +25,18 @@ function xdrOpaque(data: Buffer | string): Buffer {
   const pad = xdrPad(raw.length) - raw.length
   return Buffer.concat([u32be(raw.length), raw, Buffer.alloc(pad)])
 }
+function authSysCred(): Buffer {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0
+  const gid = typeof process.getgid === "function" ? process.getgid() : 0
+  const body = Buffer.concat([
+    u32be(0), // stamp
+    xdrOpaque("localhost"), // machinename
+    u32be(uid),
+    u32be(gid),
+    u32be(0) // aux gids
+  ])
+  return Buffer.concat([u32be(1), xdrOpaque(body)])
+}
 function rpcCall(xid: number, prog: number, vers: number, proc: number, args: Buffer[]): Buffer {
   const body = Buffer.concat([
     u32be(xid),
@@ -33,8 +45,7 @@ function rpcCall(xid: number, prog: number, vers: number, proc: number, args: Bu
     u32be(prog),
     u32be(vers),
     u32be(proc),
-    u32be(0),
-    u32be(0),
+    authSysCred(),
     u32be(0),
     u32be(0),
     ...args

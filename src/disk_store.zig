@@ -67,7 +67,8 @@ pub fn readFilePosix(allocator: std.mem.Allocator, path_z: [:0]const u8) ?[]u8 {
     };
 }
 
-/// Atomic owner-only (`0600`) write using `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync(fd)`, and `rename`.
+/// Atomic owner-only (`0600`) write using `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync(fd)`, `rename`,
+/// AND `fsync(parent_dir_fd)` so power loss can never drop the renamed directory entry!
 pub fn writeFileAtomic(allocator: std.mem.Allocator, dest_z: [:0]const u8, bytes: []const u8) bool {
     const seq = tmp_counter.fetchAdd(1, .monotonic);
     const tmp_z = std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}.{d}", .{ dest_z, c.getpid(), seq }, 0) catch return false;
@@ -88,7 +89,17 @@ pub fn writeFileAtomic(allocator: std.mem.Allocator, dest_z: [:0]const u8, bytes
         _ = c.unlink(tmp_z.ptr);
         return false;
     }
-    return true;
+    const parent_slice = if (std.mem.lastIndexOfScalar(u8, dest_z, '/')) |idx|
+        (if (idx == 0) "/" else dest_z[0..idx])
+    else
+        ".";
+    const parent_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{parent_slice}, 0) catch return false;
+    defer allocator.free(parent_z);
+    const dir_fd = c.open(parent_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (dir_fd < 0) return false;
+    const dir_ok = fsync(dir_fd) == 0;
+    _ = c.close(dir_fd);
+    return dir_ok;
 }
 
 /// Bounded-capacity SHA-256 LRU disk blob cache with startup reconciliation & integrity verification.
@@ -319,34 +330,55 @@ pub const DiskOverlayStore = struct {
         _ = c.unlink(path_z.ptr);
     }
 
-    pub fn sanitizeRepoKey(allocator: std.mem.Allocator, repo_id: []const u8) ![]u8 {
-        const out = try allocator.alloc(u8, repo_id.len);
-        for (repo_id, 0..) |ch, i| {
-            out[i] = if (ch == '/' or ch == '\\' or ch == ':') '_' else ch;
-        }
-        return out;
+    /// Collision-free SHA-256 WAL2 filename keyed by `(sandbox_id, repo_id, base_commit_id)`!
+    /// Eliminates collisions (`a_b/c` vs `a/b_c`), cross-sandbox replay, and stale-base replay.
+    pub fn walKeyHex(sandbox_id: []const u8, repo_id: []const u8, base_commit_id: []const u8) [64]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("sfs-wal2-v1\x00");
+        h.update(sandbox_id);
+        h.update("\x00");
+        h.update(repo_id);
+        h.update("\x00");
+        h.update(base_commit_id);
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        return manifest_mod.sha256ToHex(digest);
     }
 
-    pub fn saveWal(self: *const DiskOverlayStore, repo_id: []const u8, wal_bytes: []const u8) bool {
-        const safe = sanitizeRepoKey(self.allocator, repo_id) catch return false;
-        defer self.allocator.free(safe);
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return false;
+    pub fn saveWalScoped(
+        self: *const DiskOverlayStore,
+        sandbox_id: []const u8,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+        wal_bytes: []const u8,
+    ) bool {
+        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return false;
         defer self.allocator.free(path_z);
         return writeFileAtomic(self.allocator, path_z, wal_bytes);
     }
 
-    pub fn loadWal(self: *const DiskOverlayStore, allocator: std.mem.Allocator, repo_id: []const u8) ?[]u8 {
-        const safe = sanitizeRepoKey(allocator, repo_id) catch return null;
-        defer allocator.free(safe);
-        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return null;
+    pub fn loadWalScoped(
+        self: *const DiskOverlayStore,
+        allocator: std.mem.Allocator,
+        sandbox_id: []const u8,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+    ) ?[]u8 {
+        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
+        const path_z = std.fmt.allocPrintSentinel(allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return null;
         defer allocator.free(path_z);
         return readFilePosix(allocator, path_z);
     }
 
-    pub fn removeWal(self: *const DiskOverlayStore, repo_id: []const u8) void {
-        const safe = sanitizeRepoKey(self.allocator, repo_id) catch return;
-        defer self.allocator.free(safe);
-        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, safe }, 0) catch return;
+    pub fn removeWalScoped(
+        self: *const DiskOverlayStore,
+        sandbox_id: []const u8,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+    ) void {
+        const key_hex = walKeyHex(sandbox_id, repo_id, base_commit_id);
+        const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/wal-{s}.wal2", .{ self.dir, key_hex[0..32] }, 0) catch return;
         defer self.allocator.free(path_z);
         _ = c.unlink(path_z.ptr);
     }
@@ -396,4 +428,14 @@ test "LruBlobCache enforces bounded capacity across restarts and detects disk co
     const dir_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{dir}, 0);
     defer alloc.free(dir_z);
     _ = c.rmdir(dir_z.ptr);
+}
+
+test "DiskOverlayStore.walKeyHex is collision-free across sandbox, repo, and base commit" {
+    const k1 = DiskOverlayStore.walKeyHex("sbxA", "a_b/c", "c1");
+    const k2 = DiskOverlayStore.walKeyHex("sbxA", "a/b_c", "c1");
+    const k3 = DiskOverlayStore.walKeyHex("sbxB", "a_b/c", "c1");
+    const k4 = DiskOverlayStore.walKeyHex("sbxA", "a_b/c", "c2");
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k3));
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k4));
 }

@@ -36,6 +36,7 @@ pub const ParsedControlRequest = struct {
     method: []const u8,
     path: []const u8,
     body: []const u8,
+    auth_bearer: ?[]const u8 = null,
 
     pub fn deinit(self: *ParsedControlRequest) void {
         self.allocator.free(self.raw);
@@ -49,12 +50,19 @@ pub const ReadRequestResult = union(enum) {
     closed,
 };
 
+pub const WalPersistReport = struct {
+    saved: usize = 0,
+    failed: usize = 0,
+    dirty_repos: usize = 0,
+};
+
 pub const DaemonState = struct {
     allocator: std.mem.Allocator,
     sandbox_id: []u8,
     actor: []u8,
     hub_url: []u8,
     bearer_token: ?[]u8,
+    ctl_token: ?[]u8 = null,
     backend: *http_client.HubBackend,
     vfs: *vfs_mod.Vfs,
     overlay_store: ?*disk_store.DiskOverlayStore = null,
@@ -66,19 +74,43 @@ pub const DaemonState = struct {
         self.allocator.free(self.actor);
         self.allocator.free(self.hub_url);
         if (self.bearer_token) |t| self.allocator.free(t);
+        if (self.ctl_token) |t| self.allocator.free(t);
     }
 
-    pub fn persistAllLocalWals(self: *DaemonState) usize {
-        const store = self.overlay_store orelse return 0;
-        var saved: usize = 0;
+    pub fn persistAllLocalWalsStrict(self: *DaemonState) WalPersistReport {
+        var report: WalPersistReport = .{};
         var it = self.vfs.repos.iterator();
         while (it.next()) |kv| {
             const m = kv.value_ptr.*;
-            const wal = m.overlay.encodeWal(self.allocator) catch continue;
+            const summary = m.overlay.exportDirtySummary(self.allocator) catch {
+                report.dirty_repos += 1;
+                report.failed += 1;
+                continue;
+            };
+            const is_dirty = summary.len > 0;
+            self.allocator.free(summary);
+            if (is_dirty) report.dirty_repos += 1;
+
+            const store = self.overlay_store orelse {
+                if (is_dirty) report.failed += 1;
+                continue;
+            };
+            const wal = m.overlay.encodeWal(self.allocator) catch {
+                report.failed += 1;
+                continue;
+            };
             defer self.allocator.free(wal);
-            if (store.saveWal(m.repo_id, wal)) saved += 1;
+            if (store.saveWalScoped(self.sandbox_id, m.repo_id, m.base_commit_id, wal)) {
+                report.saved += 1;
+            } else {
+                report.failed += 1;
+            }
         }
-        return saved;
+        return report;
+    }
+
+    pub fn persistAllLocalWals(self: *DaemonState) usize {
+        return self.persistAllLocalWalsStrict().saved;
     }
 
     pub fn flushOverlayToHub(self: *DaemonState) !usize {
@@ -172,8 +204,33 @@ pub const DaemonState = struct {
         defer self.allocator.free(resp.body);
         if (resp.status == 404) {
             if (allow_not_found) {
+                // Auto-create the sandbox in Hub so subsequent flushes NEVER fail against a missing record!
+                var create_body: std.ArrayListUnmanaged(u8) = .empty;
+                defer create_body.deinit(self.allocator);
+                try create_body.appendSlice(self.allocator, "{\"sandboxId\":");
+                try http_client.appendJsonString(self.allocator, &create_body, target_sandbox_id);
+                try create_body.appendSlice(self.allocator, ",\"mounts\":[]}");
+                const cr = try http_client.httpRequest(
+                    self.allocator,
+                    self.hub_url,
+                    "POST",
+                    "/v1/sandboxes",
+                    self.actor,
+                    self.bearer_token,
+                    "application/json",
+                    create_body.items,
+                );
+                defer self.allocator.free(cr.body);
+                if (cr.status == 401 or cr.status == 403) return error.AccessDenied;
+                if (cr.status != 200 and cr.status != 201 and cr.status != 409) return error.HttpError;
+                var next_gen: u64 = 1;
+                const GenJson = struct { generation: u64 = 1 };
+                if (std.json.parseFromSlice(GenJson, self.allocator, cr.body, .{ .ignore_unknown_fields = true })) |gp| {
+                    defer gp.deinit();
+                    if (gp.value.generation > 0) next_gen = gp.value.generation;
+                } else |_| {}
                 self.hydrated_ok = true;
-                self.sandbox_generation = 0;
+                self.sandbox_generation = next_gen;
                 return 0;
             }
             return error.NotFound;
@@ -222,6 +279,7 @@ pub const DaemonState = struct {
 
         // Phase 1: Mount every saved repo at its EXACT saved `baseCommitId` with server-derived `writable`!
         for (parsed.value.mounts) |m| {
+            if (staged_repos.contains(m.repoId)) return error.InvalidResponse;
             const slash = std.mem.indexOfScalar(u8, m.repoId, '/') orelse return error.InvalidResponse;
             const org = m.repoId[0..slash];
             const repo = m.repoId[slash + 1 ..];
@@ -277,22 +335,24 @@ pub const DaemonState = struct {
             }
         }
 
-        // Phase 3: Replay any local fsynced WAL2 crash checkpoints on top of hydrated mounts!
+        // Phase 3: Replay any local fsynced WAL2 crash checkpoints scoped to `(target_sandbox_id, repo_id, base_commit_id)`!
+        // Fail loudly on corrupt checkpoints — never silently drop fsynced data!
         if (self.overlay_store) |store| {
             var it = staged_repos.iterator();
             while (it.next()) |kv| {
                 const mounted = kv.value_ptr.*;
-                if (store.loadWal(self.allocator, mounted.repo_id)) |wal_bytes| {
+                if (store.loadWalScoped(self.allocator, target_sandbox_id, mounted.repo_id, mounted.base_commit_id)) |wal_bytes| {
                     defer self.allocator.free(wal_bytes);
-                    mounted.overlay.replayWal(wal_bytes) catch {};
-                    const summary = mounted.overlay.exportDirtySummary(self.allocator) catch &.{};
-                    defer if (summary.len > 0) self.allocator.free(summary);
+                    try mounted.overlay.replayWal(wal_bytes);
+                    const summary = try mounted.overlay.exportDirtySummary(self.allocator);
+                    defer self.allocator.free(summary);
                     if (summary.len > applied_count) applied_count = summary.len;
                 }
             }
         }
 
-        // Phase 4: Atomic swap into live VFS & clean up previous mounts!
+        // Phase 4: Atomic swap into live VFS, invalidate ALL non-root inodes (blocking open handles
+        // from Sandbox A from ever writing into Sandbox B!), and clean up previous mounts!
         var old_it = self.vfs.repos.iterator();
         while (old_it.next()) |kv| {
             const m = kv.value_ptr.*;
@@ -306,7 +366,7 @@ pub const DaemonState = struct {
         }
         self.vfs.repos.deinit(self.allocator);
         self.vfs.repos = staged_repos;
-        self.vfs.instance_id +%= 1;
+        self.vfs.clearInodesExceptRoot();
 
         self.hydrated_ok = true;
         self.sandbox_generation = parsed.value.generation;
@@ -320,8 +380,12 @@ pub const DaemonState = struct {
     pub fn rebindSandbox(self: *DaemonState, new_sandbox_id: []const u8) !usize {
         const new_id_copy = try self.allocator.dupe(u8, new_sandbox_id);
         errdefer self.allocator.free(new_id_copy);
-        // Save local WAL checkpoints for current sandbox before switching
-        _ = self.persistAllLocalWals();
+        // Require a confirmed Hub flush OR complete local WAL2 checkpoint before destroying dirty mounts!
+        const wal_report = self.persistAllLocalWalsStrict();
+        if (wal_report.dirty_repos > 0) {
+            const hub_ok = if (self.flushOverlayToHub()) |_| true else |_| false;
+            if (!hub_ok and wal_report.failed > 0) return error.IoFailed;
+        }
         // Hydrate target (404 MUST fail and leave current sandbox active!)
         const count = try self.hydrateSandboxAtomic(new_id_copy, false);
         self.allocator.free(self.sandbox_id);
@@ -390,10 +454,10 @@ pub const DaemonState = struct {
             self.allocator.free(loaded.base_commit_id);
         }
         try mounted.overlay.advanceBase(loaded.manifest, true);
+        if (self.overlay_store) |store| store.removeWalScoped(self.sandbox_id, mounted.repo_id, mounted.base_commit_id);
         self.allocator.free(mounted.base_commit_id);
         self.allocator.free(loaded.ref_name);
         mounted.base_commit_id = loaded.base_commit_id;
-        if (self.overlay_store) |store| store.removeWal(mounted.repo_id);
         return resp.body;
     }
 
@@ -416,6 +480,7 @@ pub fn sendHttp(fd: posix.fd_t, status: u16, content_type: []const u8, body: []c
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -532,6 +597,20 @@ pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t) R
         allocator.free(raw);
         return .bad_request;
     };
+    var auth_bearer: ?[]const u8 = null;
+    {
+        var h_it = std.mem.splitSequence(u8, raw[first_eol..hdr_end], "\r\n");
+        while (h_it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const hname = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(hname, "authorization")) {
+                const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                if (std.mem.startsWith(u8, hval, "Bearer ")) {
+                    auth_bearer = std.mem.trim(u8, hval["Bearer ".len..], " \t");
+                }
+            }
+        }
+    }
     const body = raw[hdr_end + 4 .. expected_total];
     return .{ .ok = .{
         .allocator = allocator,
@@ -539,7 +618,15 @@ pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t) R
         .method = method,
         .path = raw_path,
         .body = body,
+        .auth_bearer = auth_bearer,
     } };
+}
+
+fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
 }
 
 pub const ControlResponse = struct {
@@ -550,6 +637,14 @@ pub const ControlResponse = struct {
 /// Dispatch an already-parsed control request while holding the VFS mutex (zero socket reads inside lock).
 pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequest) ControlResponse {
     const alloc = state.allocator;
+    if (state.ctl_token) |expected| {
+        const provided = req.auth_bearer orelse {
+            return .{ .status = 401, .body = alloc.dupe(u8, "{\"error\":\"unauthorized\"}") catch &.{} };
+        };
+        if (!constantTimeEql(expected, provided)) {
+            return .{ .status = 401, .body = alloc.dupe(u8, "{\"error\":\"unauthorized\"}") catch &.{} };
+        }
+    }
     const method = req.method;
     const raw_path = req.path;
     const body = req.body;
@@ -631,8 +726,8 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         http_client.appendJsonString(alloc, &out, mounted.base_commit_id) catch return .{ .status = 500, .body = &.{} };
         const mid = std.fmt.allocPrint(
             alloc,
-            ",\"instanceId\":{d},\"clock\":{d},\"writable\":{s},\"dirty\":[",
-            .{ state.vfs.instance_id, mounted.overlay.clock, if (mounted.overlay.writable) "true" else "false" },
+            ",\"instanceId\":{d},\"clock\":{d},\"lastDeleteClock\":{d},\"writable\":{s},\"dirty\":[",
+            .{ state.vfs.instance_id, mounted.overlay.clock, mounted.overlay.last_delete_clock, if (mounted.overlay.writable) "true" else "false" },
         ) catch return .{ .status = 500, .body = &.{} };
         defer alloc.free(mid);
         out.appendSlice(alloc, mid) catch return .{ .status = 500, .body = &.{} };

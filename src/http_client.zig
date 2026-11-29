@@ -96,6 +96,19 @@ pub fn httpRequest(
     const parsed = try parseHttpUrl(base_url);
     const ip = parseIpv4(parsed.host) orelse return error.InvalidUrl;
 
+    // Reject control characters / whitespace in request target & auth headers (HTTP request smuggling guard)
+    for (path) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return error.InvalidUrl;
+    }
+    for (actor) |ch| {
+        if (ch == '\r' or ch == '\n') return error.InvalidUrl;
+    }
+    if (bearer_token) |tok| {
+        for (tok) |ch| {
+            if (ch == '\r' or ch == '\n') return error.InvalidUrl;
+        }
+    }
+
     const sock_raw = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (sock_raw < 0) return error.ConnectFailed;
     const fd: posix.fd_t = @intCast(sock_raw);
@@ -153,6 +166,7 @@ pub fn httpRequest(
     var resp_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer resp_buf.deinit(allocator);
 
+    const max_http_response_bytes: usize = 128 * 1024 * 1024 + 65536;
     var chunk: [16384]u8 = undefined;
     while (true) {
         const n = c.read(fd, &chunk, chunk.len);
@@ -161,7 +175,9 @@ pub fn httpRequest(
             return error.IoFailed;
         }
         if (n == 0) break;
-        try resp_buf.appendSlice(allocator, chunk[0..@intCast(n)]);
+        const got: usize = @intCast(n);
+        if (resp_buf.items.len + got > max_http_response_bytes) return error.BadResponse;
+        try resp_buf.appendSlice(allocator, chunk[0..got]);
     }
 
     const out = try decodeHttpResponse(allocator, resp_buf.items);

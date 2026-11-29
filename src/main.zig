@@ -104,16 +104,22 @@ const SpillAdapter = struct {
 const WalAdapter = struct {
     allocator: std.mem.Allocator,
     store: *sfs.disk_store.DiskOverlayStore,
+    sandbox_id_ptr: *const []u8,
 
     fn asVtable(self: *WalAdapter) core.vfs.WalSyncHook {
         return .{ .ctx = self, .syncRepoFn = syncRepoImpl };
     }
 
-    fn syncRepoImpl(ctx: *anyopaque, repo_id: []const u8, overlay: *const core.overlay.RepoOverlay) core.overlay.FsError!void {
+    fn syncRepoImpl(
+        ctx: *anyopaque,
+        repo_id: []const u8,
+        base_commit_id: []const u8,
+        overlay: *const core.overlay.RepoOverlay,
+    ) core.overlay.FsError!void {
         const self: *WalAdapter = @ptrCast(@alignCast(ctx));
         const wal = try overlay.encodeWal(self.allocator);
         defer self.allocator.free(wal);
-        if (!self.store.saveWal(repo_id, wal)) return error.BlobUnavailable;
+        if (!self.store.saveWalScoped(self.sandbox_id_ptr.*, repo_id, base_commit_id, wal)) return error.BlobUnavailable;
     }
 };
 
@@ -150,28 +156,36 @@ fn runCtlLoop(ctx: CtlThreadCtx) void {
     }
 }
 
-var active_nfs_workers = std.atomic.Value(u32).init(0);
-const max_nfs_workers: u32 = 32;
+const max_nfs_workers: usize = 32;
 const max_nfs_record_bytes: usize = 4 * 1024 * 1024;
 const max_nfs_fragments: usize = 64;
+const max_nfs_idle_polls: usize = 120; // 120 * 250ms = 30s idle connection reap
 
-const NfsConnCtx = struct {
-    allocator: std.mem.Allocator,
-    client_fd: posix.fd_t,
-    vfs: *core.vfs.Vfs,
-    mutex: *OsMutex,
+const NfsWorkerSlot = struct {
+    active: bool = false,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    client_fd: posix.fd_t = -1,
+    thread: std.Thread = undefined,
+    allocator: std.mem.Allocator = undefined,
+    vfs: *core.vfs.Vfs = undefined,
+    mutex: *OsMutex = undefined,
 };
 
-fn serveNfsConnLocked(ctx: NfsConnCtx) void {
-    defer _ = active_nfs_workers.fetchSub(1, .release);
-    defer _ = c.close(ctx.client_fd);
+fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
+    defer {
+        _ = c.close(slot.client_fd);
+        slot.done.store(true, .release);
+    }
 
-    var tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
-    _ = c.setsockopt(ctx.client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+    var rcv_tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
+    _ = c.setsockopt(slot.client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &rcv_tv, @sizeOf(c.timeval));
+    var snd_tv: c.timeval = .{ .sec = 5, .usec = 0 };
+    _ = c.setsockopt(slot.client_fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
+    var idle_polls: usize = 0;
     while (!shutdown_flag.load(.acquire)) {
         var full_msg: std.ArrayListUnmanaged(u8) = .empty;
-        defer full_msg.deinit(ctx.allocator);
+        defer full_msg.deinit(slot.allocator);
 
         var last_frag = false;
         var frag_count: usize = 0;
@@ -184,13 +198,20 @@ fn serveNfsConnLocked(ctx: NfsConnCtx) void {
             var got: usize = 0;
             while (got < 4) {
                 if (shutdown_flag.load(.acquire)) return;
-                const n = c.read(ctx.client_fd, hdr[got..].ptr, 4 - got);
+                const n = c.read(slot.client_fd, hdr[got..].ptr, 4 - got);
                 if (n < 0) {
                     const e = posix.errno(n);
-                    if (e == .AGAIN or e == .INTR) continue;
+                    if (e == .AGAIN or e == .INTR) {
+                        if (got == 0 and frag_count == 1) {
+                            idle_polls += 1;
+                            if (idle_polls >= max_nfs_idle_polls) return;
+                        }
+                        continue;
+                    }
                     return;
                 }
                 if (n == 0) return;
+                idle_polls = 0;
                 got += @intCast(n);
             }
             const mark = std.mem.readInt(u32, &hdr, .big);
@@ -199,11 +220,11 @@ fn serveNfsConnLocked(ctx: NfsConnCtx) void {
             const old_len = full_msg.items.len;
             const sum = @addWithOverflow(old_len, frag_len);
             if (sum[1] != 0 or sum[0] > max_nfs_record_bytes) return;
-            full_msg.resize(ctx.allocator, sum[0]) catch return;
+            full_msg.resize(slot.allocator, sum[0]) catch return;
             var fgot: usize = 0;
             while (fgot < frag_len) {
                 if (shutdown_flag.load(.acquire)) return;
-                const n = c.read(ctx.client_fd, full_msg.items.ptr + old_len + fgot, frag_len - fgot);
+                const n = c.read(slot.client_fd, full_msg.items.ptr + old_len + fgot, frag_len - fgot);
                 if (n < 0) {
                     const e = posix.errno(n);
                     if (e == .AGAIN or e == .INTR) continue;
@@ -214,26 +235,51 @@ fn serveNfsConnLocked(ctx: NfsConnCtx) void {
             }
         }
 
-        ctx.mutex.lock();
-        const reply = sfs.nfs.dispatchRpcCall(ctx.allocator, ctx.vfs, full_msg.items) catch {
-            ctx.mutex.unlock();
+        if (shutdown_flag.load(.acquire)) return;
+        slot.mutex.lock();
+        if (shutdown_flag.load(.acquire)) {
+            slot.mutex.unlock();
+            return;
+        }
+        const reply = sfs.nfs.dispatchRpcCall(slot.allocator, slot.vfs, full_msg.items) catch {
+            slot.mutex.unlock();
             return;
         };
-        ctx.mutex.unlock();
-        defer ctx.allocator.free(reply);
+        slot.mutex.unlock();
+        defer slot.allocator.free(reply);
 
         var rm: [4]u8 = undefined;
         std.mem.writeInt(u32, &rm, @as(u32, @intCast(reply.len)) | 0x8000_0000, .big);
-        if (!sfs.disk_store.writeAllFd(ctx.client_fd, &rm)) return;
-        if (!sfs.disk_store.writeAllFd(ctx.client_fd, reply)) return;
+        if (!sfs.disk_store.writeAllFd(slot.client_fd, &rm)) return;
+        if (!sfs.disk_store.writeAllFd(slot.client_fd, reply)) return;
     }
 }
 
-fn waitForNfsWorkersDrain() void {
-    var spins: usize = 0;
-    while (active_nfs_workers.load(.acquire) > 0 and spins < 400) : (spins += 1) {
-        var req: c.timespec = .{ .sec = 0, .nsec = 10_000_000 }; // 10 ms
-        _ = c.nanosleep(&req, null);
+fn reapFinishedNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
+    for (workers) |*slot| {
+        if (slot.active and slot.done.load(.acquire)) {
+            slot.thread.join();
+            slot.active = false;
+            slot.done.store(false, .release);
+            slot.client_fd = -1;
+        }
+    }
+}
+
+fn joinAllNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
+    // Wake every blocked socket read/write via shutdown(SHUT_RDWR), then join EVERY worker deterministically!
+    for (workers) |*slot| {
+        if (slot.active and slot.client_fd >= 0) {
+            _ = c.shutdown(slot.client_fd, c.SHUT.RDWR);
+        }
+    }
+    for (workers) |*slot| {
+        if (slot.active) {
+            slot.thread.join();
+            slot.active = false;
+            slot.done.store(false, .release);
+            slot.client_fd = -1;
+        }
     }
 }
 
@@ -253,11 +299,12 @@ pub fn main(init: std.process.Init) !void {
         var hub_url: []const u8 = "http://127.0.0.1:7780";
         var actor: []const u8 = "will";
         var bearer_token: ?[]const u8 = null;
+        var ctl_token: ?[]const u8 = null;
         var sandbox_id: []const u8 = "sbx_default";
         var default_cache_buf: [64]u8 = undefined;
         const default_cache_dir = std.fmt.bufPrint(&default_cache_buf, "/tmp/sfs-cache-{d}", .{c.getuid()}) catch "/tmp/sfs-cache";
         var cache_dir: []const u8 = default_cache_dir;
-        var overlay_dir: ?[]const u8 = null;
+        var overlay_dir_opt: ?[]const u8 = null;
         var cache_max_bytes: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB bounded LRU
         var mode: []const u8 = "nfs";
         var mountpoint: ?[]const u8 = null;
@@ -275,6 +322,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, argv[i], "--token") and i + 1 < argv.len) {
                 i += 1;
                 bearer_token = argv[i];
+            } else if (std.mem.eql(u8, argv[i], "--ctl-token") and i + 1 < argv.len) {
+                i += 1;
+                ctl_token = argv[i];
             } else if (std.mem.eql(u8, argv[i], "--sandbox") and i + 1 < argv.len) {
                 i += 1;
                 sandbox_id = argv[i];
@@ -283,7 +333,7 @@ pub fn main(init: std.process.Init) !void {
                 cache_dir = argv[i];
             } else if (std.mem.eql(u8, argv[i], "--overlay-dir") and i + 1 < argv.len) {
                 i += 1;
-                overlay_dir = argv[i];
+                overlay_dir_opt = argv[i];
             } else if (std.mem.eql(u8, argv[i], "--cache-max-bytes") and i + 1 < argv.len) {
                 i += 1;
                 cache_max_bytes = try std.fmt.parseInt(u64, argv[i], 10);
@@ -302,6 +352,11 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // ALWAYS enable owner-only durable overlay spill + WAL2 directory by default so fsync/COMMIT never lose data!
+        const default_overlay_dir = try std.fmt.allocPrint(allocator, "/tmp/sfs-overlay-{d}", .{c.getuid()});
+        defer allocator.free(default_overlay_dir);
+        const overlay_dir = overlay_dir_opt orelse default_overlay_dir;
+
         var sa = std.mem.zeroes(c.Sigaction);
         sa.handler = .{ .handler = handleSignal };
         _ = c.sigaction(c.SIG.TERM, &sa, null);
@@ -313,16 +368,11 @@ pub fn main(init: std.process.Init) !void {
         var vfs = try core.vfs.Vfs.init(allocator, backend.blobSource(), backend.repoLoader());
         defer vfs.deinit();
         vfs.instance_id = sfs.disk_store.bootEntropyU64();
+        vfs.expected_uid = @intCast(c.getuid());
 
-        var disk_overlay = if (overlay_dir) |od| sfs.disk_store.DiskOverlayStore.init(allocator, od) else null;
-        var spill_adapter = if (disk_overlay != null) SpillAdapter{ .store = &disk_overlay.? } else null;
-        var wal_adapter = if (disk_overlay != null) WalAdapter{ .allocator = allocator, .store = &disk_overlay.? } else null;
-        if (spill_adapter != null) {
-            vfs.setSpillStore(spill_adapter.?.asVtable(), 4096);
-        }
-        if (wal_adapter != null) {
-            vfs.setWalHook(wal_adapter.?.asVtable());
-        }
+        var disk_overlay = sfs.disk_store.DiskOverlayStore.init(allocator, overlay_dir);
+        var spill_adapter = SpillAdapter{ .store = &disk_overlay };
+        vfs.setSpillStore(spill_adapter.asVtable(), 4096);
 
         var state = sfs.ctl.DaemonState{
             .allocator = allocator,
@@ -330,11 +380,19 @@ pub fn main(init: std.process.Init) !void {
             .actor = try allocator.dupe(u8, actor),
             .hub_url = try allocator.dupe(u8, hub_url),
             .bearer_token = if (bearer_token) |t| try allocator.dupe(u8, t) else null,
+            .ctl_token = if (ctl_token) |t| try allocator.dupe(u8, t) else null,
             .backend = &backend,
             .vfs = &vfs,
-            .overlay_store = if (disk_overlay != null) &disk_overlay.? else null,
+            .overlay_store = &disk_overlay,
         };
         defer state.deinit();
+
+        var wal_adapter = WalAdapter{
+            .allocator = allocator,
+            .store = &disk_overlay,
+            .sandbox_id_ptr = &state.sandbox_id,
+        };
+        vfs.setWalHook(wal_adapter.asVtable());
 
         const hydrated = state.hydrateFromHub() catch |err| {
             const msg = std.fmt.allocPrint(allocator, "{{\"stage\":\"startup_hydrate\",\"error\":\"{s}\",\"sandboxId\":\"{s}\"}}\n", .{ @errorName(err), sandbox_id }) catch "startup hydration failed\n";
@@ -384,16 +442,19 @@ pub fn main(init: std.process.Init) !void {
             sfs.fuse.serveDevFuseFd(allocator, &vfs, fuse_fd, &mutex, OsMutex.lockOpaque, OsMutex.unlockOpaque, &shutdown_flag);
 
             shutdown_flag.store(true, .release);
+            var shutdown_failed = false;
             mutex.lock();
             if (state.flushOverlayToHub()) |_| {} else |err| {
-                const wal_saved = state.persistAllLocalWals();
-                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d}}}\n", .{ @errorName(err), wal_saved }) catch "";
+                const wal_rep = state.persistAllLocalWalsStrict();
+                if (wal_rep.failed > 0) shutdown_failed = true;
+                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
                 if (diag.len > 0) {
                     writeStderr(diag);
                     allocator.free(diag);
                 }
             }
             mutex.unlock();
+            if (shutdown_failed) std.process.exit(1);
             return;
         }
 
@@ -409,47 +470,63 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(ready_line);
         writeStdout(ready_line);
 
+        var nfs_workers: [max_nfs_workers]NfsWorkerSlot = @splat(.{});
         while (!shutdown_flag.load(.acquire)) {
+            reapFinishedNfsWorkers(&nfs_workers);
             var addr: c.sockaddr.in = undefined;
             var len: c.socklen_t = @sizeOf(c.sockaddr.in);
             const client = c.accept(nfs_bound.fd, @ptrCast(&addr), &len);
             if (client < 0) continue;
-            if (active_nfs_workers.load(.acquire) >= max_nfs_workers) {
-                _ = c.close(client);
-                continue;
+
+            var chosen: ?*NfsWorkerSlot = null;
+            for (&nfs_workers) |*slot| {
+                if (!slot.active) {
+                    chosen = slot;
+                    break;
+                }
             }
-            _ = active_nfs_workers.fetchAdd(1, .acq_rel);
-            const t = std.Thread.spawn(.{}, serveNfsConnLocked, .{NfsConnCtx{
-                .allocator = allocator,
-                .client_fd = @intCast(client),
-                .vfs = &vfs,
-                .mutex = &mutex,
-            }}) catch {
-                _ = active_nfs_workers.fetchSub(1, .release);
+            const slot = chosen orelse {
                 _ = c.close(client);
                 continue;
             };
-            t.detach();
+            slot.* = .{
+                .active = true,
+                .done = std.atomic.Value(bool).init(false),
+                .client_fd = @intCast(client),
+                .allocator = allocator,
+                .vfs = &vfs,
+                .mutex = &mutex,
+            };
+            slot.thread = std.Thread.spawn(.{}, serveNfsConnLocked, .{slot}) catch {
+                slot.active = false;
+                slot.client_fd = -1;
+                _ = c.close(client);
+                continue;
+            };
         }
 
         shutdown_flag.store(true, .release);
-        waitForNfsWorkersDrain();
+        joinAllNfsWorkers(&nfs_workers);
 
+        var shutdown_failed = false;
         mutex.lock();
         if (state.flushOverlayToHub()) |_| {} else |err| {
-            const wal_saved = state.persistAllLocalWals();
-            const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d}}}\n", .{ @errorName(err), wal_saved }) catch "";
+            const wal_rep = state.persistAllLocalWalsStrict();
+            if (wal_rep.failed > 0) shutdown_failed = true;
+            const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
             if (diag.len > 0) {
                 writeStderr(diag);
                 allocator.free(diag);
             }
         }
         mutex.unlock();
+        if (shutdown_failed) std.process.exit(1);
         return;
     }
 
     // CLI control commands talking to running `sfsd`
     var ctl_url: []const u8 = "http://127.0.0.1:7781";
+    var cli_ctl_token: ?[]const u8 = null;
     var positional: std.ArrayListUnmanaged([]const u8) = .empty;
     defer positional.deinit(allocator);
     var message: []const u8 = "commit from sfs";
@@ -459,6 +536,9 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, argv[i], "--ctl") and i + 1 < argv.len) {
             i += 1;
             ctl_url = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--ctl-token") and i + 1 < argv.len) {
+            i += 1;
+            cli_ctl_token = argv[i];
         } else if ((std.mem.eql(u8, argv[i], "-m") or std.mem.eql(u8, argv[i], "--message")) and i + 1 < argv.len) {
             i += 1;
             message = argv[i];
@@ -468,7 +548,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "stats")) {
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", "/ctl/stats", "cli", null, null, "");
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", "/ctl/stats", "cli", cli_ctl_token, null, "");
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
@@ -477,7 +557,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "flush")) {
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", "/ctl/flush", "cli", null, "application/json", "{}");
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", "/ctl/flush", "cli", cli_ctl_token, "application/json", "{}");
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
@@ -494,7 +574,7 @@ pub fn main(init: std.process.Init) !void {
         try body.appendSlice(allocator, "{\"dir\":");
         try sfs.http_client.appendJsonString(allocator, &body, dir);
         try body.append(allocator, '}');
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", path, "cli", null, "application/json", body.items);
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", path, "cli", cli_ctl_token, "application/json", body.items);
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
@@ -505,7 +585,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "status") and positional.items.len >= 1) {
         const path = try std.fmt.allocPrint(allocator, "/ctl/status/{s}", .{positional.items[0]});
         defer allocator.free(path);
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", path, "cli", null, null, "");
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", path, "cli", cli_ctl_token, null, "");
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
@@ -521,7 +601,7 @@ pub fn main(init: std.process.Init) !void {
         try body.appendSlice(allocator, "{\"message\":");
         try sfs.http_client.appendJsonString(allocator, &body, message);
         try body.append(allocator, '}');
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", path, "cli", null, "application/json", body.items);
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", path, "cli", cli_ctl_token, "application/json", body.items);
         defer allocator.free(resp.body);
         writeStdout(resp.body);
         writeStdout("\n");
@@ -532,7 +612,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "fsmonitor") and positional.items.len >= 1) {
         const path = try std.fmt.allocPrint(allocator, "/ctl/status/{s}", .{positional.items[0]});
         defer allocator.free(path);
-        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", path, "cli", null, null, "");
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", path, "cli", cli_ctl_token, null, "");
         defer allocator.free(resp.body);
         if (resp.status >= 400) {
             writeStderr(resp.body);
@@ -540,7 +620,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const DirtyItem = struct { path: []const u8 };
-        const StatusJson = struct { instanceId: u64 = 1, clock: u64 = 1, dirty: []DirtyItem = &.{} };
+        const StatusJson = struct { instanceId: u64 = 1, clock: u64 = 1, lastDeleteClock: u64 = 0, dirty: []DirtyItem = &.{} };
         const parsed = try std.json.parseFromSlice(StatusJson, allocator, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
 
@@ -552,10 +632,23 @@ pub fn main(init: std.process.Init) !void {
         const clk_str = std.fmt.bufPrint(&clk_buf, "sfs:{d}:{d}\x00", .{ parsed.value.instanceId, parsed.value.clock }) catch unreachable;
         writeStdout(clk_str);
 
-        // If caller passed an unknown or different-instance token (e.g. after daemon restart/rebind),
-        // emit "/" (Git fsmonitor v2 full-rescan signal) followed by dirty paths!
-        const token_matches_instance = if (prev_token) |pt| std.mem.startsWith(u8, pt, expected_prefix) else false;
-        if (!token_matches_instance and prev_token != null and !std.mem.eql(u8, prev_token.?, "0")) {
+        // Emit "/" (Git fsmonitor v2 full-rescan signal) if:
+        // 1) instance changed (daemon restart/rebind), OR
+        // 2) any deletion/rename occurred since the caller's token clock (so removed upper-only files are never missed!).
+        var need_full_rescan = false;
+        if (prev_token) |pt| {
+            if (!std.mem.eql(u8, pt, "0")) {
+                if (!std.mem.startsWith(u8, pt, expected_prefix)) {
+                    need_full_rescan = true;
+                } else {
+                    const prev_clock = std.fmt.parseInt(u64, pt[expected_prefix.len..], 10) catch 0;
+                    if (parsed.value.lastDeleteClock > prev_clock) {
+                        need_full_rescan = true;
+                    }
+                }
+            }
+        }
+        if (need_full_rescan) {
             writeStdout("/\x00");
         }
         for (parsed.value.dirty) |d| {

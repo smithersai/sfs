@@ -31,7 +31,9 @@ const NFS3ERR_FBIG: u32 = 27;
 const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
 const NFS3ERR_NOT_SYNC: u32 = 10002;
+const NFS3ERR_BAD_COOKIE: u32 = 10003;
 const NFS3ERR_NOTSUPP: u32 = 10004;
+const NFS3ERR_TOOSMALL: u32 = 10006;
 
 // NFSv3 file types
 const NF3REG: u32 = 1;
@@ -204,6 +206,29 @@ fn writeRpcReplyHeader(w: *XdrWriter, xid: u32, accept_stat: u32) !void {
     try w.writeU32(accept_stat); // 0 = SUCCESS
 }
 
+fn writeRpcAuthDenied(w: *XdrWriter, xid: u32) !void {
+    try w.writeU32(xid);
+    try w.writeU32(1); // REPLY
+    try w.writeU32(1); // MSG_DENIED
+    try w.writeU32(1); // AUTH_ERROR
+    try w.writeU32(2); // AUTH_REJECTEDCRED
+}
+
+/// Parse RPC credential; returns caller UID when AUTH_SYS (flavor 1), else null.
+fn readAuthCredUid(r: *XdrReader) !?u32 {
+    const flavor = try r.readU32();
+    const body = try r.readOpaque();
+    if (flavor == 1) {
+        // AUTH_SYS: stamp(u32) + machinename(opaque) + uid(u32) + gid(u32) + gids[]
+        var cr = XdrReader{ .buf = body };
+        _ = cr.readU32() catch return null;
+        _ = cr.readOpaque() catch return null;
+        const uid = cr.readU32() catch return null;
+        return uid;
+    }
+    return null;
+}
+
 /// Pure RPC dispatcher: decodes one Sun RPC call packet, executes against `vfs`,
 /// and returns the encoded Sun RPC reply body (without the 4-byte TCP record-mark).
 pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_bytes: []const u8) ![]u8 {
@@ -215,11 +240,26 @@ pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_byt
     const prog = try r.readU32();
     const vers = try r.readU32();
     const proc = try r.readU32();
-    try r.skipAuth(); // cred
+    const cred_uid = try readAuthCredUid(&r);
     try r.skipAuth(); // verf
 
     var w = XdrWriter{ .allocator = allocator };
     errdefer w.deinit();
+
+    // Enforce AUTH_SYS UID ownership when daemon requires local-user isolation (allow NULL ping proc 0 & root uid 0)
+    if (vfs.expected_uid) |exp_uid| {
+        if (proc != 0) {
+            const caller_uid = cred_uid orelse {
+                try writeRpcAuthDenied(&w, xid);
+                return w.buf.toOwnedSlice(allocator);
+            };
+            if (caller_uid != exp_uid and caller_uid != 0) {
+                try writeRpcAuthDenied(&w, xid);
+                return w.buf.toOwnedSlice(allocator);
+            }
+        }
+    }
+
     try writeRpcReplyHeader(&w, xid, 0);
 
     if (prog == PROG_MOUNT and vers == 3) {
@@ -507,6 +547,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             }
             var mode: u32 = 0o644;
             var set_size: ?u64 = null;
+            var exclusive_verf: u64 = 0;
             if (how == 0 or how == 1) {
                 // Parse full sattr3 cleanly
                 if ((try r.readU32()) == 1) mode = try r.readU32();
@@ -523,7 +564,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 }
             } else {
                 // EXCLUSIVE: 8-byte createverf3
-                _ = try r.readU64();
+                exclusive_verf = try r.readU64();
             }
             const dir_path = vfs.pathForInode(dir_ino) orelse {
                 try w.writeU32(NFS3ERR_STALE);
@@ -539,8 +580,25 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
                 return;
             }
+            if (how == 2 and exists) {
+                // RFC 1813 §3.3.8: EXCLUSIVE on existing target MUST verify matching createverf3!
+                if (!vfs.checkExclusiveCreateVerf(child_path, exclusive_verf)) {
+                    try w.writeU32(NFS3ERR_EXIST);
+                    try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                    return;
+                }
+            }
             if (!exists) {
                 vfs.createFile(child_path, mode, "") catch |err| {
+                    try w.writeU32(errToNfs3(err));
+                    try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                    return;
+                };
+                if (how == 2) {
+                    vfs.recordExclusiveCreateVerf(child_path, exclusive_verf) catch {};
+                }
+                // RFC 1813 §4.7: persist namespace creation before replying NFS3_OK
+                vfs.syncPathDurably(child_path) catch |err| {
                     try w.writeU32(errToNfs3(err));
                     try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
                     return;
@@ -553,9 +611,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                         try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
                         return;
                     };
+                    vfs.syncPathDurably(child_path) catch |err| {
+                        try w.writeU32(errToNfs3(err));
+                        try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                        return;
+                    };
                 }
             }
-            // EXCLUSIVE retry on existing file returns NFS3_OK WITHOUT truncating data!
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1); // post_op_fh3 present
@@ -582,6 +644,11 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             defer allocator.free(child_path);
 
             vfs.mkdir(child_path, mode) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+                return;
+            };
+            vfs.syncPathDurably(child_path) catch |err| {
                 try w.writeU32(errToNfs3(err));
                 try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
                 return;
@@ -627,6 +694,11 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
                 return;
             };
+            vfs.syncPathDurably(child_path) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+                return;
+            };
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1);
@@ -654,6 +726,11 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
                 return;
             };
+            vfs.syncPathDurably(dir_path) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+                return;
+            };
             try w.writeU32(NFS3_OK);
             try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
         },
@@ -673,6 +750,11 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_path = try joinChildPath(allocator, dir_path, name);
             defer allocator.free(child_path);
             vfs.rmdir(child_path) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
+                return;
+            };
+            vfs.syncPathDurably(dir_path) catch |err| {
                 try w.writeU32(errToNfs3(err));
                 try w.writeWccData(dir_ino, vfs.getattr(dir_path) catch null);
                 return;
@@ -719,6 +801,12 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writeWccData(to_ino, vfs.getattr(to_dir) catch null);
                 return;
             };
+            vfs.syncPathDurably(new_path) catch |err| {
+                try w.writeU32(errToNfs3(err));
+                try w.writeWccData(from_ino, vfs.getattr(from_dir) catch null);
+                try w.writeWccData(to_ino, vfs.getattr(to_dir) catch null);
+                return;
+            };
             try w.writeU32(NFS3_OK);
             try w.writeWccData(from_ino, vfs.getattr(from_dir) catch null);
             try w.writeWccData(to_ino, vfs.getattr(to_dir) catch null);
@@ -732,16 +820,21 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 return;
             };
             const cookie = try r.readU64();
-            _ = try r.readU64(); // cookieverf
+            const cookieverf = try r.readU64();
             const dircount = try r.readU32();
             const maxcount: usize = if (is_plus) @intCast(try r.readU32()) else @intCast(dircount);
-            const byte_budget: usize = if (maxcount >= 256) maxcount else 8192;
 
             const dir_path = vfs.pathForInode(dir_ino) orelse {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
             };
+            // RFC 1813 §3.3.16/17: validate cookieverf on non-zero continuation cookies!
+            if (cookie != 0 and cookieverf != vfs.instance_id) {
+                try w.writeU32(NFS3ERR_BAD_COOKIE);
+                try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                return;
+            }
             const entries = vfs.readdir(allocator, dir_path) catch |err| {
                 try w.writeU32(errToNfs3(err));
                 try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
@@ -763,7 +856,14 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             for (entries, 0..) |e, idx| {
                 if (idx < start_idx) continue;
                 const est_entry_bytes: usize = 32 + ((e.name.len + 3) & ~@as(usize, 3)) + (if (is_plus) @as(usize, 128) else 0);
-                if (emitted > 0 and (w.buf.items.len - start_pos) + est_entry_bytes + 16 > byte_budget) {
+                if ((w.buf.items.len - start_pos) + est_entry_bytes + 8 > maxcount) {
+                    if (emitted == 0) {
+                        // RFC 1813: maxcount too small to hold even one entry!
+                        w.buf.shrinkRetainingCapacity(start_pos);
+                        try w.writeU32(NFS3ERR_TOOSMALL);
+                        try w.writePostOpAttrClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
+                        return;
+                    }
                     reached_end = false;
                     break;
                 }
@@ -831,7 +931,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeU64(overlay_mod.max_file_size); // maxfilesize (matches Hub/overlay limit!)
             try w.writeU32(0); // time_delta.sec
             try w.writeU32(1000); // time_delta.nsec
-            try w.writeU32(0x001a); // FSF3_SYMLINK|HOMOGENEOUS|CANSETTIME (no FSF3_LINK!)
+            try w.writeU32(0x000a); // FSF3_SYMLINK|FSF3_HOMOGENEOUS (no FSF3_LINK, no FSF3_CANSETTIME!)
         },
         20 => {
             // PATHCONF — validate handle strictly
@@ -1116,4 +1216,151 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try std.testing.expectEqual(@as(u32, 10), count);
     try std.testing.expectEqual(@as(u32, 1), eof);
     try std.testing.expectEqualStrings("base-bytes", got);
+
+    // Pass 2 checks: CREATE EXCLUSIVE verifier mismatch, READDIR BAD_COOKIE & TOOSMALL, and AUTH_SYS UID guard!
+    const SyncCounter = struct {
+        count: usize = 0,
+        fn syncRepo(ctx: *anyopaque, _: []const u8, _: []const u8, _: *const overlay_mod.RepoOverlay) overlay_mod.FsError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    var sync_cnt = SyncCounter{};
+    vfs.setWalHook(.{ .ctx = &sync_cnt, .syncRepoFn = SyncCounter.syncRepo });
+
+    // CREATE EXCLUSIVE lock.pid with verifier 0x1111 -> NFS3_OK & synced durably!
+    call.buf.clearRetainingCapacity();
+    try call.writeU32(6);
+    try call.writeU32(0);
+    try call.writeU32(2);
+    try call.writeU32(PROG_NFS);
+    try call.writeU32(3);
+    try call.writeU32(8); // CREATE
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeOpaque("lock.pid");
+    try call.writeU32(2); // EXCLUSIVE
+    try call.writeU64(0x1111_2222_3333_4444);
+    {
+        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        defer alloc.free(rep);
+        var rr = XdrReader{ .buf = rep };
+        for (0..3) |_| _ = try rr.readU32();
+        try rr.skipAuth();
+        _ = try rr.readU32();
+        try std.testing.expectEqual(NFS3_OK, try rr.readU32());
+        try std.testing.expectEqual(@as(usize, 1), sync_cnt.count);
+    }
+
+    // Second contender with DIFFERENT verifier -> MUST fail with NFS3ERR_EXIST!
+    call.buf.clearRetainingCapacity();
+    try call.writeU32(7);
+    try call.writeU32(0);
+    try call.writeU32(2);
+    try call.writeU32(PROG_NFS);
+    try call.writeU32(3);
+    try call.writeU32(8); // CREATE
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeOpaque("lock.pid");
+    try call.writeU32(2); // EXCLUSIVE
+    try call.writeU64(0x9999_8888_7777_6666);
+    {
+        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        defer alloc.free(rep);
+        var rr = XdrReader{ .buf = rep };
+        for (0..3) |_| _ = try rr.readU32();
+        try rr.skipAuth();
+        _ = try rr.readU32();
+        try std.testing.expectEqual(NFS3ERR_EXIST, try rr.readU32());
+    }
+
+    // READDIR with mismatched cookieverf on cookie != 0 -> NFS3ERR_BAD_COOKIE
+    call.buf.clearRetainingCapacity();
+    try call.writeU32(8);
+    try call.writeU32(0);
+    try call.writeU32(2);
+    try call.writeU32(PROG_NFS);
+    try call.writeU32(3);
+    try call.writeU32(16); // READDIR
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeU64(1); // non-zero cookie
+    try call.writeU64(vfs.instance_id ^ 0xff); // wrong cookieverf
+    try call.writeU32(4096);
+    {
+        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        defer alloc.free(rep);
+        var rr = XdrReader{ .buf = rep };
+        for (0..3) |_| _ = try rr.readU32();
+        try rr.skipAuth();
+        _ = try rr.readU32();
+        try std.testing.expectEqual(NFS3ERR_BAD_COOKIE, try rr.readU32());
+    }
+
+    // READDIR with tiny maxcount -> NFS3ERR_TOOSMALL
+    call.buf.clearRetainingCapacity();
+    try call.writeU32(9);
+    try call.writeU32(0);
+    try call.writeU32(2);
+    try call.writeU32(PROG_NFS);
+    try call.writeU32(3);
+    try call.writeU32(16); // READDIR
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeU64(0);
+    try call.writeU64(0);
+    try call.writeU32(32); // too small even for entry 0!
+    {
+        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        defer alloc.free(rep);
+        var rr = XdrReader{ .buf = rep };
+        for (0..3) |_| _ = try rr.readU32();
+        try rr.skipAuth();
+        _ = try rr.readU32();
+        try std.testing.expectEqual(NFS3ERR_TOOSMALL, try rr.readU32());
+    }
+
+    // AUTH_SYS UID guard rejects wrong local user with MSG_DENIED
+    vfs.expected_uid = 501;
+    call.buf.clearRetainingCapacity();
+    try call.writeU32(10);
+    try call.writeU32(0);
+    try call.writeU32(2);
+    try call.writeU32(PROG_NFS);
+    try call.writeU32(3);
+    try call.writeU32(1); // GETATTR
+    // AUTH_SYS cred with wrong uid=502
+    var auth_body = XdrWriter{ .allocator = alloc };
+    defer auth_body.deinit();
+    try auth_body.writeU32(0); // stamp
+    try auth_body.writeOpaque("host");
+    try auth_body.writeU32(502); // wrong uid!
+    try auth_body.writeU32(20); // gid
+    try auth_body.writeU32(0); // aux gids
+    try call.writeU32(1); // AUTH_SYS
+    try call.writeOpaque(auth_body.buf.items);
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    {
+        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        defer alloc.free(rep);
+        var rr = XdrReader{ .buf = rep };
+        _ = try rr.readU32(); // xid
+        _ = try rr.readU32(); // REPLY
+        try std.testing.expectEqual(@as(u32, 1), try rr.readU32()); // MSG_DENIED!
+    }
 }

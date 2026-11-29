@@ -8,12 +8,12 @@
 
 | Benchmark | Result | Complexity |
 |---|---|---|
-| `SFS1` decode (1,000 files, 72.8 KB) | **191.0 µs** (median of 5) | O(total_entries) |
+| `SFS1` decode (1,000 files, 72.8 KB) | **143.0 µs** (median of 5) | O(total_entries) |
 | `SFS1` decode (10,000 files, 728.0 KB) | **1.74 ms** (median of 5) | O(total_entries) |
-| `SFS1` decode (50,000 files, 3.64 MB) | **6.08 ms** (median of 5) | O(total_entries) |
-| Mixed `getattr` on 10k-file repo (100 paths) | **56.9 ns / op** | O(1) hash lookup |
-| Metadata-only `status` (5 / 10k dirty) | **0.09 µs** | O(dirty_entries) |
-| Overlay fork (`5` dirty files, 10k base) | **1.07 µs** | O(dirty_entries + dirty_bytes) |
-| Overlay fork (`50` dirty files, 10k base) | **10.29 µs** | O(dirty_entries + dirty_bytes) |
-| Overlay fork (`200` dirty files, 10k base) | **38.87 µs** | O(dirty_entries + dirty_bytes) |
-| Checksummed `WAL2` encode + verify + replay (5 files, 480 B) | **2.51 µs** | O(dirty_entries + dirty_bytes) |
+| `SFS1` decode (50,000 files, 3.64 MB) | **9.05 ms** (median of 5) | O(total_entries) |
+| Mixed `getattr` on 10k-file repo (100 paths) | **100.4 ns / op** | O(1) hash lookup |
+| Metadata-only `status` (5 / 10k dirty) | **0.17 µs** | O(dirty_entries) |
+| Overlay fork (`5` dirty files, 10k base) | **1.82 µs** | O(dirty_entries + dirty_bytes) |
+| Overlay fork (`50` dirty files, 10k base) | **17.86 µs** | O(dirty_entries + dirty_bytes) |
+| Overlay fork (`200` dirty files, 10k base) | **75.97 µs** | O(dirty_entries + dirty_bytes) |
+| Checksummed `WAL2` encode + verify + replay (5 files, 480 B) | **4.40 µs** | O(dirty_entries + dirty_bytes) |
