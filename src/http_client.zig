@@ -207,6 +207,8 @@ fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHea
     if (status < 100 or status > 599) return error.BadResponse;
 
     var is_chunked = false;
+    var transfer_coding_seen = false;
+    var unsupported_coding = false;
     var content_length: ?usize = null;
     var h_it = std.mem.splitSequence(u8, header_part[first_line_end..], "\r\n");
     while (h_it.next()) |line| {
@@ -215,8 +217,15 @@ fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHea
         const hname = std.mem.trim(u8, line[0..colon], " \t");
         const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding")) {
-            if (std.mem.indexOf(u8, hval, "chunked") != null) {
-                is_chunked = true;
+            var codings = std.mem.splitScalar(u8, hval, ',');
+            while (codings.next()) |part| {
+                const coding = std.mem.trim(u8, part, " \t");
+                // Chunked must occur exactly once, as the final coding across
+                // the ordered list, including repeated header fields.
+                if (coding.len == 0 or is_chunked) return error.BadResponse;
+                transfer_coding_seen = true;
+                is_chunked = std.ascii.eqlIgnoreCase(coding, "chunked");
+                if (!is_chunked) unsupported_coding = true;
             }
         } else if (std.ascii.eqlIgnoreCase(hname, "content-length")) {
             const parsed_len = std.fmt.parseInt(usize, hval, 10) catch return error.BadResponse;
@@ -228,6 +237,9 @@ fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHea
         }
     }
 
+    // This client decodes chunked framing, not gzip/deflate or arbitrary
+    // transfer codings. Never return still-encoded bytes as a decoded body.
+    if (transfer_coding_seen and (!is_chunked or unsupported_coding)) return error.BadResponse;
     return .{ .status = status, .body_start = header_end + 4, .chunked = is_chunked, .content_length = content_length };
 }
 
@@ -655,4 +667,29 @@ test "close-delimited completion waits for EOF and payload scanning remains incr
     const large = try decodeHttpResponse(allocator, wire.items);
     defer allocator.free(large.body);
     try std.testing.expectEqualSlices(u8, payload, large.body);
+}
+
+test "transfer codings are whole case-insensitive tokens with supported final framing" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "chunked", "Chunked", "cHuNkEd", "\tCHUNKED \t" }) |coding| {
+        const raw = try std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nTrAnSfEr-EnCoDiNg: {s}\r\n\r\n1\r\nx\r\n0\r\nExample: split\r\n\r\n", .{coding});
+        defer allocator.free(raw);
+        var tracker = ResponseCompletion{};
+        for (0..raw.len) |len| try std.testing.expect(!try tracker.complete(raw[0..len]));
+        try std.testing.expect(try tracker.complete(raw));
+        const response = try decodeHttpResponse(allocator, raw);
+        defer allocator.free(response.body);
+        try std.testing.expectEqualStrings("x", response.body);
+    }
+    for ([_][]const u8{ "unchunked", "gzip", "identity", "gzip, Chunked", "Chunked, gzip", "chunked, CHUNKED", "", ",chunked", "chunked,", "chunked;parameter=value" }) |coding| {
+        const raw = try std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: {s}\r\n\r\n0\r\n\r\n", .{coding});
+        defer allocator.free(raw);
+        var tracker = ResponseCompletion{};
+        try std.testing.expectError(error.BadResponse, tracker.complete(raw));
+        try std.testing.expectError(error.BadResponse, decodeHttpResponse(allocator, raw));
+    }
+    const duplicate = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n";
+    var tracker = ResponseCompletion{};
+    try std.testing.expectError(error.BadResponse, tracker.complete(duplicate));
+    try std.testing.expectError(error.BadResponse, decodeHttpResponse(allocator, duplicate));
 }

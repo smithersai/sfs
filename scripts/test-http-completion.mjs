@@ -16,6 +16,10 @@ const cases = [
   { name: "split length body", header: `Content-Length: ${body.length}\r\n`, parts: [...body] },
   { name: "zero length, peer stays open", header: "Content-Length: 0\r\n", parts: [], expected: "" },
   { name: "split chunk sizes/data/extensions/trailers", header: "Transfer-Encoding: chunked\r\n", parts: [...chunked] },
+  { name: "mixed-case Chunked with split trailers, peer stays open", header: "TrAnSfEr-EnCoDiNg: ChUnKeD\r\n", parts: [...chunked] },
+  { name: "unsupported coding substring", header: "Transfer-Encoding: unchunked\r\n", parts: [], bad: true },
+  { name: "unsupported coding before final chunked", header: "Transfer-Encoding: gzip, Chunked\r\n", parts: [], bad: true },
+  { name: "nonfinal chunked", header: "Transfer-Encoding: Chunked, gzip\r\n", parts: [], bad: true },
   { name: "empty chunked body", header: "Transfer-Encoding: chunked\r\n", parts: ["0\r\n", "\r", "\n"], expected: "" },
   { name: "split headers", header: `Content-Length: ${body.length}\r\n`, parts: [body], splitHeader: true },
   { name: "close-delimited fallback", header: "", parts: [...body], end: true },
@@ -57,4 +61,4 @@ for (const fixture of cases) {
     await new Promise((resolve) => server.close(resolve))
   }
 }
-console.log("11 native CLI response-framing cases verified against real TCP peers, including split framing and peers kept open.")
+console.log(`${cases.length} native CLI response-framing cases verified against real TCP peers, including mixed-case Chunked, split trailers and peers kept open.`)
