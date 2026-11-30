@@ -168,6 +168,7 @@ pub fn httpRequest(
 
     const max_http_response_bytes: usize = 128 * 1024 * 1024 + 65536;
     var chunk: [16384]u8 = undefined;
+    var completion = ResponseCompletion{};
     while (true) {
         const n = c.read(fd, &chunk, chunk.len);
         if (n < 0) {
@@ -178,6 +179,7 @@ pub fn httpRequest(
         const got: usize = @intCast(n);
         if (resp_buf.items.len + got > max_http_response_bytes) return error.BadResponse;
         try resp_buf.appendSlice(allocator, chunk[0..got]);
+        if (try completion.complete(resp_buf.items)) break;
     }
 
     const out = try decodeHttpResponse(allocator, resp_buf.items);
@@ -185,11 +187,16 @@ pub fn httpRequest(
     return out;
 }
 
-pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpError!HttpResponse {
-    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
-    const header_part = raw[0..header_end];
-    const body_raw = raw[header_end + 4 ..];
+const ResponseHeader = struct {
+    status: u16,
+    body_start: usize,
+    chunked: bool,
+    content_length: ?usize,
+};
 
+// One header interpretation for the incremental transport and strict decoder.
+fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHeader {
+    const header_part = raw[0..header_end];
     const first_line_end = std.mem.indexOf(u8, header_part, "\r\n") orelse header_part.len;
     const status_line = header_part[0..first_line_end];
     var parts = std.mem.splitScalar(u8, status_line, ' ');
@@ -221,52 +228,112 @@ pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpErr
         }
     }
 
-    if (is_chunked) {
-        const decoded = try decodeChunked(allocator, body_raw);
-        return .{ .status = status, .body = decoded };
+    return .{ .status = status, .body_start = header_end + 4, .chunked = is_chunked, .content_length = content_length };
+}
+
+const ChunkSink = struct { allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8) };
+
+// Offsets survive response-buffer reallocations. Partial lines search only new
+// bytes plus the delimiter overlap; payload bytes are skipped, never rescanned.
+const ChunkFraming = struct {
+    state: enum { size, data, trailers, done } = .size,
+    pos: usize = 0,
+    search_from: usize = 0,
+    data_end: usize = 0,
+
+    fn advance(self: *ChunkFraming, raw: []const u8, sink: ?ChunkSink) HttpError!bool {
+        while (true) switch (self.state) {
+            .size => {
+                const crlf = std.mem.indexOfPos(u8, raw, self.search_from, "\r\n") orelse {
+                    self.search_from = @max(self.pos, raw.len -| 1);
+                    return false;
+                };
+                const size_str = std.mem.trim(u8, raw[self.pos..crlf], " \t");
+                const semi = std.mem.indexOfScalar(u8, size_str, ';') orelse size_str.len;
+                const hex_part = std.mem.trim(u8, size_str[0..semi], " \t");
+                if (hex_part.len == 0) return error.BadResponse;
+                const size = std.fmt.parseInt(usize, hex_part, 16) catch return error.BadResponse;
+                self.pos = crlf + 2;
+                self.search_from = self.pos;
+                if (size == 0) {
+                    self.state = .trailers;
+                    continue;
+                }
+                const end = @addWithOverflow(self.pos, size);
+                if (end[1] != 0 or @addWithOverflow(end[0], 2)[1] != 0) return error.BadResponse;
+                self.data_end = end[0];
+                self.state = .data;
+            },
+            .data => {
+                if (self.data_end + 2 > raw.len) return false;
+                if (raw[self.data_end] != '\r' or raw[self.data_end + 1] != '\n') return error.BadResponse;
+                if (sink) |out| try out.bytes.appendSlice(out.allocator, raw[self.pos..self.data_end]);
+                self.pos = self.data_end + 2;
+                self.search_from = self.pos;
+                self.state = .size;
+            },
+            .trailers => {
+                if (raw.len - self.pos < 2) return false;
+                if (raw[self.pos] == '\r' and raw[self.pos + 1] == '\n') {
+                    self.pos += 2;
+                } else {
+                    const end = std.mem.indexOfPos(u8, raw, self.search_from, "\r\n\r\n") orelse {
+                        self.search_from = @max(self.pos, raw.len -| 3);
+                        return false;
+                    };
+                    self.pos = end + 4;
+                }
+                self.state = .done;
+            },
+            .done => {
+                if (self.pos != raw.len) return error.BadResponse;
+                return true;
+            },
+        };
     }
-    if (content_length) |expected_len| {
-        if (body_raw.len != expected_len) return error.BadResponse;
+};
+
+const ResponseCompletion = struct {
+    header: ?ResponseHeader = null,
+    search_from: usize = 0,
+    chunks: ChunkFraming = .{},
+
+    fn complete(self: *ResponseCompletion, raw: []const u8) HttpError!bool {
+        if (self.header == null) {
+            const end = std.mem.indexOfPos(u8, raw, self.search_from, "\r\n\r\n") orelse {
+                self.search_from = raw.len -| 3;
+                return false;
+            };
+            self.header = try parseResponseHeader(raw, end);
+        }
+        const header = self.header.?;
+        if (header.chunked) return self.chunks.advance(raw[header.body_start..], null);
+        if (header.content_length) |length| {
+            const end = @addWithOverflow(header.body_start, length);
+            if (end[1] != 0 or raw.len > end[0]) return error.BadResponse;
+            return raw.len == end[0];
+        }
+        // Without explicit framing, EOF still owns the response boundary.
+        return false;
     }
-    const final_body = try allocator.dupe(u8, body_raw);
-    return .{ .status = status, .body = final_body };
+};
+
+pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpError!HttpResponse {
+    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
+    const header = try parseResponseHeader(raw, header_end);
+    const body = raw[header.body_start..];
+    if (header.chunked) return .{ .status = header.status, .body = try decodeChunked(allocator, body) };
+    if (header.content_length) |expected| {
+        if (body.len != expected) return error.BadResponse;
+    }
+    return .{ .status = header.status, .body = try allocator.dupe(u8, body) };
 }
 
 pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) HttpError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
-    var pos: usize = 0;
-    var saw_terminal = false;
-    while (pos < raw.len) {
-        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse return error.BadResponse;
-        const size_str = std.mem.trim(u8, raw[pos..crlf], " \t");
-        const semi = std.mem.indexOfScalar(u8, size_str, ';') orelse size_str.len;
-        const hex_part = std.mem.trim(u8, size_str[0..semi], " \t");
-        if (hex_part.len == 0) return error.BadResponse;
-        const sz = std.fmt.parseInt(usize, hex_part, 16) catch return error.BadResponse;
-        pos = crlf + 2;
-        if (sz == 0) {
-            // Require terminating CRLF (or trailer section ending in CRLF)
-            if (pos + 2 > raw.len) return error.BadResponse;
-            if (raw[pos] == '\r' and raw[pos + 1] == '\n') {
-                pos += 2;
-                saw_terminal = true;
-                break;
-            }
-            const trailer_end = std.mem.indexOfPos(u8, raw, pos, "\r\n\r\n") orelse return error.BadResponse;
-            pos = trailer_end + 4;
-            saw_terminal = true;
-            break;
-        }
-        const end_res = @addWithOverflow(pos, sz);
-        if (end_res[1] != 0) return error.BadResponse;
-        const after_crlf = @addWithOverflow(end_res[0], 2);
-        if (after_crlf[1] != 0 or after_crlf[0] > raw.len) return error.BadResponse;
-        if (raw[end_res[0]] != '\r' or raw[end_res[0] + 1] != '\n') return error.BadResponse;
-        try out.appendSlice(allocator, raw[pos..end_res[0]]);
-        pos = after_crlf[0];
-    }
-    if (!saw_terminal or pos != raw.len) return error.BadResponse;
+    var framing = ChunkFraming{};
+    if (!try framing.advance(raw, .{ .allocator = allocator, .bytes = &out })) return error.BadResponse;
     return out.toOwnedSlice(allocator);
 }
 
@@ -517,3 +584,75 @@ pub const HubBackend = struct {
         return manifest;
     }
 };
+
+test "incremental framed responses complete at every byte split and decode identically" {
+    const allocator = std.testing.allocator;
+    const Case = struct { raw: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", .body = "hello" },
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", .body = "" },
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n\x00\r\n0\r\n\r\n\xff", .body = "\x00\r\n0\r\n\r\n\xff" },
+        .{ .raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n\x00\r\n0\r\n\r\n\xff\r\n0\r\n\r\n", .body = "\x00\r\n0\r\n\r\n\xff" },
+        .{ .raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=x\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n", .body = "hello" },
+        .{ .raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nExample: trailer\r\nOther: value\r\n\r\n", .body = "hello" },
+    };
+    for (cases) |case| {
+        var tracker = ResponseCompletion{};
+        for (0..case.raw.len) |len| try std.testing.expect(!try tracker.complete(case.raw[0..len]));
+        try std.testing.expect(try tracker.complete(case.raw));
+        const response = try decodeHttpResponse(allocator, case.raw);
+        defer allocator.free(response.body);
+        try std.testing.expectEqualStrings(case.body, response.body);
+        for (0..case.raw.len + 1) |split| {
+            var two_reads = ResponseCompletion{};
+            try std.testing.expectEqual(split == case.raw.len, try two_reads.complete(case.raw[0..split]));
+            try std.testing.expect(try two_reads.complete(case.raw));
+        }
+    }
+}
+
+test "strict complete-buffer validation still rejects truncation and known trailing data" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello!",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\njunk",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naX\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nExample: incomplete\r\n",
+    }) |raw| try std.testing.expectError(error.BadResponse, decodeHttpResponse(allocator, raw));
+    var length_extra = ResponseCompletion{};
+    try std.testing.expectError(error.BadResponse, length_extra.complete("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nx"));
+    var chunk_extra = ResponseCompletion{};
+    try std.testing.expectError(error.BadResponse, chunk_extra.complete("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nx"));
+    for ([_][]const u8{ "", "0\r\n", "x\r\n", "ffffffffffffffffffffffffffff\r\n", "1\r\na\r\n", "0\r\n\r\nx" }) |body| {
+        try std.testing.expectError(error.BadResponse, decodeChunked(allocator, body));
+    }
+}
+
+test "close-delimited completion waits for EOF and payload scanning remains incremental" {
+    const allocator = std.testing.allocator;
+    const raw = "HTTP/1.1 200 OK\r\nExample: header\r\n\r\nhello";
+    var close = ResponseCompletion{};
+    for (0..raw.len + 1) |len| try std.testing.expect(!try close.complete(raw[0..len]));
+    const response = try decodeHttpResponse(allocator, raw);
+    defer allocator.free(response.body);
+    try std.testing.expectEqualStrings("hello", response.body);
+    var wire: std.ArrayListUnmanaged(u8) = .empty;
+    defer wire.deinit(allocator);
+    try wire.appendSlice(allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\n");
+    var tracker = ResponseCompletion{};
+    try std.testing.expect(!try tracker.complete(wire.items));
+    const payload = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'x');
+    for (0..64) |_| {
+        try wire.appendSlice(allocator, payload[0..16384]);
+        try std.testing.expect(!try tracker.complete(wire.items));
+    }
+    try wire.appendSlice(allocator, "\r\n0\r\n\r\n");
+    try std.testing.expect(try tracker.complete(wire.items));
+    const large = try decodeHttpResponse(allocator, wire.items);
+    defer allocator.free(large.body);
+    try std.testing.expectEqualSlices(u8, payload, large.body);
+}
