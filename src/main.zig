@@ -417,10 +417,17 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             const mp = mountpoint orelse "/s";
-            const fuse_fd = try sfs.fuse.openAndMountLinuxFuse(allocator, mp);
+            const mounted_fuse = try sfs.fuse.openAndMountLinuxFuseTracked(allocator, mp);
+            const fuse_fd = mounted_fuse.fd;
             var mounted = true;
             defer {
-                if (mounted) sfs.fuse.unmountLinuxFuse(allocator, mp);
+                if (mounted) sfs.fuse.unmountLinuxFuseIdentityChecked(allocator, mp, mounted_fuse.identity) catch |err| {
+                    const diagnostic = std.fmt.allocPrint(allocator, "sfs unmount failed: {s}\n", .{@errorName(err)}) catch "";
+                    if (diagnostic.len > 0) {
+                        writeStderr(diagnostic);
+                        allocator.free(diagnostic);
+                    }
+                };
                 _ = c.close(fuse_fd);
             }
 
@@ -447,7 +454,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             mutex.unlock();
-            try sfs.fuse.unmountLinuxFuseChecked(allocator, mp);
+            try sfs.fuse.unmountLinuxFuseIdentityChecked(allocator, mp, mounted_fuse.identity);
             mounted = false;
             if (shutdown_failed) return error.ShutdownFlushFailed;
             return;

@@ -50,8 +50,8 @@ uses its unique source identity to clean up only the mount it created, including
 failure after the descriptor was sent. It never blindly unmounts another source.
 
 `unmountLinuxFuse` retains its original void API and reports cleanup failures;
-`unmountLinuxFuseChecked` additionally returns errors and confirms absence from
-the kernel mount table. Mounted daemon shutdown uses the checked boundary and
+`unmountLinuxFuseChecked` additionally returns errors and confirms that the
+selected SFS instance is absent from the kernel mount table. Mounted daemon shutdown uses the checked boundary and
 returns rather than bypassing defers on a failed durable flush. An idle FUSE
 reader polls at 250 ms so shutdown is observed even when the signal runs on a
 control thread. Inherited ignored SIGCHLD is preserved in the parent; only the
@@ -76,3 +76,35 @@ blocking them fails closed before a helper executes. Linux 5.11 also covers the
 required pidfd/clone3/waitid versions. Automatic stale recovery requires both an
 exact kernel mountpoint match and filesystem type `fuse.sfs`; a foreign dead
 mount returning ENOTCONN is reported and preserved, never detached.
+
+Mount roots (tmpfs, bind mounts and provisioned volumes) are supported. The
+visible mount is selected by its kernel mount ID using an `O_PATH` descriptor
+and `statx(AT_EMPTY_PATH)`, rather than mountinfo line order or path occupancy.
+Mount identities also bind the filesystem/source hash, so a reused numeric
+mount ID is not accepted as the original SFS instance. Both direct and helper
+mounts use a unique source; the helper receipt is checked
+against that visible source. An already live SFS mount is refused, including
+when the caller is root.
+
+The additive `openAndMountLinuxFuseTracked` result contains the device FD and
+mount identity. The daemon uses `unmountLinuxFuseIdentityChecked` for shutdown
+and every cleanup retry. Direct unmount resolves a pinned mount FD, so an
+external SFS removal cannot redirect it onto the newly exposed volume. Checked
+success means that specific SFS identity is gone; an underlying mount may
+remain. A hidden SFS identity fails closed and preserves the visible foreign
+layer. Legacy path-based unmount APIs never detach a visible non-SFS mount.
+
+For mount-root native regressions, provision a tmpfs root owned by UID1000 and
+run `SFS_PROBE_MOUNT_ROOT=<path> sfs-kernel-probe`; repeat as root with
+`SFS_PROBE_ROOT=1`. Both verify the original underlying mount ID after normal
+shutdown, repeated cleanup, and external SFS unmount. Root also tests refusal
+when a different tmpfs covers SFS. Set `SFS_HELPER_FAILURE_MOUNT_ROOT=<path>`
+with `SFS_RUN_KERNEL_TESTS=1` to verify post-helper-failure cleanup preserves
+that same tmpfs root. The non-root denial probe requires an explicit helper or
+checked-unmount refusal, not an arbitrary error.
+
+`scripts/fuse-mount-root-test.sh <probe> [unit-binary] <root|nonroot>` provisions
+an isolated tmpfs mount root, runs those checks, independently verifies the
+original kernel mount ID, and cleans up only its own unchanged tmpfs. Run it
+inside a disposable Linux mount namespace with `/dev/fuse` and the packaged
+helper policy described above; it is a native integration test, not a build step.

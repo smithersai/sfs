@@ -596,7 +596,16 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
 
 /// Mount directly where kernel capabilities permit it, otherwise delegate only
 /// the mount operation to the distro fusermount3 helper. sfsd remains non-root.
+pub const LinuxFuseMount = mount_helper.Mounted;
+pub const LinuxFuseMountIdentity = mount_helper.MountIdentity;
+pub fn visibleLinuxMountIdentity(allocator: std.mem.Allocator, mountpoint: []const u8) !?LinuxFuseMountIdentity {
+    const id = try mount_helper.visibleMountId(allocator, mountpoint) orelse return null;
+    return .{ .id = id };
+}
 pub fn openAndMountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u8) !posix.fd_t {
+    return (try openAndMountLinuxFuseTracked(allocator, mountpoint)).fd;
+}
+pub fn openAndMountLinuxFuseTracked(allocator: std.mem.Allocator, mountpoint: []const u8) !LinuxFuseMount {
     if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
     if (mountpoint.len == 0 or std.mem.indexOfScalar(u8, mountpoint, 0) != null) return error.InvalidMountpoint;
     const mp_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{mountpoint}, 0);
@@ -605,6 +614,10 @@ pub fn openAndMountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u
     const canonical = try mount_helper.canonicalMountpoint(allocator, mp_z);
     defer allocator.free(canonical);
     if (try mount_helper.disconnected(allocator, canonical)) try unmountLinuxFuseChecked(allocator, canonical);
+    if (try mount_helper.mountRecord(allocator, canonical)) |record| {
+        defer allocator.free(record);
+        if (mount_helper.isSfs(record)) return error.FuseMountpointAlreadyMounted;
+    }
     var status: std.os.linux.Statx = undefined;
     if (c.statx(c.AT.FDCWD, canonical.ptr, c.AT.STATX_FORCE_SYNC, .{ .TYPE = true, .MODE = true, .SIZE = true }, &status) != 0) {
         if (posix.errno(@as(c_int, -1)) != .NOTCONN) return error.FuseMountpointUnavailable;
@@ -633,17 +646,27 @@ pub fn openAndMountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u
 
     const MS_NOSUID: u32 = 2;
     const MS_NODEV: u32 = 4;
-    const rc = std.os.linux.mount("sfsd", mp_z.ptr, "fuse.sfs", MS_NOSUID | MS_NODEV, @intFromPtr(opts_z.ptr));
+    const source = try mount_helper.sourceName(allocator);
+    defer allocator.free(source);
+    const source_z = try allocator.dupeSentinel(u8, source, 0);
+    defer allocator.free(source_z);
+    const rc = std.os.linux.mount(source_z, canonical.ptr, "fuse.sfs", MS_NOSUID | MS_NODEV, @intFromPtr(opts_z.ptr));
     if (@as(isize, @bitCast(rc)) < 0) {
         const kernel_errno = -@as(isize, @bitCast(rc));
         if (kernel_errno == @backingInt(std.os.linux.E.PERM) or kernel_errno == @backingInt(std.os.linux.E.ACCES)) {
             _ = c.close(fd);
             direct_fd_open = false;
-            return mount_helper.mount(allocator, canonical);
+            return mount_helper.mountTracked(allocator, canonical);
         }
         return error.MountFailed;
     }
-    return fd;
+    errdefer mount_helper.cleanupCreatedMount(allocator, canonical, source) catch {};
+    const record = try mount_helper.mountRecord(allocator, canonical) orelse return error.FuseMountVerificationFailed;
+    defer allocator.free(record);
+    const separator = std.mem.indexOf(u8, record, " - fuse.sfs ") orelse return error.FuseMountVerificationFailed;
+    var source_fields = std.mem.splitScalar(u8, record[separator + " - fuse.sfs ".len ..], ' ');
+    if (!std.mem.eql(u8, source_fields.next() orelse "", source)) return error.FuseMountVerificationFailed;
+    return .{ .fd = fd, .identity = try mount_helper.recordIdentity(record) };
 }
 
 /// Checked lifecycle boundary. Legacy unmount's void signature is preserved
@@ -655,14 +678,34 @@ pub fn unmountLinuxFuseChecked(allocator: std.mem.Allocator, mountpoint: []const
     const canonical = try mount_helper.canonicalMountpoint(allocator, raw);
     defer allocator.free(canonical);
     const previous = try mount_helper.mountRecord(allocator, canonical) orelse return;
-    allocator.free(previous);
-    const result = std.os.linux.umount2(canonical.ptr, 2);
-    if (@as(isize, @bitCast(result)) < 0) try mount_helper.unmountChecked(allocator, canonical);
-    if (try mount_helper.mountRecord(allocator, canonical)) |record| {
-        allocator.free(record);
-        return error.FuseUnmountFailed;
-    }
+    defer allocator.free(previous);
+    if (!mount_helper.isSfs(previous)) return;
+    return unmountLinuxFuseIdentityChecked(allocator, canonical, try mount_helper.recordIdentity(previous));
 }
+pub fn unmountLinuxFuseIdentityChecked(allocator: std.mem.Allocator, mountpoint: []const u8, identity: LinuxFuseMountIdentity) !void {
+    if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    const raw = try allocator.dupeSentinel(u8, mountpoint, 0);
+    defer allocator.free(raw);
+    const canonical = try mount_helper.canonicalMountpoint(allocator, raw);
+    defer allocator.free(canonical);
+    if (!try mount_helper.identityVisible(allocator, canonical, identity)) return;
+    // Resolve once to a pinned mount. If another actor detaches SFS between
+    // observation and umount, /proc/self/fd still names SFS, never the volume
+    // newly exposed at the original path.
+    const target = c.open(canonical, .{ .PATH = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (target < 0) return error.FuseMountIdentityUnavailable;
+    defer _ = c.close(target);
+    if (try mount_helper.fdMountId(target) != identity.id or !try mount_helper.identityVisible(allocator, canonical, identity)) {
+        _ = try mount_helper.identityVisible(allocator, canonical, identity);
+        return;
+    }
+    const pinned = try std.fmt.allocPrintSentinel(allocator, "/proc/self/fd/{d}", .{target}, 0);
+    defer allocator.free(pinned);
+    const result = std.os.linux.umount2(pinned.ptr, 2);
+    if (@as(isize, @bitCast(result)) < 0 and try mount_helper.identityPresent(allocator, identity)) try mount_helper.unmountIdentityChecked(allocator, canonical, identity);
+    if (try mount_helper.identityPresent(allocator, identity)) return error.FuseUnmountFailed;
+}
+
 pub fn unmountLinuxFuse(allocator: std.mem.Allocator, mountpoint: []const u8) void {
     if (builtin.os.tag != .linux) return;
     unmountLinuxFuseChecked(allocator, mountpoint) catch |err| {

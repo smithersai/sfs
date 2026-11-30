@@ -59,12 +59,12 @@ fn reapBounded(child: Child, budget_ms: usize, allow_auto_reaped: bool) !void {
 
 /// Read only bounded kernel mount metadata. Match field five, not a substring
 /// of another path; the kernel escapes space, tab, newline and backslash.
-pub fn mountRecord(allocator: std.mem.Allocator, mountpoint: []const u8) !?[]u8 {
+fn readMountInfo(allocator: std.mem.Allocator) ![]u8 {
     const fd = c.open("/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
     if (fd < 0) return error.FuseMountInfoUnavailable;
     defer _ = c.close(fd);
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    defer bytes.deinit(allocator);
+    errdefer bytes.deinit(allocator);
     var chunk: [8192]u8 = undefined;
     while (true) {
         const count = c.read(fd, &chunk, chunk.len);
@@ -76,6 +76,79 @@ pub fn mountRecord(allocator: std.mem.Allocator, mountpoint: []const u8) !?[]u8 
         if (bytes.items.len + @as(usize, @intCast(count)) > 1024 * 1024) return error.FuseMountInfoTooLarge;
         try bytes.appendSlice(allocator, chunk[0..@intCast(count)]);
     }
+    return bytes.toOwnedSlice(allocator);
+}
+
+pub const MountIdentity = struct { id: u64, source_hash: [32]u8 = @splat(0) };
+pub const Mounted = struct { fd: c.fd_t, identity: MountIdentity };
+
+/// O_PATH pins the visible mount without asking an idle/dead FUSE server for
+/// attributes. AT_EMPTY_PATH obtains the kernel ID of that exact mount.
+pub fn visibleMountId(allocator: std.mem.Allocator, mountpoint: []const u8) !?u64 {
+    const path = try allocator.dupeSentinel(u8, mountpoint, 0);
+    defer allocator.free(path);
+    const fd = c.open(path, .{ .PATH = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd < 0) {
+        if (posix.errno(fd) == .NOENT) return null;
+        return error.FuseMountIdentityUnavailable;
+    }
+    defer _ = c.close(fd);
+    return try fdMountId(fd);
+}
+pub fn fdMountId(fd: c.fd_t) !u64 {
+    var status: std.os.linux.Statx = undefined;
+    if (c.statx(fd, "", c.AT.EMPTY_PATH | c.AT.STATX_DONT_SYNC, .{ .MNT_ID = true }, &status) != 0 or !status.mask.MNT_ID) return error.FuseMountIdentityUnavailable;
+    return status.mnt_id;
+}
+pub fn recordIdentity(record: []const u8) !MountIdentity {
+    const end = std.mem.indexOfScalar(u8, record, ' ') orelse return error.FuseMountInfoInvalid;
+    const separator = std.mem.indexOf(u8, record, " - ") orelse return error.FuseMountInfoInvalid;
+    const tail = record[separator + 3 ..];
+    const fs_end = std.mem.indexOfScalar(u8, tail, ' ') orelse return error.FuseMountInfoInvalid;
+    const source_end = std.mem.indexOfScalarPos(u8, tail, fs_end + 1, ' ') orelse return error.FuseMountInfoInvalid;
+    var source_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tail[0..source_end], &source_hash, .{});
+    return .{ .id = std.fmt.parseInt(u64, record[0..end], 10) catch return error.FuseMountInfoInvalid, .source_hash = source_hash };
+}
+pub fn isSfs(record: []const u8) bool {
+    return std.mem.indexOf(u8, record, " - fuse.sfs ") != null;
+}
+pub fn identityPresent(allocator: std.mem.Allocator, identity: MountIdentity) !bool {
+    const bytes = try readMountInfo(allocator);
+    defer allocator.free(bytes);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 0) {
+            const candidate = try recordIdentity(line);
+            if (candidate.id == identity.id and std.mem.eql(u8, &candidate.source_hash, &identity.source_hash)) return true;
+        }
+    }
+    return false;
+}
+/// False means our mount is already gone. A different mount is never an
+/// unmount target, even when the daemon's cleanup defer runs a second time.
+pub fn identityVisible(allocator: std.mem.Allocator, mountpoint: []const u8, identity: MountIdentity) !bool {
+    const visible = try visibleMountId(allocator, mountpoint);
+    if (visible != null and visible.? == identity.id) {
+        if (try mountRecord(allocator, mountpoint)) |record| {
+            defer allocator.free(record);
+            const candidate = try recordIdentity(record);
+            if (std.mem.eql(u8, &candidate.source_hash, &identity.source_hash)) return true;
+        }
+    }
+    if (try identityPresent(allocator, identity)) return error.FuseMountIdentityHidden;
+    return false;
+}
+pub fn sourceName(allocator: std.mem.Allocator) ![]u8 {
+    var nonce: u64 = undefined;
+    const result = std.os.linux.getrandom(std.mem.asBytes(&nonce).ptr, @sizeOf(u64), 0);
+    if (result != @sizeOf(u64)) return error.FuseMountIdentityUnavailable;
+    return std.fmt.allocPrint(allocator, "sfsd-{d}-{d}-{x}", .{ c.getpid(), try monotonicMs(), nonce });
+}
+pub fn mountRecord(allocator: std.mem.Allocator, mountpoint: []const u8) !?[]u8 {
+    const visible = try visibleMountId(allocator, mountpoint) orelse return null;
+    const bytes = try readMountInfo(allocator);
+    defer allocator.free(bytes);
     var escaped: std.ArrayListUnmanaged(u8) = .empty;
     defer escaped.deinit(allocator);
     for (mountpoint) |byte| switch (byte) {
@@ -85,7 +158,7 @@ pub fn mountRecord(allocator: std.mem.Allocator, mountpoint: []const u8) !?[]u8 
         '\\' => try escaped.appendSlice(allocator, "\\134"),
         else => try escaped.append(allocator, byte),
     };
-    var lines = std.mem.splitScalar(u8, bytes.items, '\n');
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
     var answer: ?[]u8 = null;
     errdefer if (answer) |line| allocator.free(line);
     while (lines.next()) |line| {
@@ -94,7 +167,7 @@ pub fn mountRecord(allocator: std.mem.Allocator, mountpoint: []const u8) !?[]u8 
             _ = fields.next() orelse break;
         }
         const path = fields.next() orelse continue;
-        if (std.mem.eql(u8, path, escaped.items)) {
+        if (std.mem.eql(u8, path, escaped.items) and (try recordIdentity(line)).id == visible) {
             if (answer) |previous| allocator.free(previous);
             answer = try allocator.dupe(u8, line);
         }
@@ -256,15 +329,18 @@ fn receive(fd: c.fd_t, budget_ms: c_int) !c.fd_t {
 /// Mount through the fixed distro helper; no PATH search, shell, ambient
 /// credentials, allow_other, added capabilities, or custom privileged executable.
 pub fn mount(allocator: std.mem.Allocator, mountpoint: [:0]const u8) !c.fd_t {
-    return mountUsing(allocator, mountpoint, helper, deadline_ms);
+    return (try mountTracked(allocator, mountpoint)).fd;
 }
-fn mountUsing(allocator: std.mem.Allocator, mountpoint: [:0]const u8, executable: [*:0]const u8, budget: c_int) !c.fd_t {
+pub fn mountTracked(allocator: std.mem.Allocator, mountpoint: [:0]const u8) !Mounted {
+    return mountUsing(allocator, mountpoint, helper, deadline_ms, true);
+}
+fn mountUsing(allocator: std.mem.Allocator, mountpoint: [:0]const u8, executable: [*:0]const u8, budget: c_int, verify_identity: bool) !Mounted {
     if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
     if (try mountRecord(allocator, mountpoint)) |record| {
-        allocator.free(record);
-        return error.FuseMountpointAlreadyMounted;
+        defer allocator.free(record);
+        if (isSfs(record)) return error.FuseMountpointAlreadyMounted;
     }
-    const source = try std.fmt.allocPrint(allocator, "sfsd-{d}-{d}", .{ c.getpid(), try monotonicMs() });
+    const source = try sourceName(allocator);
     defer allocator.free(source);
     const options = try std.fmt.allocPrintSentinel(allocator, "rw,nosuid,nodev,default_permissions,fsname={s},subtype=sfs", .{source}, 0);
     defer allocator.free(options);
@@ -295,7 +371,15 @@ fn mountUsing(allocator: std.mem.Allocator, mountpoint: [:0]const u8, executable
         try cleanupCreatedMount(allocator, mountpoint, source);
         return err;
     };
-    return fuse_fd;
+    errdefer cleanupCreatedMount(allocator, mountpoint, source) catch {};
+    const record = try mountRecord(allocator, mountpoint) orelse return error.FuseMountVerificationFailed;
+    defer allocator.free(record);
+    if (verify_identity) {
+        const separator = std.mem.indexOf(u8, record, " - fuse.sfs ") orelse return error.FuseMountVerificationFailed;
+        var fields = std.mem.splitScalar(u8, record[separator + " - fuse.sfs ".len ..], ' ');
+        if (!std.mem.eql(u8, fields.next() orelse "", source)) return error.FuseMountVerificationFailed;
+    }
+    return .{ .fd = fuse_fd, .identity = try recordIdentity(record) };
 }
 
 /// Unmount as the caller through fusermount3's ownership checks, bounded even
@@ -303,7 +387,12 @@ fn mountUsing(allocator: std.mem.Allocator, mountpoint: [:0]const u8, executable
 pub fn unmountChecked(allocator: std.mem.Allocator, mountpoint: [:0]const u8) !void {
     if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
     const existing = try mountRecord(allocator, mountpoint) orelse return;
-    allocator.free(existing);
+    defer allocator.free(existing);
+    if (!isSfs(existing)) return;
+    return unmountIdentityChecked(allocator, mountpoint, try recordIdentity(existing));
+}
+pub fn unmountIdentityChecked(allocator: std.mem.Allocator, mountpoint: [:0]const u8, identity: MountIdentity) !void {
+    if (!try identityVisible(allocator, mountpoint, identity)) return;
     const argv = [_:null]?[*:0]const u8{ helper, "-u", "-z", "--", mountpoint.ptr };
     const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C" };
     const pid = try spawn(&argv, &env, null);
@@ -311,12 +400,9 @@ pub fn unmountChecked(allocator: std.mem.Allocator, mountpoint: [:0]const u8) !v
     // ECHILD is allowed only because the actual kernel mount table is checked
     // below. An inherited SIGCHLD=SIG_IGN cannot hide a remaining mount.
     try reapBounded(pid, deadline_ms, true);
-    if (try mountRecord(allocator, mountpoint)) |record| {
-        allocator.free(record);
-        return error.FuseUnmountFailed;
-    }
+    if (try identityPresent(allocator, identity)) return error.FuseUnmountFailed;
 }
-fn cleanupCreatedMount(allocator: std.mem.Allocator, mountpoint: [:0]const u8, source: []const u8) !void {
+pub fn cleanupCreatedMount(allocator: std.mem.Allocator, mountpoint: [:0]const u8, source: []const u8) !void {
     const record = try mountRecord(allocator, mountpoint) orelse return;
     defer allocator.free(record);
     const separator = std.mem.indexOf(u8, record, " - fuse.sfs ") orelse return;
@@ -455,9 +541,11 @@ test "post-mount helper failure removes only its proven mount" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (c.getenv("SFS_RUN_KERNEL_TESTS") == null) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const directory = try std.fmt.allocPrintSentinel(allocator, "/tmp/sfs-helper-failure-{d}", .{c.getpid()}, 0);
+    const mount_root = c.getenv("SFS_HELPER_FAILURE_MOUNT_ROOT");
+    const directory = if (mount_root) |path| try allocator.dupeSentinel(u8, std.mem.span(path), 0) else try std.fmt.allocPrintSentinel(allocator, "/tmp/sfs-helper-failure-{d}", .{c.getpid()}, 0);
     defer allocator.free(directory);
-    try std.testing.expectEqual(@as(c_int, 0), c.mkdir(directory, 0o700));
+    if (mount_root == null) try std.testing.expectEqual(@as(c_int, 0), c.mkdir(directory, 0o700));
+    const underlying = (try visibleMountId(allocator, directory)).?;
     const program = try std.fmt.allocPrintSentinel(allocator, "/tmp/sfs-helper-failure-{d}.sh", .{c.getpid()}, 0);
     defer allocator.free(program);
     defer _ = c.unlink(program);
@@ -466,9 +554,16 @@ test "post-mount helper failure removes only its proven mount" {
     const script = "#!/bin/sh\n/usr/bin/fusermount3 \"$@\"\nexit 42\n";
     try std.testing.expectEqual(@as(isize, script.len), c.write(fd, script.ptr, script.len));
     _ = c.close(fd);
-    try std.testing.expectError(error.FuseHelperRefused, mountUsing(allocator, directory, program.ptr, 2000));
-    try std.testing.expectEqual(@as(?[]u8, null), try mountRecord(allocator, directory));
-    try std.testing.expectEqual(@as(c_int, 0), c.rmdir(directory));
+    try std.testing.expectError(error.FuseHelperRefused, mountUsing(allocator, directory, program.ptr, 2000, true));
+    try std.testing.expectEqual(underlying, (try visibleMountId(allocator, directory)).?);
+    if (mount_root == null) {
+        try std.testing.expectEqual(@as(?[]u8, null), try mountRecord(allocator, directory));
+        try std.testing.expectEqual(@as(c_int, 0), c.rmdir(directory));
+    } else {
+        const record = (try mountRecord(allocator, directory)).?;
+        defer allocator.free(record);
+        try std.testing.expect(!isSfs(record));
+    }
 }
 
 test "auto-reaped child handles cannot signal a reused numeric PID" {
@@ -515,7 +610,8 @@ test "foreign disconnected mounts remain protected from automatic recovery" {
     const script = "#!/bin/sh\nexec /usr/bin/fusermount3 -o rw,nosuid,nodev,default_permissions,fsname=foreign-protected,subtype=foreign -- \"$4\"\n";
     try std.testing.expectEqual(@as(isize, script.len), c.write(script_fd, script.ptr, script.len));
     _ = c.close(script_fd);
-    const fd = try mountUsing(allocator, directory, program.ptr, 2000);
+    const foreign = try mountUsing(allocator, directory, program.ptr, 2000, false);
+    const fd = foreign.fd;
     const Root = struct {
         fn blob(_: *anyopaque, _: std.mem.Allocator, _: [32]u8) core.overlay.FsError![]u8 {
             return error.BlobUnavailable;
@@ -548,6 +644,18 @@ test "foreign disconnected mounts remain protected from automatic recovery" {
     const after = (try mountRecord(allocator, directory)).?;
     defer allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
-    try unmountChecked(allocator, directory);
+    try unmountIdentityChecked(allocator, directory, foreign.identity);
     try std.testing.expectEqual(@as(c_int, 0), c.rmdir(directory));
+}
+
+test "kernel mount identity parsing is exact and subtype scoped" {
+    try std.testing.expectEqual(@as(u64, 42), (try recordIdentity("42 1 0:3 / /mount rw - fuse.sfs sfsd-probe rw")).id);
+    try std.testing.expectError(error.FuseMountInfoInvalid, recordIdentity("missing"));
+    try std.testing.expectError(error.FuseMountInfoInvalid, recordIdentity("invalid 1 rest"));
+    try std.testing.expect(isSfs("42 1 0:3 / /mount rw - fuse.sfs sfsd-probe rw"));
+    try std.testing.expect(!isSfs("42 1 0:3 / /mount rw - tmpfs tmpfs rw"));
+    try std.testing.expect(!isSfs("42 1 0:3 / /mount rw - fuse.foreign source rw"));
+    const first = try recordIdentity("42 1 0:3 / /mount rw - fuse.sfs sfsd-first rw");
+    const reused = try recordIdentity("42 1 0:3 / /mount rw - tmpfs tmpfs rw");
+    try std.testing.expect(!std.mem.eql(u8, &first.source_hash, &reused.source_hash));
 }
