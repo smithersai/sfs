@@ -149,7 +149,8 @@ Live receipt reconciliation applies the accepted pinned manifest to the existing
 mounted repository; it preserves the inode table, open directory/file handles
 and scratch editor state. Only startup or a real sandbox rebind rebuilds the VFS.
 A lost deterministic Git-tree-mismatch rejection may unfreeze only after replay
-returns the exact `HubInvalidInputError` mismatch and a fresh trusted scoped
+returns `HubInvalidInputError` with the stable
+`code: "verified_tree_candidate_rejected"` (content or unrepresentable metadata) and a fresh trusted scoped
 sandbox read proves the original generation, base, independent fork, ref,
 principal and protocol still match. Generic denial remains ambiguous.
 A rebind target with its own unresolved persisted intent is refused before

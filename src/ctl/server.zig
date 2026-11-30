@@ -797,11 +797,11 @@ pub const DaemonState = struct {
     }
 
     fn proveRejectedCommit(self: *DaemonState, intent: CommitIntent, error_body: []const u8) !bool {
-        const ErrorBody = struct { tag: []const u8 = "", @"error": []const u8 = "" };
+        const ErrorBody = struct { tag: []const u8 = "", code: []const u8 = "" };
         const rejected = std.json.parseFromSlice(ErrorBody, self.allocator, error_body, .{ .ignore_unknown_fields = true }) catch return false;
         defer rejected.deinit();
         if (!std.mem.eql(u8, rejected.value.tag, "HubInvalidInputError") or
-            !std.mem.eql(u8, rejected.value.@"error", "Candidate manifest does not match the committed Git tree.")) return false;
+            !std.mem.eql(u8, rejected.value.code, "verified_tree_candidate_rejected")) return false;
         const Original = struct { expectedGeneration: u64, baseCommitId: []const u8, targetRef: []const u8, expectedGitTreeOid: []const u8 };
         const original = std.json.parseFromSlice(Original, self.allocator, intent.body, .{ .ignore_unknown_fields = true }) catch return false;
         defer original.deinit();
