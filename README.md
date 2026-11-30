@@ -108,3 +108,39 @@ an isolated tmpfs mount root, runs those checks, independently verifies the
 original kernel mount ID, and cleans up only its own unchanged tmpfs. Run it
 inside a disposable Linux mount namespace with `/dev/fuse` and the packaged
 helper policy described above; it is a native integration test, not a build step.
+
+### Git post-commit interoperability
+
+` sfs commit org/repo -m "subject" --expected-git-tree-oid <lowercase-40-hex> `
+requests conditional publication of the entire publishable overlay only if its
+canonical Git tree equals the supplied tree. This does not select the Git index.
+The CLI uses `/ctl/commit-verified/…`, and the daemon uses the Hub's distinct
+`/v1/repos/…/commits/verified-tree` route. An older peer rejects the operation;
+there is no fallback to unverified publication. `.git` and `.jj` remain scratch.
+
+Guarded native commits require exactly one mounted repository. For scoped Hubs,
+the daemon sends the hydrated sandbox generation as a CAS and consumes the
+accepted `sandboxGeneration` receipt. The Hub atomically advances the mount and
+removes that repository's persisted overlay. A lost response retries the same
+request; a crash hydrates the server generation rather than replaying old-base
+WAL. The daemon never fetches a newer generation and overwrites it. Generic
+standalone Hubs without this additive receipt retain the existing commit/flush
+behavior. Ordinary multi-repository commits remain available on those Hubs.
+
+Run `node scripts/test-verified-commit.mjs /path/to/sfs` for native CLI validation
+and old-peer fail-closed checks. Authoritative scoped commit/retry/flush/reopen
+coverage additionally runs in the consuming Hub's integration suite.
+
+A scoped Hub advertises `commitProtocol: "sandbox-generation-v1"` during verified
+sandbox hydration. For this protocol, commits first fsync a bounded (1 MiB),
+checksummed intent in a separate owner-only `intent-*.commit` metadata namespace.
+Its identity includes the exact Hub URL, verified principal and sandbox; it
+contains the immutable request, never a bearer credential. All repository and
+scratch mutations, control flush and rebind refuse while an outcome is unknown.
+An exact retry reconciles that request; startup must reconcile it before mount
+readiness. A definitive rejection of the initial request clears the freeze.
+A later rejection of a replay does not prove the original request failed, so
+it retains the intent and requires successful reconciliation. Accepted responses
+whose pinned manifest cannot be read remain frozen with a recovery diagnostic.
+The side-effect-free `sfs commit-capabilities` prints `verified-git-tree-v1`;
+compatibility hooks must check this before passing new flags to older CLIs.

@@ -50,6 +50,10 @@ pub const ReadFileResult = union(enum) {
 
 /// Strict POSIX file read that distinguishes `ENOENT` (truly absent) from real I/O or permission errors!
 pub fn readFilePosixStrict(allocator: std.mem.Allocator, path_z: [:0]const u8) ReadFileResult {
+    return readFilePosixBounded(allocator, path_z, std.math.maxInt(usize));
+}
+
+fn readFilePosixBounded(allocator: std.mem.Allocator, path_z: [:0]const u8, limit: usize) ReadFileResult {
     const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c.mode_t, 0));
     if (fd < 0) {
         return if (posix.errno(fd) == .NOENT) .not_found else .io_error;
@@ -65,6 +69,10 @@ pub fn readFilePosixStrict(allocator: std.mem.Allocator, path_z: [:0]const u8) R
             return .io_error;
         }
         if (n == 0) break;
+        if (@as(usize, @intCast(n)) > limit -| out.items.len) {
+            out.deinit(allocator);
+            return .io_error;
+        }
         out.appendSlice(allocator, buf[0..@intCast(n)]) catch {
             out.deinit(allocator);
             return .io_error;
@@ -445,6 +453,36 @@ pub const DiskOverlayStore = struct {
         return ok;
     }
 
+    // Dedicated metadata namespace: cannot collide with source spill or WAL names.
+    pub fn saveCommitIntent(self: *const DiskOverlayStore, hub: []const u8, actor: []const u8, sandbox: []const u8, bytes: []const u8) bool {
+        if (bytes.len > 1024 * 1024) return false;
+        const key = walKeyHex(hub, actor, sandbox, 0, "internal-commit-intent", "v1");
+        const path = std.fmt.allocPrintSentinel(self.allocator, "{s}/intent-{s}.commit", .{ self.dir, key[0..32] }, 0) catch return false;
+        defer self.allocator.free(path);
+        return writeFileAtomic(self.allocator, path, bytes);
+    }
+
+    pub fn loadCommitIntent(self: *const DiskOverlayStore, allocator: std.mem.Allocator, hub: []const u8, actor: []const u8, sandbox: []const u8) ReadFileResult {
+        const key = walKeyHex(hub, actor, sandbox, 0, "internal-commit-intent", "v1");
+        const path = std.fmt.allocPrintSentinel(allocator, "{s}/intent-{s}.commit", .{ self.dir, key[0..32] }, 0) catch return .io_error;
+        defer allocator.free(path);
+        return readFilePosixBounded(allocator, path, 1024 * 1024);
+    }
+
+    pub fn removeCommitIntent(self: *const DiskOverlayStore, hub: []const u8, actor: []const u8, sandbox: []const u8) bool {
+        const key = walKeyHex(hub, actor, sandbox, 0, "internal-commit-intent", "v1");
+        const path = std.fmt.allocPrintSentinel(self.allocator, "{s}/intent-{s}.commit", .{ self.dir, key[0..32] }, 0) catch return false;
+        defer self.allocator.free(path);
+        const rc = c.unlink(path.ptr);
+        if (rc != 0 and posix.errno(rc) != .NOENT) return false;
+        const directory = std.fmt.allocPrintSentinel(self.allocator, "{s}", .{self.dir}, 0) catch return false;
+        defer self.allocator.free(directory);
+        const fd = c.open(directory.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (fd < 0) return false;
+        defer _ = c.close(fd);
+        return fsync(fd) == 0;
+    }
+
     pub fn saveWalScoped(
         self: *const DiskOverlayStore,
         hub_url: []const u8,
@@ -573,4 +611,33 @@ test "DiskOverlayStore.walKeyHex is collision-free across hub, actor, sandbox, g
     try std.testing.expect(!std.mem.eql(u8, &k1, &k5));
     try std.testing.expect(!std.mem.eql(u8, &k1, &k6));
     try std.testing.expect(!std.mem.eql(u8, &k1, &k7));
+}
+
+test "commit intent is bounded, identity scoped, durable and separate from WAL" {
+    const alloc = std.testing.allocator;
+    var tmp: [160]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&tmp, "/tmp/sfs-intent-{d}", .{c.getpid()});
+    var store = DiskOverlayStore.init(alloc, dir);
+    try std.testing.expect(store.saveCommitIntent("hub", "actor", "sandbox", "intent"));
+    try std.testing.expect(store.saveWalScoped("hub", "actor", "sandbox", 0, "internal-commit-intent", "v1", "ordinary WAL"));
+    for ([_][3][]const u8{ .{ "other-hub", "actor", "sandbox" }, .{ "hub", "other-actor", "sandbox" }, .{ "hub", "actor", "other-sandbox" } }) |scope| {
+        try std.testing.expect(store.loadCommitIntent(alloc, scope[0], scope[1], scope[2]) == .not_found);
+    }
+    const loaded = store.loadCommitIntent(alloc, "hub", "actor", "sandbox");
+    try std.testing.expect(loaded == .ok);
+    defer alloc.free(loaded.ok);
+    try std.testing.expectEqualStrings("intent", loaded.ok);
+    const huge = try alloc.alloc(u8, 1024 * 1024 + 1);
+    defer alloc.free(huge);
+    try std.testing.expect(!store.saveCommitIntent("hub", "actor", "sandbox", huge));
+    try std.testing.expect(store.removeCommitIntent("hub", "actor", "sandbox"));
+    try std.testing.expect(store.loadCommitIntent(alloc, "hub", "actor", "sandbox") == .not_found);
+    const wal = store.loadWalScopedStrict(alloc, "hub", "actor", "sandbox", 0, "internal-commit-intent", "v1");
+    try std.testing.expect(wal == .ok);
+    defer alloc.free(wal.ok);
+    try std.testing.expectEqualStrings("ordinary WAL", wal.ok);
+    try std.testing.expect(store.removeWalScopedStrict("hub", "actor", "sandbox", 0, "internal-commit-intent", "v1"));
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}", .{dir}, 0);
+    defer alloc.free(path);
+    _ = c.rmdir(path);
 }

@@ -358,3 +358,29 @@ test "Pass 2 fixes: RENAME_EXCHANGE file<->symlink, mode 0000, WAL2 atomic repla
     try std.testing.expect(vfs.pathForInode(1) != null);
     try std.testing.expect(vfs.instance_id != prev_inst);
 }
+
+test "ambiguous publication freezes all user mutations including scratch until reconciliation" {
+    const alloc = std.testing.allocator;
+    var blobs = StaticBlobs{ .allocator = alloc, .data = "" };
+    var overlay = overlay_mod.RepoOverlay.init(alloc, manifest_mod.Manifest.initEmpty(alloc), true, blobs.source());
+    defer overlay.deinit();
+    try overlay.createFile("file", 0o644, "before");
+    try overlay.mkdir("dir", 0o755);
+    try overlay.mkdir(".git", 0o755);
+    overlay.publication_frozen = true;
+    try std.testing.expectError(error.AccessDenied, overlay.createFile("later", 0o644, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.createFile(".git/later", 0o644, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.writeAt("file", 0, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.truncate("file", 0));
+    try std.testing.expectError(error.AccessDenied, overlay.chmod("file", 0o755));
+    try std.testing.expectError(error.AccessDenied, overlay.mkdir("later", 0o755));
+    try std.testing.expectError(error.AccessDenied, overlay.symlink("later", "file"));
+    try std.testing.expectError(error.AccessDenied, overlay.unlink("file"));
+    try std.testing.expectError(error.AccessDenied, overlay.rmdir("dir"));
+    try std.testing.expectError(error.AccessDenied, overlay.rename("file", "later"));
+    const retained = try overlay.readFile(alloc, "file");
+    defer alloc.free(retained);
+    try std.testing.expectEqualStrings("before", retained);
+    overlay.publication_frozen = false;
+    _ = try overlay.writeAt("file", 0, "after!");
+}

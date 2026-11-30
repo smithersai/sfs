@@ -150,6 +150,7 @@ pub const RepoOverlay = struct {
     allocator: std.mem.Allocator,
     base: Manifest,
     writable: bool,
+    publication_frozen: bool = false,
     blob_source: BlobSource,
     spill_store: ?SpillStore = null,
     /// Spill files larger than this threshold to real local files when `spill_store != null`.
@@ -540,6 +541,7 @@ pub const RepoOverlay = struct {
     }
 
     fn requireWritable(self: *const RepoOverlay, path: []const u8) FsError!void {
+        if (self.publication_frozen) return error.AccessDenied;
         // Scratch paths (`.git`, `.jj`, `node_modules`) are allowed on local scratch even on read-only base,
         // while tracked repo paths enforce the repo's ACL (`writable`).
         if (!self.writable and !isScratchPath(path)) return error.AccessDenied;

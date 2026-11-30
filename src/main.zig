@@ -532,6 +532,7 @@ pub fn main(init: std.process.Init) !void {
     var positional: std.ArrayListUnmanaged([]const u8) = .empty;
     defer positional.deinit(allocator);
     var message: []const u8 = "commit from sfs";
+    var expected_git_tree: ?[]const u8 = null;
 
     var i: usize = 2;
     while (i < argv.len) : (i += 1) {
@@ -541,12 +542,24 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, argv[i], "--ctl-token") and i + 1 < argv.len) {
             i += 1;
             cli_ctl_token = argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--expected-git-tree-oid")) {
+            if (!std.mem.eql(u8, cmd, "commit") or i + 1 >= argv.len or !sfs.ctl.validGitTreeOid(argv[i + 1])) {
+                writeStderr("expected Git tree must be a lowercase 40-hex OID on commit\n");
+                std.process.exit(2);
+            }
+            i += 1;
+            expected_git_tree = argv[i];
         } else if ((std.mem.eql(u8, argv[i], "-m") or std.mem.eql(u8, argv[i], "--message")) and i + 1 < argv.len) {
             i += 1;
             message = argv[i];
         } else {
             try positional.append(allocator, argv[i]);
         }
+    }
+
+    if (std.mem.eql(u8, cmd, "commit-capabilities")) {
+        writeStdout("verified-git-tree-v1\n");
+        return;
     }
 
     if (std.mem.eql(u8, cmd, "stats")) {
@@ -596,12 +609,16 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "commit") and positional.items.len >= 1) {
-        const path = try std.fmt.allocPrint(allocator, "/ctl/commit/{s}", .{positional.items[0]});
+        const path = try std.fmt.allocPrint(allocator, "/ctl/{s}/{s}", .{ if (expected_git_tree != null) "commit-verified" else "commit", positional.items[0] });
         defer allocator.free(path);
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(allocator);
         try body.appendSlice(allocator, "{\"message\":");
         try sfs.http_client.appendJsonString(allocator, &body, message);
+        if (expected_git_tree) |oid| {
+            try body.appendSlice(allocator, ",\"expectedGitTreeOid\":");
+            try sfs.http_client.appendJsonString(allocator, &body, oid);
+        }
         try body.append(allocator, '}');
         const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "POST", path, "cli", cli_ctl_token, "application/json", body.items);
         defer allocator.free(resp.body);
