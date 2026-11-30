@@ -90,6 +90,21 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(full_tests).step);
 
+    const kernel_probe = b.addExecutable(.{
+        .name = "sfs-kernel-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/fuse-helper-probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "sfs", .module = sfs_mod }, .{ .name = "sfs_core", .module = core_mod } },
+        }),
+    });
+    const probe_build = b.step("kernel-probe", "Build the real nonroot Linux kernel lifecycle probe");
+    probe_build.dependOn(&b.addInstallArtifact(kernel_probe, .{}).step);
+    const probe_run = b.step("test-kernel", "Run real Linux FUSE lifecycle checks (requires UID1000 and distro fuse3)");
+    probe_run.dependOn(&b.addRunArtifact(kernel_probe).step);
+
     // Multi-seed state-machine + wire-protocol fuzzer (`zig build fuzz`)
     const fuzz_exe = b.addExecutable(.{
         .name = "sfs-fuzz",
