@@ -72,6 +72,7 @@ pub const DaemonState = struct {
     overlay_store: ?*disk_store.DiskOverlayStore = null,
     hydrated_ok: bool = false,
     scoped_commit_protocol: bool = false,
+    scoped_fork_base: ?[]u8 = null,
     pending_commit: ?[]u8 = null,
     reconciling_commit: bool = false,
     sandbox_generation: u64 = 0,
@@ -82,6 +83,7 @@ pub const DaemonState = struct {
 
     pub fn deinit(self: *DaemonState) void {
         if (self.pending_commit) |bytes| self.allocator.free(bytes);
+        if (self.scoped_fork_base) |base| self.allocator.free(base);
         self.allocator.free(self.sandbox_id);
         self.allocator.free(self.actor);
         if (self.verified_principal) |p| self.allocator.free(p);
@@ -441,6 +443,7 @@ pub const DaemonState = struct {
             ref: []const u8,
             baseCommitId: []const u8,
             writable: bool = false,
+            forkBaseCommitId: ?[]const u8 = null,
         };
         const OverlayJson = struct {
             repoId: []const u8,
@@ -468,6 +471,18 @@ pub const DaemonState = struct {
         else
             self.actor;
 
+        // A rebind must never expose a target whose durable publication is unresolved.
+        // Keep the current sandbox untouched and available; it is a different identity.
+        if (!std.mem.eql(u8, target_sandbox_id, self.sandbox_id)) {
+            if (self.overlay_store) |store| switch (store.loadCommitIntent(self.allocator, self.hub_url, effective_principal, target_sandbox_id)) {
+                .not_found => {},
+                .io_error => return error.IoFailed,
+                .ok => |bytes| {
+                    self.allocator.free(bytes);
+                    return error.PendingTargetCommit;
+                },
+            };
+        }
         if (!self.reconciling_commit and std.mem.eql(u8, target_sandbox_id, self.sandbox_id)) {
             if (self.pending_commit == null) {
                 if (self.overlay_store) |store| switch (store.loadCommitIntent(self.allocator, self.hub_url, effective_principal, target_sandbox_id)) {
@@ -478,7 +493,10 @@ pub const DaemonState = struct {
             }
             if (self.pending_commit != null) {
                 try self.setVerifiedPrincipal(effective_principal);
-                const receipt = try self.reconcileCommitIntent();
+                const receipt = self.reconcileCommitIntent() catch |err| {
+                    if (err == error.CommitRejected) return self.hydrateSandboxAtomic(target_sandbox_id, false);
+                    return err;
+                };
                 self.allocator.free(receipt);
                 return self.hydrateSandboxAtomic(target_sandbox_id, false);
             }
@@ -692,6 +710,10 @@ pub const DaemonState = struct {
         self.vfs.clearInodesExceptRoot();
 
         self.hydrated_ok = true;
+        const fork_base = if (parsed.value.mounts.len == 1) parsed.value.mounts[0].forkBaseCommitId else null;
+        const fork_copy = if (fork_base) |base| try self.allocator.dupe(u8, base) else null;
+        if (self.scoped_fork_base) |old| self.allocator.free(old);
+        self.scoped_fork_base = fork_copy;
         self.scoped_commit_protocol = std.mem.eql(u8, parsed.value.commitProtocol, "sandbox-generation-v1");
         self.sandbox_generation = parsed.value.generation;
         return applied_count;
@@ -742,6 +764,8 @@ pub const DaemonState = struct {
         defer payload.deinit(self.allocator);
         try payload.appendSlice(self.allocator, "{\"path\":");
         try http_client.appendJsonString(self.allocator, &payload, path);
+        try payload.appendSlice(self.allocator, ",\"forkBaseCommitId\":");
+        try http_client.appendJsonString(self.allocator, &payload, self.scoped_fork_base orelse return error.InvalidResponse);
         try payload.appendSlice(self.allocator, ",\"body\":");
         try http_client.appendJsonString(self.allocator, &payload, body);
         try payload.append(self.allocator, '}');
@@ -757,7 +781,7 @@ pub const DaemonState = struct {
         self.freezePublication(true);
     }
 
-    const CommitIntent = struct { path: []const u8, body: []const u8 };
+    const CommitIntent = struct { path: []const u8, body: []const u8, forkBaseCommitId: ?[]const u8 = null };
 
     fn parseCommitIntent(self: *DaemonState) !std.json.Parsed(CommitIntent) {
         const bytes = self.pending_commit orelse return error.InvalidCommitIntent;
@@ -772,18 +796,66 @@ pub const DaemonState = struct {
         return parsed;
     }
 
+    fn proveRejectedCommit(self: *DaemonState, intent: CommitIntent, error_body: []const u8) !bool {
+        const ErrorBody = struct { tag: []const u8 = "", @"error": []const u8 = "" };
+        const rejected = std.json.parseFromSlice(ErrorBody, self.allocator, error_body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer rejected.deinit();
+        if (!std.mem.eql(u8, rejected.value.tag, "HubInvalidInputError") or
+            !std.mem.eql(u8, rejected.value.@"error", "Candidate manifest does not match the committed Git tree.")) return false;
+        const Original = struct { expectedGeneration: u64, baseCommitId: []const u8, targetRef: []const u8, expectedGitTreeOid: []const u8 };
+        const original = std.json.parseFromSlice(Original, self.allocator, intent.body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer original.deinit();
+        const fork_base = intent.forkBaseCommitId orelse return false;
+        if (!validGitTreeOid(original.value.expectedGitTreeOid)) return false;
+        const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id});
+        defer self.allocator.free(path);
+        const response = http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "") catch return false;
+        defer self.allocator.free(response.body);
+        if (response.status != 200) return false;
+        const Mount = struct { repoId: []const u8, ref: []const u8, baseCommitId: []const u8, forkBaseCommitId: ?[]const u8 = null, writable: bool = false };
+        const Sandbox = struct { callerActor: []const u8, commitProtocol: []const u8, generation: u64, mounts: []Mount };
+        const sandbox = std.json.parseFromSlice(Sandbox, self.allocator, response.body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer sandbox.deinit();
+        const principal = self.walPrincipal() orelse return false;
+        if (!std.mem.eql(u8, sandbox.value.callerActor, principal) or
+            !std.mem.eql(u8, sandbox.value.commitProtocol, "sandbox-generation-v1") or
+            sandbox.value.generation != original.value.expectedGeneration or sandbox.value.mounts.len != 1) return false;
+        const mount = sandbox.value.mounts[0];
+        const expected_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits/verified-tree", .{mount.repoId});
+        defer self.allocator.free(expected_path);
+        // Both the mismatch and all authority/base checks describe this exact,
+        // immutable request. Any delayed identical request necessarily rejects.
+        return mount.writable and std.mem.eql(u8, expected_path, intent.path) and
+            std.mem.eql(u8, mount.ref, original.value.targetRef) and
+            std.mem.eql(u8, mount.baseCommitId, original.value.baseCommitId) and
+            std.mem.eql(u8, mount.forkBaseCommitId orelse return false, fork_base);
+    }
+
     fn reconcileCommitIntent(self: *DaemonState) anyerror![]u8 {
         const parsed = try self.parseCommitIntent();
         defer parsed.deinit();
         self.freezePublication(true);
         const response = http_client.httpRequest(self.allocator, self.hub_url, "POST", parsed.value.path, self.actor, self.bearer_token, "application/json", parsed.value.body) catch return error.CommitOutcomeUnknown;
         errdefer self.allocator.free(response.body);
+        if (response.status == 400 and try self.proveRejectedCommit(parsed.value, response.body)) {
+            try self.clearCommitIntent();
+            return error.CommitRejected;
+        }
         // A rejection of a replay (for example an expired credential) does not
         // prove that the original request was rejected. Retain intent and freeze.
         if (response.status != 200 and response.status != 201) return error.CommitOutcomeUnknown;
         const Receipt = struct { commitId: []const u8, sandboxGeneration: u64 };
         const receipt = std.json.parseFromSlice(Receipt, self.allocator, response.body, .{ .ignore_unknown_fields = true }) catch return error.CommitAcceptedRecoveryRequired;
         defer receipt.deinit();
+        if (self.hydrated_ok) {
+            var iterator = self.vfs.repos.valueIterator();
+            while (iterator.next()) |mounted| {
+                const path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits{s}", .{ mounted.*.repo_id, if (std.mem.endsWith(u8, parsed.value.path, "/verified-tree")) "/verified-tree" else "" });
+                defer self.allocator.free(path);
+                if (std.mem.eql(u8, path, parsed.value.path)) return self.applyCommitReceipt(mounted.*, response.body);
+            }
+            return error.CommitAcceptedRecoveryRequired;
+        }
         self.reconciling_commit = true;
         defer self.reconciling_commit = false;
         _ = self.hydrateSandboxAtomic(self.sandbox_id, false) catch return error.CommitAcceptedRecoveryRequired;
@@ -877,12 +949,23 @@ pub const DaemonState = struct {
         if (resp.status >= 400 and resp.status < 500 and resp.status != 408) return error.CommitRejected;
         if (resp.status != 200 and resp.status != 201) return if (self.pending_commit != null) error.CommitOutcomeUnknown else error.HttpError;
 
+        return self.applyCommitReceipt(mounted, resp.body);
+    }
+
+    // Preserve the current MountedRepo, inode table, CWDs and scratch editors.
+    // Only a real sandbox rebind replaces the VFS identity.
+    fn applyCommitReceipt(self: *DaemonState, mounted: *vfs_mod.MountedRepo, response_body: []u8) anyerror![]u8 {
         // Parse the EXACT returned commitId and fetch its pinned manifest (never mutable ref!)
         const CommitRespJson = struct { commitId: []const u8, sandboxGeneration: ?u64 = null };
-        const parsed = std.json.parseFromSlice(CommitRespJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true }) catch return if (self.pending_commit != null) error.CommitAcceptedRecoveryRequired else error.InvalidResponse;
+        const parsed = std.json.parseFromSlice(CommitRespJson, self.allocator, response_body, .{ .ignore_unknown_fields = true }) catch return if (self.pending_commit != null) error.CommitAcceptedRecoveryRequired else error.InvalidResponse;
         defer parsed.deinit();
 
         if (parsed.value.sandboxGeneration) |generation| {
+            if (generation == self.sandbox_generation and std.mem.eql(u8, mounted.base_commit_id, parsed.value.commitId)) {
+                if (self.overlay_store != null and !self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
+                try self.clearCommitIntent();
+                return response_body;
+            }
             if (self.sandbox_generation == std.math.maxInt(u64) or generation != self.sandbox_generation + 1) return error.CommitAcceptedRecoveryRequired;
         }
         var loaded = self.backend.loadRepoAtCommit(self.allocator, mounted.org, mounted.name, mounted.ref_name, parsed.value.commitId) catch |err| {
@@ -897,6 +980,7 @@ pub const DaemonState = struct {
         };
         try mounted.overlay.advanceBase(loaded.manifest, true);
         base_transferred = true;
+        mounted.overlay.setWritable(loaded.writable);
         if (self.overlay_store) |store| {
             if (self.walPrincipal()) |principal| {
                 store.removeWalScoped(
@@ -933,7 +1017,7 @@ pub const DaemonState = struct {
             // server's new generation and cannot replay old-generation WAL.
             if (self.overlay_store != null and !self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
             try self.clearCommitIntent();
-            return resp.body;
+            return response_body;
         }
         if (self.scoped_commit_protocol) return error.CommitAcceptedRecoveryRequired;
         // Flush updated sandbox mount baseCommitId to Hub; if Hub flush fails, durably persist BOTH
@@ -941,7 +1025,7 @@ pub const DaemonState = struct {
         _ = self.flushOverlayToHub() catch {
             if (!self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
         };
-        return resp.body;
+        return response_body;
     }
 
     pub fn prefetchRepoDir(self: *DaemonState, repo_id: []const u8, dir_path: []const u8) !usize {

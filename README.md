@@ -144,3 +144,14 @@ it retains the intent and requires successful reconciliation. Accepted responses
 whose pinned manifest cannot be read remain frozen with a recovery diagnostic.
 The side-effect-free `sfs commit-capabilities` prints `verified-git-tree-v1`;
 compatibility hooks must check this before passing new flags to older CLIs.
+
+Live receipt reconciliation applies the accepted pinned manifest to the existing
+mounted repository; it preserves the inode table, open directory/file handles
+and scratch editor state. Only startup or a real sandbox rebind rebuilds the VFS.
+A lost deterministic Git-tree-mismatch rejection may unfreeze only after replay
+returns the exact `HubInvalidInputError` mismatch and a fresh trusted scoped
+sandbox read proves the original generation, base, independent fork, ref,
+principal and protocol still match. Generic denial remains ambiguous.
+A rebind target with its own unresolved persisted intent is refused before
+exposure, leaving the current sandbox usable; starting that target directly
+performs its required startup reconciliation.
