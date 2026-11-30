@@ -65,6 +65,7 @@ pub const WalSyncHook = struct {
 };
 
 pub const Vfs = struct {
+    publication_frozen: bool = false,
     allocator: std.mem.Allocator,
     blob_source: BlobSource,
     loader: RepoLoader,
@@ -186,6 +187,7 @@ pub const Vfs = struct {
     }
 
     pub fn isPathWritable(self: *Vfs, vpath: []const u8) bool {
+        if (self.publication_frozen) return false;
         const res = self.resolve(vpath, false) catch return false;
         return switch (res) {
             .repo_path => |rp| rp.mounted.overlay.writable or overlay_mod.isScratchPath(rp.rel),
@@ -295,6 +297,7 @@ pub const Vfs = struct {
             return existing;
         }
         errdefer self.allocator.free(key);
+        if (self.publication_frozen) return error.AccessDenied;
         var loaded = try self.loader.loadRepo(self.allocator, org, repo);
         errdefer {
             loaded.manifest.deinit();
@@ -324,6 +327,7 @@ pub const Vfs = struct {
 
     pub fn ensureStoreMounted(self: *Vfs, manager: []const u8) FsError!*MountedStore {
         if (self.stores.get(manager)) |existing| return existing;
+        if (self.publication_frozen) return error.AccessDenied;
         if (!std.mem.eql(u8, manager, "pnpm") and !std.mem.eql(u8, manager, "bun")) return error.NotFound;
         const manifest = try self.loader.loadStore(self.allocator, manager);
         const st = try self.allocator.create(MountedStore);

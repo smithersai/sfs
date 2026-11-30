@@ -384,3 +384,17 @@ test "ambiguous publication freezes all user mutations including scratch until r
     overlay.publication_frozen = false;
     _ = try overlay.writeAt("file", 0, "after!");
 }
+
+test "publication freeze refuses lazy repository and package mounts before loader effects" {
+    const alloc = std.testing.allocator;
+    var vfs: vfs_mod.Vfs = undefined;
+    vfs.allocator = alloc;
+    vfs.repos = .{};
+    vfs.stores = .{};
+    vfs.publication_frozen = true;
+    // Loader is deliberately absent: the global gate must precede any I/O.
+    try std.testing.expectError(error.AccessDenied, vfs.ensureRepoMounted("other", "repo"));
+    try std.testing.expectError(error.AccessDenied, vfs.ensureStoreMounted("pnpm"));
+    try std.testing.expectEqual(@as(usize, 0), vfs.repos.count());
+    try std.testing.expectEqual(@as(usize, 0), vfs.stores.count());
+}

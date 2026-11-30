@@ -156,3 +156,16 @@ principal and protocol still match. Generic denial remains ambiguous.
 A rebind target with its own unresolved persisted intent is refused before
 exposure, leaving the current sandbox usable; starting that target directly
 performs its required startup reconciliation.
+
+A scoped commit refuses with `FlushOutcomeUnknown` while a prior overlay flush
+has an unresolved next-generation mirror. Resolve that flush before committing;
+otherwise its old-base checkpoint could collide with the accepted receipt's
+generation. The scoped freeze starts before exporting the candidate snapshot.
+All native control and FUSE/NFS operations also share the same host mutex.
+The VFS rejects new lazy repository/package mounts while frozen, retaining
+existing read handles. If saving an intent fails after rename, only confirmed
+unlink plus parent-directory fsync permits writes again; uncertain cleanup
+retains the in-memory intent and freeze. `CommitIntentTooLarge` maps to HTTP413.
+New generation fields are sent only to negotiated scoped Hubs; ordinary legacy
+Hub commit requests retain their original schema. Control errors carry stable
+reason codes for hooks; CLI failure exit status remains 1.

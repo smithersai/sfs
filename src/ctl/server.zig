@@ -742,6 +742,7 @@ pub const DaemonState = struct {
     }
 
     fn freezePublication(self: *DaemonState, frozen: bool) void {
+        self.vfs.publication_frozen = frozen;
         var iterator = self.vfs.repos.valueIterator();
         while (iterator.next()) |mounted| mounted.*.overlay.publication_frozen = frozen;
     }
@@ -771,14 +772,25 @@ pub const DaemonState = struct {
         try payload.append(self.allocator, '}');
         if (payload.items.len > 1024 * 1024 - 32) return error.CommitIntentTooLarge;
         const bytes = try self.allocator.alloc(u8, 32 + payload.items.len);
-        errdefer self.allocator.free(bytes);
+        var transferred = false;
+        errdefer if (!transferred) self.allocator.free(bytes);
         std.crypto.hash.sha2.Sha256.hash(payload.items, bytes[0..32], .{});
         @memcpy(bytes[32..], payload.items);
         const report = self.persistAllLocalWalsStrict();
         if (report.failed != 0) return error.IoFailed;
-        if (!store.saveCommitIntent(self.hub_url, principal, self.sandbox_id, bytes)) return error.IoFailed;
         self.pending_commit = bytes;
+        transferred = true;
         self.freezePublication(true);
+        if (!store.saveCommitIntent(self.hub_url, principal, self.sandbox_id, bytes)) {
+            return self.failedIntentSave();
+        }
+    }
+
+    fn failedIntentSave(self: *DaemonState) !void {
+        // Atomic rename may have landed even when directory fsync failed. Only
+        // confirmed unlink+directory fsync permits new writes after this error.
+        self.clearCommitIntent() catch return error.CommitOutcomeUnknown;
+        return error.IoFailed;
     }
 
     const CommitIntent = struct { path: []const u8, body: []const u8, forkBaseCommitId: ?[]const u8 = null };
@@ -884,7 +896,12 @@ pub const DaemonState = struct {
                 (if (expected_git_tree) |oid| !std.mem.eql(u8, oid, original.value.expectedGitTreeOid.?) else false)) return error.CommitPendingDifferentRequest;
             return self.reconcileCommitIntent();
         }
+        if (self.scoped_commit_protocol and self.ambiguous_next_generation != 0) return error.FlushOutcomeUnknown;
         if ((expected_git_tree != null or self.scoped_commit_protocol) and self.vfs.repos.count() != 1) return error.MultipleMountedRepos;
+        // The host already serializes ctl and FUSE/NFS with one OsMutex. Freeze
+        // before the snapshot as an explicit invariant, including failure paths.
+        if (self.scoped_commit_protocol) self.freezePublication(true);
+        errdefer if (self.scoped_commit_protocol and self.pending_commit == null) self.freezePublication(false);
         const mounted = self.vfs.repos.get(repo_id) orelse return error.NotFound;
         const dirty = try mounted.overlay.exportDirtyDelta(self.allocator);
         defer overlay_mod.RepoOverlay.freeDirtyDelta(self.allocator, dirty);
@@ -893,7 +910,7 @@ pub const DaemonState = struct {
         defer body.deinit(self.allocator);
 
         try body.appendSlice(self.allocator, "{");
-        if (self.sandbox_generation > 0) {
+        if (self.scoped_commit_protocol and self.sandbox_generation > 0) {
             const generation_field = try std.fmt.allocPrint(self.allocator, "\"expectedGeneration\":{d},", .{self.sandbox_generation});
             defer self.allocator.free(generation_field);
             try body.appendSlice(self.allocator, generation_field);
@@ -1337,7 +1354,8 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
                 error.Conflict => 409,
                 error.MultipleMountedRepos, error.CommitPendingDifferentRequest => 409,
                 error.CommitRejected => 400,
-                error.CommitOutcomeUnknown, error.CommitAcceptedRecoveryRequired => 503,
+                error.CommitOutcomeUnknown, error.CommitAcceptedRecoveryRequired, error.FlushOutcomeUnknown => 503,
+                error.CommitIntentTooLarge => 413,
                 else => 500,
             };
             const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"commit_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
@@ -1421,4 +1439,51 @@ test "commit intent rejects corrupt metadata before any transport" {
     @memset(bytes, 0);
     state.pending_commit = bytes;
     try std.testing.expectError(error.InvalidCommitIntent, state.parseCommitIntent());
+}
+
+test "post-rename intent save failure permits writes only after confirmed removal" {
+    const alloc = std.testing.allocator;
+    const directory = try std.fmt.allocPrint(alloc, "/tmp/sfs-intent-cleanup-{d}", .{std.c.getpid()});
+    defer alloc.free(directory);
+    var store = disk_store.DiskOverlayStore.init(alloc, directory);
+    var vfs: vfs_mod.Vfs = undefined;
+    vfs.repos = .{};
+    var state: DaemonState = undefined;
+    state.allocator = alloc;
+    state.vfs = &vfs;
+    state.overlay_store = &store;
+    state.hub_url = @constCast("hub");
+    state.actor = @constCast("actor");
+    state.sandbox_id = @constCast("sandbox");
+    state.verified_principal = null;
+    state.bearer_token = null;
+    // Real residual file represents rename having landed before fsync failed.
+    try std.testing.expect(store.saveCommitIntent("hub", "actor", "sandbox", "residual intent"));
+    state.pending_commit = try alloc.dupe(u8, "residual intent");
+    state.freezePublication(true);
+    try std.testing.expectError(error.IoFailed, state.failedIntentSave());
+    try std.testing.expect(state.pending_commit == null);
+    try std.testing.expect(!vfs.publication_frozen);
+    try std.testing.expect(store.loadCommitIntent(alloc, "hub", "actor", "sandbox") == .not_found);
+    // An unavailable cleanup service cannot claim that the renamed file vanished.
+    try std.testing.expect(store.saveCommitIntent("hub", "actor", "sandbox", "residual intent"));
+    state.pending_commit = try alloc.dupe(u8, "residual intent");
+    state.freezePublication(true);
+    state.overlay_store = null;
+    try std.testing.expectError(error.CommitOutcomeUnknown, state.failedIntentSave());
+    try std.testing.expect(state.pending_commit != null);
+    try std.testing.expect(vfs.publication_frozen);
+    state.overlay_store = &store;
+    try state.clearCommitIntent();
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}", .{directory}, 0);
+    defer alloc.free(path);
+    _ = std.c.rmdir(path);
+}
+
+test "scoped commit refuses unresolved flush before snapshot or publication" {
+    var state: DaemonState = undefined;
+    state.pending_commit = null;
+    state.scoped_commit_protocol = true;
+    state.ambiguous_next_generation = 2;
+    try std.testing.expectError(error.FlushOutcomeUnknown, state.commitRepoExpected("acme/demo", "subject", null));
 }
