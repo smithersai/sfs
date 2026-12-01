@@ -231,6 +231,26 @@ pub const DaemonState = struct {
         return self.persistAllLocalWalsStrict().saved;
     }
 
+    fn cleanupGenerationArtifactsStrict(self: *const DaemonState, gen: u64) bool {
+        const store = self.overlay_store orelse return true;
+        const principal = self.walPrincipal() orelse return false;
+        var rit_clean = self.vfs.repos.valueIterator();
+        while (rit_clean.next()) |m| {
+            if (!store.removeWalScopedStrict(
+                self.hub_url,
+                principal,
+                self.sandbox_id,
+                gen,
+                m.*.repo_id,
+                m.*.base_commit_id,
+            )) return false;
+        }
+        if (!store.removeMountIndexStrict(self.hub_url, principal, self.sandbox_id, gen)) {
+            return false;
+        }
+        return true;
+    }
+
     pub fn flushOverlayToHub(self: *DaemonState) !usize {
         if (!self.hydrated_ok) return error.NotHydrated;
 
@@ -299,6 +319,10 @@ pub const DaemonState = struct {
         // 1. No crash/restart window before/during/after PUT can lose `g+1` ambiguity.
         // 2. Any prior mirrored `g+1` WAL from an earlier ambiguous PUT is atomically replaced with
         //    the exact snapshot being flushed BEFORE Hub commits `g+1` (zero rollback possible!).
+        // 3. On definitive non-commit (4xx or ConnectFailed when `prev_ambiguous == 0`), we durably
+        //    unlink+fsync the speculative `g+1` artifacts so a rejected PUT can NEVER clobber another
+        //    writer's committed `g+1` overlay on restart!
+        const prev_ambiguous = self.ambiguous_next_generation;
         if (self.sandbox_generation > 0) {
             self.ambiguous_next_generation = self.sandbox_generation + 1;
             const pre_rep = self.persistAllLocalWalsStrict();
@@ -309,6 +333,12 @@ pub const DaemonState = struct {
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}/overlay", .{self.sandbox_id});
         defer self.allocator.free(path);
         const resp = http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items) catch |err| {
+            // If TCP connect itself failed, our PUT was never delivered to Hub!
+            if (err == error.ConnectFailed and self.sandbox_generation > 0 and prev_ambiguous == 0) {
+                self.ambiguous_next_generation = 0;
+                if (!self.cleanupGenerationArtifactsStrict(self.sandbox_generation + 1)) return error.IoFailed;
+                return err;
+            }
             if (self.sandbox_generation > 0) {
                 const probe_path = std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id}) catch null;
                 if (probe_path) |pp| {
@@ -335,8 +365,19 @@ pub const DaemonState = struct {
             return err;
         };
         defer self.allocator.free(resp.body);
-        if (resp.status == 409) return error.Conflict;
-        if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
+        if (resp.status >= 400 and resp.status < 500) {
+            // Definitive client/CAS rejection: Hub did NOT commit this PUT at `g+1`!
+            // If there was no prior ambiguous PUT, durably unlink+fsync the speculative `g+1` WAL2 + index
+            // so a concurrent writer's legitimate `g+1` overlay can NEVER be overwritten on restart!
+            if (self.sandbox_generation > 0 and prev_ambiguous == 0) {
+                self.ambiguous_next_generation = 0;
+                if (!self.cleanupGenerationArtifactsStrict(self.sandbox_generation + 1)) return error.IoFailed;
+            }
+            if (resp.status == 409) return error.Conflict;
+            if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
+            if (resp.status == 404) return error.NotFound;
+            return error.HttpError;
+        }
         if (resp.status != 200 and resp.status != 201) {
             // 5xx (e.g. proxy-generated 504) keeps the pre-persisted `ambiguous_next_generation = g + 1`!
             return error.HttpError;
@@ -357,22 +398,7 @@ pub const DaemonState = struct {
         while (mit.next()) |m| m.*.hydrated_clock = m.*.overlay.clock;
         const post_rep = self.persistAllLocalWalsStrict();
         if (post_rep.failed > 0) {
-            const store = self.overlay_store orelse return error.IoFailed;
-            const principal = self.walPrincipal() orelse return error.IoFailed;
-            var rit_clean = self.vfs.repos.valueIterator();
-            while (rit_clean.next()) |m| {
-                if (!store.removeWalScopedStrict(
-                    self.hub_url,
-                    principal,
-                    self.sandbox_id,
-                    self.sandbox_generation,
-                    m.*.repo_id,
-                    m.*.base_commit_id,
-                )) return error.IoFailed;
-            }
-            if (!store.removeMountIndexStrict(self.hub_url, principal, self.sandbox_id, self.sandbox_generation)) {
-                return error.IoFailed;
-            }
+            if (!self.cleanupGenerationArtifactsStrict(self.sandbox_generation)) return error.IoFailed;
         }
         return total_entries;
     }
@@ -380,6 +406,7 @@ pub const DaemonState = struct {
     /// Stage hydration of `target_sandbox_id` into an isolated mount map, verify every entry,
     /// replay any local WAL2 crash checkpoint, and atomically swap into `self.vfs` on success!
     pub fn hydrateSandboxAtomic(self: *DaemonState, target_sandbox_id: []const u8, allow_not_found: bool) !usize {
+        if (!manifest_mod.isSafeIdentifier(target_sandbox_id)) return error.InvalidResponse;
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{target_sandbox_id});
         defer self.allocator.free(path);
         const resp = try http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "");
@@ -680,14 +707,18 @@ pub const DaemonState = struct {
     }
 
     pub fn rebindSandbox(self: *DaemonState, new_sandbox_id: []const u8) !usize {
+        if (!manifest_mod.isSafeIdentifier(new_sandbox_id)) return error.InvalidResponse;
         const new_id_copy = try self.allocator.dupe(u8, new_sandbox_id);
         errdefer self.allocator.free(new_id_copy);
         // Require a confirmed Hub flush OR complete local WAL2 + mount-index checkpoint whenever ANY
         // mount has dirty entries OR mutated since last flush (catches deleting the last upper-only file!).
+        // On 409 Conflict (Hub advanced by another writer), DO NOT silently switch away and strand dirty edits!
         const wal_report = self.persistAllLocalWalsStrict();
         if (wal_report.dirty_repos > 0 or wal_report.mutated_repos > 0) {
-            const hub_ok = if (self.flushOverlayToHub()) |_| true else |_| false;
-            if (!hub_ok and wal_report.failed > 0) return error.IoFailed;
+            if (self.flushOverlayToHub()) |_| {} else |err| {
+                if (err == error.Conflict) return error.Conflict;
+                if (wal_report.failed > 0) return error.IoFailed;
+            }
         }
         // Hydrate target (404 MUST fail and leave current sandbox active!)
         const count = try self.hydrateSandboxAtomic(new_id_copy, false);
@@ -842,6 +873,9 @@ pub fn parseContentLengthStrict(header_part: []const u8) ContentLengthParse {
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            return .invalid;
+        }
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
             const parsed = std.fmt.parseInt(usize, val, 10) catch return .invalid;
@@ -853,6 +887,14 @@ pub fn parseContentLengthStrict(header_part: []const u8) ContentLengthParse {
         }
     }
     return if (found) |v| .{ .value = v } else .none;
+}
+
+fn isValidRepoId(repo_id: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, repo_id, '/') orelse return false;
+    const org = repo_id[0..slash];
+    const repo = repo_id[slash + 1 ..];
+    if (std.mem.indexOfScalar(u8, repo, '/') != null) return false;
+    return manifest_mod.isSafeIdentifier(org) and manifest_mod.isSafeIdentifier(repo);
 }
 
 /// Read and frame a bounded HTTP request from `client_fd` WITHOUT holding the VFS mutex!
@@ -1028,6 +1070,9 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
 
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, raw_path, "/ctl/prefetch/")) {
         const repo_id = raw_path["/ctl/prefetch/".len..];
+        if (!isValidRepoId(repo_id)) {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_repo_id\"}") catch &.{} };
+        }
         const DirJson = struct { dir: []const u8 = "" };
         const parsed = std.json.parseFromSlice(DirJson, alloc, if (body.len > 0) body else "{}", .{ .ignore_unknown_fields = true }) catch {
             return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
@@ -1042,6 +1087,9 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
 
     if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, raw_path, "/ctl/status/")) {
         const repo_id = raw_path["/ctl/status/".len..];
+        if (!isValidRepoId(repo_id)) {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_repo_id\"}") catch &.{} };
+        }
         const mounted = state.vfs.repos.get(repo_id) orelse {
             return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"repo_not_mounted\"}") catch &.{} };
         };
@@ -1083,6 +1131,9 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
 
     if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, raw_path, "/ctl/commit/")) {
         const repo_id = raw_path["/ctl/commit/".len..];
+        if (!isValidRepoId(repo_id)) {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_repo_id\"}") catch &.{} };
+        }
         const MsgJson = struct { message: []const u8 = "commit from sfs" };
         const parsed = std.json.parseFromSlice(MsgJson, alloc, if (body.len > 0) body else "{}", .{ .ignore_unknown_fields = true }) catch {
             return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
@@ -1107,10 +1158,15 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
             return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
         };
         defer parsed.deinit();
+        if (!manifest_mod.isSafeIdentifier(parsed.value.sandboxId)) {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_sandbox_id\"}") catch &.{} };
+        }
         const count = state.rebindSandbox(parsed.value.sandboxId) catch |err| {
             const st: u16 = switch (err) {
                 error.NotFound => 404,
                 error.AccessDenied => 403,
+                error.Conflict => 409,
+                error.InvalidResponse => 400,
                 else => 500,
             };
             const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"rebind_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
@@ -1121,4 +1177,131 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
     }
 
     return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"not_found\"}") catch &.{} };
+}
+
+test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer-Encoding rejected, and sandboxId/repoId traversal blocked" {
+    const alloc = std.testing.allocator;
+
+    // 1. Transfer-Encoding header rejected by parseContentLengthStrict
+    try std.testing.expectEqual(
+        ContentLengthParse.invalid,
+        parseContentLengthStrict("POST /ctl/flush HTTP/1.1\r\nTransfer-Encoding: chunked"),
+    );
+
+    // 2. Real loopback stub Hub returning 409 Conflict on PUT /v1/sandboxes/sbx_409/overlay:
+    //    verify speculative g+1 WAL2 + mount index are durably UNLINKED so a restart at g+1
+    //    can NEVER clobber another writer's committed g+1 overlay!
+    const nfs_mod = @import("../nfs/server.zig");
+    const bound = try nfs_mod.bindLoopbackTcp(0);
+    defer _ = c.close(bound.fd);
+
+    const StubServer = struct {
+        listen_fd: posix.fd_t,
+        fn run(self: @This()) void {
+            var addr: c.sockaddr.in = undefined;
+            var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+            const cli = c.accept(self.listen_fd, @ptrCast(&addr), &len);
+            if (cli < 0) return;
+            defer _ = c.close(cli);
+            var buf: [4096]u8 = undefined;
+            _ = c.read(cli, &buf, buf.len);
+            sendHttp(cli, 409, "application/json", "{\"error\":\"conflict\"}");
+        }
+    };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.run, .{StubServer{ .listen_fd = bound.fd }});
+    defer srv_thread.join();
+
+    var dir_buf: [128]u8 = undefined;
+    const tmp_ov = try std.fmt.bufPrint(&dir_buf, "/tmp/sfs-neon-409-{d}", .{c.getpid()});
+    var cache_buf: [128]u8 = undefined;
+    const tmp_cache = try std.fmt.bufPrint(&cache_buf, "/tmp/sfs-neon-409-cache-{d}", .{c.getpid()});
+    var url_buf: [64]u8 = undefined;
+    const hub_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{bound.port});
+
+    var backend = http_client.HubBackend.init(alloc, hub_url, "will", null, tmp_cache, 1024 * 1024);
+    defer backend.deinit();
+
+    const DummyLoader = struct {
+        fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            return .{
+                .manifest = manifest_mod.Manifest.initEmpty(a),
+                .base_commit_id = a.dupe(u8, "base1") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var dummy: u8 = 0;
+    var vfs = try vfs_mod.Vfs.init(alloc, backend.blobSource(), .{
+        .ctx = &dummy,
+        .loadRepoFn = DummyLoader.loadRepo,
+        .loadStoreFn = DummyLoader.loadStore,
+    });
+    defer vfs.deinit();
+    _ = try vfs.ensureRepoMounted("neon", "repo");
+    // Empty dirty overlay (zero putBlob HTTP calls) so only PUT /overlay hits our 409 stub!
+
+    var ov_store = disk_store.DiskOverlayStore.init(alloc, tmp_ov);
+    var state = DaemonState{
+        .allocator = alloc,
+        .sandbox_id = try alloc.dupe(u8, "sbx_409"),
+        .actor = try alloc.dupe(u8, "will"),
+        .hub_url = try alloc.dupe(u8, hub_url),
+        .bearer_token = null,
+        .backend = &backend,
+        .vfs = &vfs,
+        .overlay_store = &ov_store,
+        .hydrated_ok = true,
+        .sandbox_generation = 1,
+    };
+    defer state.deinit();
+
+    // Flush hits 409 Conflict -> MUST return error.Conflict, clear ambiguous_next_generation,
+    // AND unlink BOTH WAL2 and mount index for gen=2 (while preserving gen=1)!
+    try std.testing.expectError(error.Conflict, state.flushOverlayToHub());
+    try std.testing.expectEqual(@as(u64, 0), state.ambiguous_next_generation);
+    try std.testing.expectEqual(
+        disk_store.ReadFileResult.not_found,
+        ov_store.loadWalScopedStrict(alloc, hub_url, "will", "sbx_409", 2, "neon/repo", "base1"),
+    );
+    try std.testing.expectEqual(
+        disk_store.ReadFileResult.not_found,
+        ov_store.loadMountIndexStrict(alloc, hub_url, "will", "sbx_409", 2),
+    );
+
+    // Control plane rejects sandboxId traversal & invalid repoId with 400!
+    const bad_rebind = ParsedControlRequest{
+        .allocator = alloc,
+        .raw = &.{},
+        .method = "POST",
+        .path = "/ctl/rebind",
+        .body = "{\"sandboxId\":\"../repos/secret\"}",
+    };
+    const rebind_resp = dispatchControlRequest(&state, &bad_rebind);
+    defer if (rebind_resp.body.len > 0) alloc.free(rebind_resp.body);
+    try std.testing.expectEqual(@as(u16, 400), rebind_resp.status);
+
+    const bad_status = ParsedControlRequest{
+        .allocator = alloc,
+        .raw = &.{},
+        .method = "GET",
+        .path = "/ctl/status/../secret",
+        .body = "",
+    };
+    const status_resp = dispatchControlRequest(&state, &bad_status);
+    defer if (status_resp.body.len > 0) alloc.free(status_resp.body);
+    try std.testing.expectEqual(@as(u16, 400), status_resp.status);
+
+    // Clean up temp test files
+    ov_store.removeWalScoped(hub_url, "will", "sbx_409", 1, "neon/repo", "base1");
+    _ = ov_store.removeMountIndexStrict(hub_url, "will", "sbx_409", 1);
+    const ov_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{tmp_ov}, 0);
+    defer alloc.free(ov_z);
+    _ = c.rmdir(ov_z.ptr);
+    const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{tmp_cache}, 0);
+    defer alloc.free(ca_z);
+    _ = c.rmdir(ca_z.ptr);
 }

@@ -311,6 +311,7 @@ pub const RepoOverlay = struct {
                 });
             },
             .symlink => {
+                if (!manifest_mod.validateTarget(target)) return error.InvalidPath;
                 const tcopy = if (target.len > 0) try self.allocator.dupe(u8, target) else &[_]u8{};
                 errdefer if (tcopy.len > 0) self.allocator.free(tcopy);
                 try self.putUpperOwned(path, .{
@@ -345,6 +346,7 @@ pub const RepoOverlay = struct {
                 const bytes = try self.readUpperBytes(dest.allocator, kv.value_ptr.*);
                 defer dest.allocator.free(bytes);
                 const entry = try dest.makePutEntry(kv.key_ptr.*, kv.value_ptr.mode, bytes);
+                errdefer dest.freeUpperPayload(entry);
                 try dest.putUpperOwned(kv.key_ptr.*, entry);
                 continue;
             }
@@ -375,18 +377,20 @@ pub const RepoOverlay = struct {
         try self.upper.put(self.allocator, owned_key, entry);
     }
 
-    /// Returns true if `path` or ANY strict ancestor of `path` has a tombstone in upper.
-    /// Walks every ancestor (aligned with `formal/SfsFormal/Overlay.lean` `hasAncestorTombstone`).
+    /// Returns true if `path` has a tombstone in upper, OR ANY strict ancestor of `path`
+    /// has a non-directory entry (`.tombstone`, `.put`, or `.symlink`) in upper.
+    /// Prevents lower descendants from resurrecting beneath a deleted OR replaced-by-file/symlink directory!
     fn isLowerShadowed(self: *const RepoOverlay, path: []const u8) bool {
-        var cur = path;
-        while (true) {
-            if (self.upper.get(cur)) |u| {
-                if (u.op == .tombstone) return true;
-            }
-            const p = manifest_mod.parentPath(cur);
-            if (p.len == 0) return false;
-            cur = p;
+        if (self.upper.get(path)) |u| {
+            if (u.op == .tombstone) return true;
         }
+        var anc = manifest_mod.parentPath(path);
+        while (anc.len > 0) : (anc = manifest_mod.parentPath(anc)) {
+            if (self.upper.get(anc)) |u| {
+                if (u.op != .mkdir) return true;
+            }
+        }
+        return false;
     }
 
     pub fn getattr(self: *const RepoOverlay, path: []const u8) FsError!Attr {
@@ -521,6 +525,10 @@ pub const RepoOverlay = struct {
 
         const out = try allocator.alloc(DirEntry, seen.count());
         var i: usize = 0;
+        errdefer {
+            for (out[0..i]) |e| allocator.free(e.name);
+            allocator.free(out);
+        }
         var out_it = seen.iterator();
         while (out_it.next()) |kv| {
             out[i] = .{
@@ -689,6 +697,7 @@ pub const RepoOverlay = struct {
 
     pub fn symlink(self: *RepoOverlay, path: []const u8, target: []const u8) FsError!void {
         if (!manifest_mod.validatePath(path)) return error.InvalidPath;
+        if (!manifest_mod.validateTarget(target)) return error.InvalidPath;
         try self.requireWritable(path);
         try self.requireParentDir(path);
         if (self.getattr(path)) |_| {
@@ -1266,16 +1275,29 @@ pub const RepoOverlay = struct {
 
             var entry: UpperEntry = undefined;
             if (op == .put) {
+                if (payload.len > max_file_size) return error.FileTooBig;
                 const actual_sha = computeSha256(payload);
                 if (!std.mem.eql(u8, &actual_sha, &sha)) return error.CorruptData;
                 entry = try self.makePutEntry(path, mode, payload);
-            } else {
+            } else if (op == .symlink) {
+                if (!manifest_mod.validateTarget(payload)) return error.CorruptData;
                 const data_copy = if (payload.len > 0) try self.allocator.dupe(u8, payload) else &[_]u8{};
                 entry = .{
-                    .op = op,
+                    .op = .symlink,
                     .mode = mode,
                     .data = data_copy,
                     .size = data_copy.len,
+                    .sha256 = sha,
+                    .is_scratch = isScratchPath(path),
+                };
+            } else {
+                // `.mkdir` and `.tombstone` MUST carry zero payload bytes!
+                if (payload.len != 0) return error.CorruptData;
+                entry = .{
+                    .op = op,
+                    .mode = mode,
+                    .data = &.{},
+                    .size = 0,
                     .sha256 = sha,
                     .is_scratch = isScratchPath(path),
                 };

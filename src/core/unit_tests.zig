@@ -358,3 +358,86 @@ test "Pass 2 fixes: RENAME_EXCHANGE file<->symlink, mode 0000, WAL2 atomic repla
     try std.testing.expect(vfs.pathForInode(1) != null);
     try std.testing.expect(vfs.instance_id != prev_inst);
 }
+
+test "Neon audit fixes: ghost lower files beneath replaced file/symlink, Vfs org/repo traversal guard, symlink NUL rejection, and strict WAL2 payload checks" {
+    const alloc = std.testing.allocator;
+    const sha_sec = overlay_mod.computeSha256("lower-secret");
+    const entries = [_]manifest_mod.Entry{
+        .{ .kind = .dir, .mode = 0o040755, .size = 0, .sha256 = manifest_mod.zero_sha256, .path = "d", .target = "" },
+        .{ .kind = .file, .mode = 0o100644, .size = 12, .sha256 = sha_sec, .path = "d/secret.txt", .target = "" },
+    };
+    const enc = try manifest_mod.encode(alloc, &entries);
+    defer alloc.free(enc);
+
+    const DummyBlob = struct {
+        fn read(_: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            return a.dupe(u8, "lower-secret");
+        }
+    };
+    var db: u8 = 0;
+    var ov = overlay_mod.RepoOverlay.init(alloc, try manifest_mod.Manifest.decode(alloc, enc), true, .{ .ctx = &db, .readFn = DummyBlob.read });
+    defer ov.deinit();
+
+    // 1. Replacing lower dir `d` with a regular file via hydration MUST shadow `d/secret.txt`!
+    try ov.hydrateEntryExact("d", .put, 0o100644, "now-a-file", "");
+    try std.testing.expectEqual(manifest_mod.EntryKind.file, (try ov.getattr("d")).kind);
+    try std.testing.expectError(error.NotFound, ov.getattr("d/secret.txt"));
+    try std.testing.expectError(error.NotFound, ov.readFile(alloc, "d/secret.txt"));
+
+    // Replacing lower dir `d` with a symlink MUST also shadow `d/secret.txt`!
+    try ov.hydrateEntryExact("d", .symlink, 0o120777, "", "other");
+    try std.testing.expectError(error.NotFound, ov.getattr("d/secret.txt"));
+
+    // 2. Symlink NUL byte rejected in both symlink() and hydrateEntryExact()
+    try std.testing.expectError(error.InvalidPath, ov.symlink("badlink", "abc\x00def"));
+    try std.testing.expectError(error.InvalidPath, ov.hydrateEntryExact("badlink", .symlink, 0o120777, "", "abc\x00def"));
+
+    // 3. WAL2 replay rejects non-empty payload attached to `.mkdir`!
+    var bad_wal: std.ArrayListUnmanaged(u8) = .empty;
+    defer bad_wal.deinit(alloc);
+    try bad_wal.appendSlice(alloc, "WAL2");
+    var u32b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &u32b, 1, .little);
+    try bad_wal.appendSlice(alloc, &u32b); // count = 1
+    try bad_wal.append(alloc, 2); // op = mkdir
+    std.mem.writeInt(u32, &u32b, 0o040755, .little);
+    try bad_wal.appendSlice(alloc, &u32b);
+    try bad_wal.appendSlice(alloc, &manifest_mod.zero_sha256);
+    var u16b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &u16b, 3, .little);
+    try bad_wal.appendSlice(alloc, &u16b);
+    try bad_wal.appendSlice(alloc, "dir");
+    std.mem.writeInt(u32, &u32b, 4, .little);
+    try bad_wal.appendSlice(alloc, &u32b); // bogus 4-byte payload on mkdir!
+    try bad_wal.appendSlice(alloc, "junk");
+    const frame_sha = overlay_mod.computeSha256(bad_wal.items);
+    try bad_wal.appendSlice(alloc, &frame_sha);
+    try std.testing.expectError(error.CorruptData, ov.replayWal(bad_wal.items));
+
+    // 4. Vfs rejects path-traversal / query-injection org & repo segments
+    const Loader = struct {
+        enc_bytes: []const u8,
+        fn loadRepo(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .manifest = manifest_mod.Manifest.decode(a, self.enc_bytes) catch return error.OutOfMemory,
+                .base_commit_id = a.dupe(u8, "c1") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var loader = Loader{ .enc_bytes = enc };
+    var vfs = try vfs_mod.Vfs.init(alloc, .{ .ctx = &db, .readFn = DummyBlob.read }, .{
+        .ctx = &loader,
+        .loadRepoFn = Loader.loadRepo,
+        .loadStoreFn = Loader.loadStore,
+    });
+    defer vfs.deinit();
+    try std.testing.expectError(error.InvalidPath, vfs.getattr(".."));
+    try std.testing.expectError(error.InvalidPath, vfs.getattr("org/../victim"));
+    try std.testing.expectError(error.InvalidPath, vfs.getattr("org/repo?x=1"));
+}

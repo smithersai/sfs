@@ -406,9 +406,13 @@ pub fn main(init: std.process.Init) !void {
             .state = &state,
             .mutex = &mutex,
         }});
+        var ctl_joined = false;
         defer {
             shutdown_flag.store(true, .release);
-            ctl_thread.join();
+            if (!ctl_joined) {
+                ctl_thread.join();
+                ctl_joined = true;
+            }
         }
 
         if (std.mem.eql(u8, mode, "fuse")) {
@@ -423,17 +427,29 @@ pub fn main(init: std.process.Init) !void {
                 _ = c.close(fuse_fd);
             }
 
-            const ready_line = try std.fmt.allocPrint(
+            var ready_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer ready_buf.deinit(allocator);
+            try ready_buf.appendSlice(allocator, "{\"ready\":true,\"mode\":\"fuse\",\"mount\":");
+            try sfs.http_client.appendJsonString(allocator, &ready_buf, mp);
+            try ready_buf.appendSlice(allocator, ",\"sandboxId\":");
+            try sfs.http_client.appendJsonString(allocator, &ready_buf, sandbox_id);
+            const ready_tail = try std.fmt.allocPrint(
                 allocator,
-                "{{\"ready\":true,\"mode\":\"fuse\",\"mount\":\"{s}\",\"sandboxId\":\"{s}\",\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
-                .{ mp, sandbox_id, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
+                ",\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
+                .{ ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
             );
-            defer allocator.free(ready_line);
-            writeStdout(ready_line);
+            defer allocator.free(ready_tail);
+            try ready_buf.appendSlice(allocator, ready_tail);
+            writeStdout(ready_buf.items);
 
             sfs.fuse.serveDevFuseFd(allocator, &vfs, fuse_fd, &mutex, OsMutex.lockOpaque, OsMutex.unlockOpaque, &shutdown_flag);
 
+            // Stop and join control-plane thread BEFORE final flush so no late CTL request can mutate after flush!
             shutdown_flag.store(true, .release);
+            if (!ctl_joined) {
+                ctl_thread.join();
+                ctl_joined = true;
+            }
             var shutdown_failed = false;
             mutex.lock();
             if (state.flushOverlayToHub()) |_| {} else |err| {
@@ -446,7 +462,10 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             mutex.unlock();
-            if (shutdown_failed) std.process.exit(1);
+            if (shutdown_failed) {
+                sfs.fuse.unmountLinuxFuse(allocator, mp);
+                std.process.exit(1);
+            }
             return;
         }
 
@@ -454,13 +473,18 @@ pub fn main(init: std.process.Init) !void {
         defer _ = c.close(nfs_bound.fd);
         _ = c.setsockopt(nfs_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
 
-        const ready_line = try std.fmt.allocPrint(
+        var ready_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer ready_buf.deinit(allocator);
+        try ready_buf.appendSlice(allocator, "{\"ready\":true,\"mode\":\"nfs\",\"sandboxId\":");
+        try sfs.http_client.appendJsonString(allocator, &ready_buf, sandbox_id);
+        const ready_tail = try std.fmt.allocPrint(
             allocator,
-            "{{\"ready\":true,\"mode\":\"nfs\",\"sandboxId\":\"{s}\",\"nfsPort\":{d},\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
-            .{ sandbox_id, nfs_bound.port, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
+            ",\"nfsPort\":{d},\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
+            .{ nfs_bound.port, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
         );
-        defer allocator.free(ready_line);
-        writeStdout(ready_line);
+        defer allocator.free(ready_tail);
+        try ready_buf.appendSlice(allocator, ready_tail);
+        writeStdout(ready_buf.items);
 
         var nfs_workers: [max_nfs_workers]NfsWorkerSlot = @splat(.{});
         while (!shutdown_flag.load(.acquire)) {
@@ -499,6 +523,10 @@ pub fn main(init: std.process.Init) !void {
 
         shutdown_flag.store(true, .release);
         joinAllNfsWorkers(&nfs_workers);
+        if (!ctl_joined) {
+            ctl_thread.join();
+            ctl_joined = true;
+        }
 
         var shutdown_failed = false;
         mutex.lock();

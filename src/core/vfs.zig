@@ -344,6 +344,9 @@ pub const Vfs = struct {
     };
 
     fn resolve(self: *Vfs, raw_path: []const u8, auto_mount: bool) FsError!ResolvedPath {
+        for (raw_path) |ch| {
+            if (ch == 0) return error.InvalidPath;
+        }
         const clean = std.mem.trim(u8, raw_path, "/");
         if (clean.len == 0) return .root;
 
@@ -355,6 +358,7 @@ pub const Vfs = struct {
         if (std.mem.eql(u8, first, ".stores")) {
             if (second == null) return .stores_root;
             const mgr = second.?;
+            if (!manifest_mod.isSafeIdentifier(mgr)) return error.InvalidPath;
             const st = if (auto_mount)
                 try self.ensureStoreMounted(mgr)
             else
@@ -362,11 +366,14 @@ pub const Vfs = struct {
             return .{ .store_path = .{ .store = st, .rel = rest } };
         }
 
+        if (!manifest_mod.isSafeIdentifier(first)) return error.InvalidPath;
+
         if (second == null) {
             return .{ .org_dir = first };
         }
 
         const repo = second.?;
+        if (!manifest_mod.isSafeIdentifier(repo)) return error.InvalidPath;
         const mounted = if (auto_mount)
             try self.ensureRepoMounted(first, repo)
         else blk: {
@@ -402,30 +409,47 @@ pub const Vfs = struct {
                     try orgs.put(allocator, kv.value_ptr.*.org, {});
                 }
                 const out = try allocator.alloc(DirEntry, orgs.count() + 1);
+                var filled: usize = 0;
+                errdefer {
+                    for (out[0..filled]) |e| allocator.free(e.name);
+                    allocator.free(out);
+                }
                 out[0] = .{ .name = try allocator.dupe(u8, ".stores"), .kind = .dir, .mode = 0o040755, .size = 0 };
-                var i: usize = 1;
+                filled = 1;
                 var oit = orgs.keyIterator();
                 while (oit.next()) |k| {
-                    out[i] = .{ .name = try allocator.dupe(u8, k.*), .kind = .dir, .mode = 0o040755, .size = 0 };
-                    i += 1;
+                    out[filled] = .{ .name = try allocator.dupe(u8, k.*), .kind = .dir, .mode = 0o040755, .size = 0 };
+                    filled += 1;
                 }
                 return out;
             },
             .stores_root => {
                 const out = try allocator.alloc(DirEntry, 2);
+                var filled: usize = 0;
+                errdefer {
+                    for (out[0..filled]) |e| allocator.free(e.name);
+                    allocator.free(out);
+                }
                 out[0] = .{ .name = try allocator.dupe(u8, "bun"), .kind = .dir, .mode = 0o040755, .size = 0 };
+                filled = 1;
                 out[1] = .{ .name = try allocator.dupe(u8, "pnpm"), .kind = .dir, .mode = 0o040755, .size = 0 };
+                filled = 2;
                 return out;
             },
             .org_dir => |org| {
                 var list: std.ArrayListUnmanaged(DirEntry) = .empty;
-                errdefer list.deinit(allocator);
+                errdefer {
+                    for (list.items) |e| allocator.free(e.name);
+                    list.deinit(allocator);
+                }
                 var rit = self.repos.iterator();
                 while (rit.next()) |kv| {
                     const m = kv.value_ptr.*;
                     if (std.mem.eql(u8, m.org, org)) {
+                        const owned_name = try allocator.dupe(u8, m.name);
+                        errdefer allocator.free(owned_name);
                         try list.append(allocator, .{
-                            .name = try allocator.dupe(u8, m.name),
+                            .name = owned_name,
                             .kind = .dir,
                             .mode = 0o040755,
                             .size = 0,

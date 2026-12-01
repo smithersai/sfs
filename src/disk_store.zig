@@ -6,6 +6,7 @@
 //!    dirty overlay files with per-instance namespacing and atomic `fsync`+rename writes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const posix = std.posix;
 const core = @import("sfs_core");
@@ -168,11 +169,23 @@ pub const LruBlobCache = struct {
             const sha = manifest_mod.hexToSha256(name) catch continue;
             const path_z = std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.dir, name }, 0) catch continue;
             defer self.allocator.free(path_z);
-            const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c.mode_t, 0));
+            const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, @as(c.mode_t, 0));
             if (fd < 0) continue;
-            const end_pos = c.lseek(fd, 0, c.SEEK.END);
-            _ = c.close(fd);
-            const sz: u64 = if (end_pos > 0) @intCast(end_pos) else 0;
+            const sz: u64 = blk: {
+                if (builtin.os.tag == .linux) {
+                    var stx: std.os.linux.Statx = undefined;
+                    const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &stx);
+                    _ = c.close(fd);
+                    if (@as(isize, @bitCast(rc)) < 0 or (@as(u32, stx.mode) & c.S.IFMT) != c.S.IFREG) continue;
+                    break :blk stx.size;
+                } else {
+                    var st: c.Stat = undefined;
+                    const stat_ok = c.fstat(fd, &st) == 0;
+                    _ = c.close(fd);
+                    if (!stat_ok or (st.mode & c.S.IFMT) != c.S.IFREG) continue;
+                    break :blk if (st.size > 0) @intCast(st.size) else 0;
+                }
+            };
             self.access_seq += 1;
             self.entries.put(self.allocator, sha, .{ .size = sz, .last_used = self.access_seq }) catch continue;
             self.current_bytes += sz;
@@ -273,6 +286,7 @@ pub const LruBlobCache = struct {
             e.last_used = self.access_seq;
         } else {
             self.entries.put(self.allocator, sha256, .{ .size = bytes.len, .last_used = self.access_seq }) catch {
+                _ = c.unlink(path_z.ptr);
                 self.skips += 1;
                 return false;
             };

@@ -30,7 +30,9 @@ export interface SfsRepoStatus {
   repoId: string
   ref: string
   baseCommitId: string
+  instanceId?: number
   clock: number
+  lastDeleteClock?: number
   writable: boolean
   dirty: ReadonlyArray<SfsDirtyEntry>
 }
@@ -48,22 +50,24 @@ export service SfsControl {
   stats(): SfsStats!SfsError
   status(repoId: string): SfsRepoStatus!SfsError
   commit(repoId: string, message: string): SfsCommitResult!SfsError
-  flush(): { flushed: number }!SfsError
+  flush(): { flushed: number; generation?: number }!SfsError
   prefetch(repoId: string, dir?: string): { prefetched: number }!SfsError
-  rebind(sandboxId: string): { rebound: boolean }!SfsError
+  rebind(sandboxId: string): { rebound: boolean; hydrated?: number; generation?: number }!SfsError
 }
 
-export function SfsControlHttp(ctlBaseUrl: string): Layer.Layer<SfsControl> {
+export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Layer<SfsControl> {
   const base = ctlBaseUrl.replace(/\/+$/, "")
 
   function requestJson<T>(method: string, path: string, body?: unknown): T!SfsError {
     const res = try(
-      async (b, m, p, payload) => {
+      async (b, m, p, payload, tok) => {
+        const headers: Record<string, string> = {}
+        if (tok !== undefined) headers.authorization = `Bearer ${tok}`
+        if (payload !== undefined) headers["content-type"] = "application/json"
         const init: RequestInit = {
           method: m,
-          ...(payload !== undefined
-            ? { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }
-            : {})
+          headers,
+          ...(payload !== undefined ? { body: JSON.stringify(payload) } : {})
         }
         const r = await fetch(`${b}${p}`, init)
         const text = await r.text()
@@ -73,10 +77,11 @@ export function SfsControlHttp(ctlBaseUrl: string): Layer.Layer<SfsControl> {
       base,
       method,
       path,
-      body
+      body,
+      ctlToken
     )
 
-    if (res.status === 403) {
+    if (res.status === 401 || res.status === 403) {
       throw new SfsPermissionError({ repoId: path, message: res.text })
     }
     if (res.status === 404) {

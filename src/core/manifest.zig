@@ -67,6 +67,38 @@ pub fn validatePath(path: []const u8) bool {
     return true;
 }
 
+pub fn validateTarget(target: []const u8) bool {
+    if (target.len > std.math.maxInt(u16)) return false;
+    if (!std.unicode.utf8ValidateSlice(target)) return false;
+    for (target) |ch| {
+        if (ch == 0) return false;
+    }
+    return true;
+}
+
+pub fn isSafeIdentifier(seg: []const u8) bool {
+    if (seg.len == 0 or seg.len > 128) return false;
+    if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    for (seg) |ch| {
+        const ok = (ch >= 'A' and ch <= 'Z') or
+            (ch >= 'a' and ch <= 'z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '.' or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn validateComponentName(name: []const u8, allow_dots: bool) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    for (name) |ch| {
+        if (ch == 0 or ch == '/') return false;
+    }
+    if (!allow_dots and (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return false;
+    return true;
+}
+
 pub fn sha256ToHex(digest: [32]u8) [64]u8 {
     const hex_chars = "0123456789abcdef";
     var out: [64]u8 = undefined;
@@ -167,6 +199,7 @@ pub const Manifest = struct {
             offset += 2;
             if (offset + target_len > buf.len) return error.Truncated;
             if (kind != .symlink and target_len > 0) return error.InvalidTarget;
+            if (kind == .symlink and !validateTarget(buf[offset .. offset + target_len])) return error.InvalidTarget;
             offset += target_len;
             total_str_bytes += path_len + target_len;
         }

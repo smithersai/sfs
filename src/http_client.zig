@@ -185,6 +185,16 @@ pub fn httpRequest(
     return out;
 }
 
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpError!HttpResponse {
     const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
     const header_part = raw[0..header_end];
@@ -208,7 +218,7 @@ pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpErr
         const hname = std.mem.trim(u8, line[0..colon], " \t");
         const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding")) {
-            if (std.mem.indexOf(u8, hval, "chunked") != null) {
+            if (containsIgnoreCase(hval, "chunked")) {
                 is_chunked = true;
             }
         } else if (std.ascii.eqlIgnoreCase(hname, "content-length")) {
@@ -221,6 +231,7 @@ pub fn decodeHttpResponse(allocator: std.mem.Allocator, raw: []const u8) HttpErr
         }
     }
 
+    if (is_chunked and content_length != null) return error.BadResponse;
     if (is_chunked) {
         const decoded = try decodeChunked(allocator, body_raw);
         return .{ .status = status, .body = decoded };
@@ -359,6 +370,7 @@ pub const HubBackend = struct {
         body.appendSlice(self.allocator, "{\"sha256s\":[") catch return 0;
         var count: usize = 0;
         for (shas) |sha| {
+            if (count >= 128) break;
             if (self.cache.entries.contains(sha)) continue;
             if (count > 0) body.append(self.allocator, ',') catch return 0;
             const hex = manifest_mod.sha256ToHex(sha);
@@ -384,12 +396,12 @@ pub const HubBackend = struct {
         var off: usize = 8;
         var stored: usize = 0;
         for (0..n) |_| {
-            if (off + 68 > resp.body.len) break;
+            if (resp.body.len - off < 68) break;
             const hex = resp.body[off .. off + 64];
             off += 64;
-            const blen = std.mem.readInt(u32, resp.body[off..][0..4], .little);
+            const blen: usize = std.mem.readInt(u32, resp.body[off..][0..4], .little);
             off += 4;
-            if (off + blen > resp.body.len) break;
+            if (blen > resp.body.len - off) break;
             const data = resp.body[off .. off + blen];
             off += blen;
             const sha = manifest_mod.hexToSha256(hex) catch continue;
@@ -424,6 +436,19 @@ pub const HubBackend = struct {
     /// Load a repo at an EXACT pinned commit ID while still querying current server-derived
     /// authorization (`writable`) from `GET /v1/repos/:org/:repo/refs/:ref`.
     /// Prevents hydration or post-commit reloads from silently drifting onto a different commit!
+    fn isSafeRefPath(ref_name: []const u8) bool {
+        if (ref_name.len == 0 or ref_name.len > 256) return false;
+        if (ref_name[0] == '/' or ref_name[ref_name.len - 1] == '/') return false;
+        var it = std.mem.splitScalar(u8, ref_name, '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+            for (seg) |ch| {
+                if (ch <= 0x20 or ch == 0x7f or ch == '?' or ch == '#' or ch == '%') return false;
+            }
+        }
+        return true;
+    }
+
     pub fn loadRepoAtCommit(
         self: *HubBackend,
         allocator: std.mem.Allocator,
@@ -432,6 +457,9 @@ pub const HubBackend = struct {
         ref_name: []const u8,
         pinned_commit_id: []const u8,
     ) overlay_mod.FsError!vfs_mod.LoadedRepo {
+        if (!manifest_mod.isSafeIdentifier(org) or !manifest_mod.isSafeIdentifier(repo) or !isSafeRefPath(ref_name) or !manifest_mod.isSafeIdentifier(pinned_commit_id)) {
+            return error.InvalidPath;
+        }
         const ref_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/refs/{s}", .{ org, repo, ref_name }) catch return error.OutOfMemory;
         defer allocator.free(ref_path);
         const ref_resp = httpRequest(allocator, self.hub_url, "GET", ref_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
@@ -468,6 +496,9 @@ pub const HubBackend = struct {
     }
 
     pub fn loadRepoAtRef(self: *HubBackend, allocator: std.mem.Allocator, org: []const u8, repo: []const u8, ref_name: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+        if (!manifest_mod.isSafeIdentifier(org) or !manifest_mod.isSafeIdentifier(repo) or !isSafeRefPath(ref_name)) {
+            return error.InvalidPath;
+        }
         const ref_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/refs/{s}", .{ org, repo, ref_name }) catch return error.OutOfMemory;
         defer allocator.free(ref_path);
 
