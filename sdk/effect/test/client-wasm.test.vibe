@@ -1,0 +1,174 @@
+/**
+ * Standalone unit tests for `@smithers/sfs` Effect SDK (`SfsControlHttp` + `loadSfsWasm`),
+ * runnable without a sibling `@smithers/hub` checkout.
+ */
+import * as nodeFs from "node:fs"
+import * as nodeHttp from "node:http"
+import { describe, expect, it } from "@effect/vitest"
+import { loadSfsWasm, SfsControl, SfsControlHttp, SfsProtocolError } from "../src/index.ts"
+import { WASM_PATH } from "./nfs-helper.ts"
+
+function buildMinimalSfs1(count: number): Uint8Array {
+  const entries: Array<Uint8Array> = []
+  const enc = new TextEncoder()
+  let total = 16
+  for (let i = 0; i < count; i++) {
+    const path = enc.encode(`f${i}.txt`)
+    const rec = new Uint8Array(1 + 4 + 8 + 32 + 2 + path.byteLength + 2)
+    const view = new DataView(rec.buffer)
+    rec[0] = 1 // file
+    view.setUint32(1, 0o100644, true)
+    view.setBigUint64(5, 3n, true)
+    rec.fill(0xaa, 13, 45)
+    view.setUint16(45, path.byteLength, true)
+    rec.set(path, 47)
+    view.setUint16(47 + path.byteLength, 0, true)
+    entries.push(rec)
+    total += rec.byteLength
+  }
+  const out = new Uint8Array(total)
+  const hdr = new DataView(out.buffer)
+  out.set([0x53, 0x46, 0x53, 0x31], 0) // SFS1
+  hdr.setUint32(4, 1, true)
+  hdr.setUint32(8, count, true)
+  hdr.setUint32(12, 0, true)
+  let off = 16
+  for (const e of entries) {
+    out.set(e, off)
+    off += e.byteLength
+  }
+  return out
+}
+
+describe("@smithers/sfs SDK unit tests", () => {
+  it.live("SfsControlHttp enforces ctlToken bearer auth and maps 401/404/409/invalid-JSON to typed SfsError", () => {
+    const serverHandle = try(
+      async () => {
+        const expectedToken = "ctl-secret-token-2026"
+        const server = nodeHttp.createServer((req, res) => {
+          const auth = req.headers.authorization
+          if (auth !== `Bearer ${expectedToken}`) {
+            res.writeHead(401, { "content-type": "application/json" })
+            res.end(JSON.stringify({ error: "unauthorized" }))
+            return
+          }
+          if (req.url === "/ctl/stats" && req.method === "GET") {
+            res.writeHead(200, { "content-type": "application/json" })
+            res.end(
+              JSON.stringify({
+                sandboxId: "sbx_unit",
+                actor: "will",
+                instanceId: 7,
+                generation: 2,
+                hydratedOk: true,
+                mountedRepos: 1,
+                cacheHits: 3,
+                cacheMisses: 1,
+                cacheEvictions: 0,
+                cacheCorruptions: 0,
+                cacheSkips: 0,
+                fetchErrors: 0,
+                batchPrefetches: 0,
+                manifestsLoaded: 1
+              })
+            )
+            return
+          }
+          if (req.url === "/ctl/status/org/missing") {
+            res.writeHead(404, { "content-type": "application/json" })
+            res.end(JSON.stringify({ error: "repo_not_mounted" }))
+            return
+          }
+          if (req.url === "/ctl/flush" && req.method === "POST") {
+            res.writeHead(409, { "content-type": "application/json" })
+            res.end(JSON.stringify({ error: "flush_failed", reason: "Conflict" }))
+            return
+          }
+          if (req.url === "/ctl/rebind" && req.method === "POST") {
+            res.writeHead(200, { "content-type": "application/json" })
+            res.end("not-valid-json")
+            return
+          }
+          res.writeHead(404, { "content-type": "application/json" })
+          res.end(JSON.stringify({ error: "not_found" }))
+        })
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+        const addr = server.address() as { port: number }
+        return {
+          url: `http://127.0.0.1:${addr.port}`,
+          token: expectedToken,
+          close: () => new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+      },
+      (cause) => new SfsProtocolError({ operation: "test.server", message: String(cause), cause })
+    )
+
+    try {
+      // Wrong / missing token -> SfsPermissionError
+      provide SfsControlHttp(serverHandle.url, "wrong-token") {
+        let tag = ""
+        try {
+          SfsControl.stats()
+        } catch (e) {
+          tag = e._tag
+        }
+        expect(tag).toBe("SfsPermissionError")
+      }
+
+      // Valid token -> happy stats, 404 -> SfsNotFoundError, 409 -> SfsProtocolError, invalid JSON -> SfsProtocolError
+      provide SfsControlHttp(serverHandle.url, serverHandle.token) {
+        const st = SfsControl.stats()
+        expect(st.sandboxId).toBe("sbx_unit")
+        expect(st.generation).toBe(2)
+
+        let notFoundTag = ""
+        try {
+          SfsControl.status("org/missing")
+        } catch (e) {
+          notFoundTag = e._tag
+        }
+        expect(notFoundTag).toBe("SfsNotFoundError")
+
+        let conflictTag = ""
+        try {
+          SfsControl.flush()
+        } catch (e) {
+          conflictTag = e._tag
+        }
+        expect(conflictTag).toBe("SfsProtocolError")
+
+        let badJsonTag = ""
+        try {
+          SfsControl.rebind("sbx_next")
+        } catch (e) {
+          badJsonTag = e._tag
+        }
+        expect(badJsonTag).toBe("SfsProtocolError")
+      }
+    } finally {
+      try(async (h) => h.close(), () => undefined, serverHandle)
+    }
+  })
+
+  it.live("loadSfsWasm validates real SFS1 manifests and rejects malformed buffers", () => {
+    const hasWasm = sync((p) => nodeFs.existsSync(p), WASM_PATH)
+    expect(hasWasm).toBe(true)
+    const wasmBytes = sync((p) => new Uint8Array(nodeFs.readFileSync(p)), WASM_PATH)
+    const wasm = loadSfsWasm(wasmBytes)
+
+    const valid3 = sync((fn) => fn(3), buildMinimalSfs1)
+    expect(wasm.manifestEntryCount(valid3)).toBe(3)
+
+    const empty0 = sync((fn) => fn(0), buildMinimalSfs1)
+    expect(wasm.manifestEntryCount(empty0)).toBe(0)
+
+    const badMagic = sync(() => new TextEncoder().encode("NOPE0123456789abcdef"))
+    let badTag = ""
+    try {
+      wasm.manifestEntryCount(badMagic)
+    } catch (e) {
+      badTag = e._tag
+    }
+    expect(badTag).toBe("SfsProtocolError")
+  })
+})

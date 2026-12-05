@@ -1305,3 +1305,85 @@ test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer
     defer alloc.free(ca_z);
     _ = c.rmdir(ca_z.ptr);
 }
+
+test "Control plane enforces ctl_token bearer auth and strict Content-Length parsing" {
+    const alloc = std.testing.allocator;
+
+    // 1. parseContentLengthStrict handles conflicting duplicates, identical duplicates, and non-numeric values
+    try std.testing.expectEqual(
+        ContentLengthParse.invalid,
+        parseContentLengthStrict("POST /ctl/flush HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8"),
+    );
+    try std.testing.expectEqual(
+        ContentLengthParse{ .value = 12 },
+        parseContentLengthStrict("POST /ctl/flush HTTP/1.1\r\nContent-Length: 12\r\nContent-Length: 12"),
+    );
+    try std.testing.expectEqual(
+        ContentLengthParse.invalid,
+        parseContentLengthStrict("POST /ctl/flush HTTP/1.1\r\nContent-Length: abc"),
+    );
+    try std.testing.expectEqual(
+        ContentLengthParse.none,
+        parseContentLengthStrict("GET /ctl/stats HTTP/1.1\r\nHost: 127.0.0.1"),
+    );
+
+    // 2. ctl_token bearer enforcement: missing/wrong token -> 401; matching token -> 200
+    var cache_buf: [128]u8 = undefined;
+    const tmp_cache = try std.fmt.bufPrint(&cache_buf, "/tmp/sfs-ctl-auth-cache-{d}", .{c.getpid()});
+    var backend = http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, tmp_cache, 1024 * 1024);
+    defer backend.deinit();
+    const DummyLoader = struct {
+        fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            return .{
+                .manifest = manifest_mod.Manifest.initEmpty(a),
+                .base_commit_id = a.dupe(u8, "c0") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var dummy: u8 = 0;
+    var vfs = try vfs_mod.Vfs.init(alloc, backend.blobSource(), .{
+        .ctx = &dummy,
+        .loadRepoFn = DummyLoader.loadRepo,
+        .loadStoreFn = DummyLoader.loadStore,
+    });
+    defer vfs.deinit();
+
+    var state = DaemonState{
+        .allocator = alloc,
+        .sandbox_id = try alloc.dupe(u8, "sbx_auth"),
+        .actor = try alloc.dupe(u8, "will"),
+        .hub_url = try alloc.dupe(u8, "http://127.0.0.1:1"),
+        .bearer_token = null,
+        .ctl_token = try alloc.dupe(u8, "secret-ctl-token-12345"),
+        .backend = &backend,
+        .vfs = &vfs,
+        .hydrated_ok = true,
+        .sandbox_generation = 1,
+    };
+    defer state.deinit();
+
+    const no_auth = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .method = "GET", .path = "/ctl/stats", .body = "" };
+    const r1 = dispatchControlRequest(&state, &no_auth);
+    defer if (r1.body.len > 0) alloc.free(r1.body);
+    try std.testing.expectEqual(@as(u16, 401), r1.status);
+
+    const bad_auth = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .method = "GET", .path = "/ctl/stats", .body = "", .auth_bearer = "wrong-token" };
+    const r2 = dispatchControlRequest(&state, &bad_auth);
+    defer if (r2.body.len > 0) alloc.free(r2.body);
+    try std.testing.expectEqual(@as(u16, 401), r2.status);
+
+    const ok_auth = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .method = "GET", .path = "/ctl/stats", .body = "", .auth_bearer = "secret-ctl-token-12345" };
+    const r3 = dispatchControlRequest(&state, &ok_auth);
+    defer if (r3.body.len > 0) alloc.free(r3.body);
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+    try std.testing.expect(std.mem.indexOf(u8, r3.body, "\"sandboxId\":\"sbx_auth\"") != null);
+
+    const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{tmp_cache}, 0);
+    defer alloc.free(ca_z);
+    _ = c.rmdir(ca_z.ptr);
+}

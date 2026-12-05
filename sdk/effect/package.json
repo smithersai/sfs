@@ -6,6 +6,9 @@
   "type": "module",
   "main": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "exports": {
     "./package.json": "./package.json",
     ".": {
@@ -31,7 +34,9 @@
   "scripts": {
     "build": "rm -rf dist && vibelang -p tsconfig.json",
     "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
-    "test": "vitest run"
+    "check:unit": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.unit.json --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run --config vitest.unit.config.ts"
   },
   "dependencies": {
     "vibelang-runtime": "0.0.3"

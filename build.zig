@@ -104,7 +104,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const fuzz_step = b.step("fuzz", "Run 40,000-op state-machine, SFS1, WAL1, NFSv3, and FUSE fuzzer");
+    const fuzz_step = b.step("fuzz", "Run 45,000-case state-machine, SFS1, WAL2, NFSv3, FUSE, and HTTP fuzzer");
     fuzz_step.dependOn(&b.addRunArtifact(fuzz_exe).step);
 
     // Reproducible benchmark runner (`zig build bench`, BOTH harness and core compiled ReleaseFast!)

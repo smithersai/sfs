@@ -352,12 +352,15 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             return try replyBytes(allocator, hdr.unique, 0, target);
         },
         .open => {
-            // Check write-open permission on read-only repos!
+            // Check existence, non-dir kind, and write-open / O_TRUNC permission on read-only repos!
             const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            if (attr.kind == .dir) return try replyBytes(allocator, hdr.unique, -21, ""); // EISDIR
             if (payload.len >= 4) {
                 const flags = std.mem.readInt(u32, payload[0..4], .little);
                 const accmode = flags & 3;
-                if ((accmode == 1 or accmode == 2) and !vfs.isPathWritable(path)) {
+                const O_TRUNC_LINUX: u32 = 0o1000;
+                if ((accmode == 1 or accmode == 2 or (flags & O_TRUNC_LINUX) != 0) and !vfs.isPathWritable(path)) {
                     return try replyBytes(allocator, hdr.unique, -13, ""); // EACCES
                 }
             }
@@ -365,6 +368,9 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
         .opendir => {
+            const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
+            const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
+            if (attr.kind != .dir) return try replyBytes(allocator, hdr.unique, -20, ""); // ENOTDIR
             const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = 0, .padding = 0 };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
@@ -827,5 +833,163 @@ test "Linux FUSE kernel ABI dispatch (FUSE_INIT -> LOOKUP -> READ -> CREATE -> W
         defer alloc.free(lrep);
         const loh = std.mem.bytesToValue(FuseOutHeader, lrep[0..@sizeOf(FuseOutHeader)]);
         try std.testing.expectEqual(@as(i32, -22), loh.err);
+    }
+}
+
+test "Linux FUSE security & POSIX boundaries (OPEN/OPENDIR kind+RO checks, RENAME2 flags/EXDEV, FSYNC fail-closed, traversal)" {
+    const alloc = std.testing.allocator;
+    const Dummy = struct {
+        fn readBlob(_: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            return a.dupe(u8, "body-1");
+        }
+        fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, repo: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+            const sha = overlay_mod.computeSha256("body-1");
+            const entries = [_]manifest_mod.Entry{
+                .{ .kind = .file, .mode = 0o100644, .size = 6, .sha256 = sha, .path = "a.txt", .target = "" },
+            };
+            const enc = manifest_mod.encode(a, &entries) catch return error.OutOfMemory;
+            defer a.free(enc);
+            return .{
+                .manifest = manifest_mod.Manifest.decode(a, enc) catch return error.OutOfMemory,
+                .base_commit_id = a.dupe(u8, "c1") catch return error.OutOfMemory,
+                .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+                .writable = !std.mem.eql(u8, repo, "ro"),
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+            return manifest_mod.Manifest.initEmpty(a);
+        }
+    };
+    var d: u8 = 0;
+    var vfs = try vfs_mod.Vfs.init(
+        alloc,
+        .{ .ctx = &d, .readFn = Dummy.readBlob },
+        .{ .ctx = &d, .loadRepoFn = Dummy.loadRepo, .loadStoreFn = Dummy.loadStore },
+    );
+    defer vfs.deinit();
+
+    // Mount writable repo `org/rw` and read-only repo `org/ro`
+    _ = try vfs.ensureRepoMounted("org", "rw");
+    _ = try vfs.ensureRepoMounted("org", "ro");
+    try vfs.createFile("org/rw/b.txt", 0o644, "body-2");
+
+    const ino_rw = try vfs.internInode("org/rw");
+    const ino_ro = try vfs.internInode("org/ro");
+    const ino_rw_a = try vfs.internInode("org/rw/a.txt");
+    const ino_ro_a = try vfs.internInode("org/ro/a.txt");
+
+    // 1. FUSE_OPEN on directory -> -EISDIR (-21); FUSE_OPENDIR on regular file -> -ENOTDIR (-20)
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 4, .opcode = @backingInt(Opcode.open), .unique = 10, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        const flags: u32 = 0; // O_RDONLY
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, std.mem.asBytes(&flags));
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -21), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+    {
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader), .opcode = @backingInt(Opcode.opendir), .unique = 11, .nodeid = ino_rw_a, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        const rep = (try dispatchFusePacket(alloc, &vfs, std.mem.asBytes(&h))).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -20), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+
+    // 2. FUSE_OPEN on read-only repo: O_RDONLY succeeds (0), O_WRONLY (1) & O_TRUNC (0o1000) fail with -EACCES (-13)
+    for ([_]struct { flags: u32, expect: i32 }{
+        .{ .flags = 0, .expect = 0 },
+        .{ .flags = 1, .expect = -13 },
+        .{ .flags = 2, .expect = -13 },
+        .{ .flags = 0o1000, .expect = -13 },
+    }) |tc| {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 4, .opcode = @backingInt(Opcode.open), .unique = 12, .nodeid = ino_ro_a, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, std.mem.asBytes(&tc.flags));
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(tc.expect, std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+
+    // 3. FUSE_RENAME2: RENAME_NOREPLACE -> -EEXIST (-17), cross-repo -> -EXDEV (-18), RENAME_EXCHANGE swaps contents
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const r2 = FuseRename2In{ .newdir = ino_rw, .flags = overlay_mod.RENAME_NOREPLACE, .padding = 0 };
+        const names = "a.txt\x00b.txt\x00";
+        const h = FuseInHeader{ .len = @intCast(@sizeOf(FuseInHeader) + @sizeOf(FuseRename2In) + names.len), .opcode = @backingInt(Opcode.rename2), .unique = 13, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, std.mem.asBytes(&r2));
+        try req.appendSlice(alloc, names);
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -17), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const r2 = FuseRename2In{ .newdir = ino_ro, .flags = 0, .padding = 0 };
+        const names = "a.txt\x00moved.txt\x00";
+        const h = FuseInHeader{ .len = @intCast(@sizeOf(FuseInHeader) + @sizeOf(FuseRename2In) + names.len), .opcode = @backingInt(Opcode.rename2), .unique = 14, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, std.mem.asBytes(&r2));
+        try req.appendSlice(alloc, names);
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -18), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const r2 = FuseRename2In{ .newdir = ino_rw, .flags = overlay_mod.RENAME_EXCHANGE, .padding = 0 };
+        const names = "a.txt\x00b.txt\x00";
+        const h = FuseInHeader{ .len = @intCast(@sizeOf(FuseInHeader) + @sizeOf(FuseRename2In) + names.len), .opcode = @backingInt(Opcode.rename2), .unique = 15, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&h));
+        try req.appendSlice(alloc, std.mem.asBytes(&r2));
+        try req.appendSlice(alloc, names);
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, 0), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+        const new_a = try vfs.readFile(alloc, "org/rw/a.txt");
+        defer alloc.free(new_a);
+        const new_b = try vfs.readFile(alloc, "org/rw/b.txt");
+        defer alloc.free(new_b);
+        try std.testing.expectEqualStrings("body-2", new_a);
+        try std.testing.expectEqualStrings("body-1", new_b);
+    }
+
+    // 4. FUSE_FSYNC fails closed (-EIO = -5) when no WAL hook is configured
+    {
+        const h = FuseInHeader{ .len = @sizeOf(FuseInHeader), .opcode = @backingInt(Opcode.fsync), .unique = 16, .nodeid = ino_ro_a, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        const rep = (try dispatchFusePacket(alloc, &vfs, std.mem.asBytes(&h))).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -5), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+
+    // 5. FUSE_MKDIR / FUSE_UNLINK reject `..` traversal component with -EINVAL (-22)
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const mh = FuseInHeader{ .len = @sizeOf(FuseInHeader) + @sizeOf(FuseMkdirIn) + 3, .opcode = @backingInt(Opcode.mkdir), .unique = 17, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        const marg = FuseMkdirIn{ .mode = 0o755, .umask = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&mh));
+        try req.appendSlice(alloc, std.mem.asBytes(&marg));
+        try req.appendSlice(alloc, "..\x00");
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -22), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
+    }
+    {
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(alloc);
+        const uh = FuseInHeader{ .len = @sizeOf(FuseInHeader) + 3, .opcode = @backingInt(Opcode.unlink), .unique = 18, .nodeid = ino_rw, .uid = 0, .gid = 0, .pid = 1, .padding = 0 };
+        try req.appendSlice(alloc, std.mem.asBytes(&uh));
+        try req.appendSlice(alloc, "..\x00");
+        const rep = (try dispatchFusePacket(alloc, &vfs, req.items)).?;
+        defer alloc.free(rep);
+        try std.testing.expectEqual(@as(i32, -22), std.mem.bytesToValue(FuseOutHeader, rep[0..@sizeOf(FuseOutHeader)]).err);
     }
 }

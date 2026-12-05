@@ -116,13 +116,13 @@ export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Lay
       return requestJson<SfsCommitResult>("POST", `/ctl/commit/${repoId}`, { message })
     },
     flush() {
-      return requestJson<{ flushed: number }>("POST", "/ctl/flush", {})
+      return requestJson<{ flushed: number; generation?: number }>("POST", "/ctl/flush", {})
     },
     prefetch(repoId, dir) {
       return requestJson<{ prefetched: number }>("POST", `/ctl/prefetch/${repoId}`, { dir: dir ?? "" })
     },
     rebind(sandboxId) {
-      return requestJson<{ rebound: boolean }>("POST", "/ctl/rebind", { sandboxId })
+      return requestJson<{ rebound: boolean; hydrated?: number; generation?: number }>("POST", "/ctl/rebind", { sandboxId })
     }
   })
 }

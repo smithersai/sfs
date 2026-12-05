@@ -64,9 +64,17 @@ def isTombstone (ov : Overlay) (p : Path) : Bool :=
   | some ⟨UpperOp.tombstone, _⟩ => true
   | _ => false
 
-/-- True iff some strict ancestor of `p` carries a tombstone in upper. -/
+/-- Exact match to `overlay.zig:isLowerShadowed` (`u.op != .mkdir`):
+    any tombstone, file, or symlink in upper shadows lower descendants under `p`. -/
+def isNonDirUpper (ov : Overlay) (p : Path) : Bool :=
+  match ov.upper p with
+  | some ⟨UpperOp.tombstone, _⟩ => true
+  | some ⟨UpperOp.put e, _⟩ => e.kind != EntryKind.dir
+  | none => false
+
+/-- True iff some strict ancestor of `p` carries a non-directory entry (tombstone, file, or symlink) in upper. -/
 def isLowerShadowed (ov : Overlay) (p : Path) : Bool :=
-  (strictAncestors p).any (isTombstone ov)
+  (strictAncestors p).any (isNonDirUpper ov)
 
 /-- Exact lookup semantics of `RepoOverlay.getattr` / `readFile`. -/
 def lookup (ov : Overlay) (p : Path) : Option Entry :=
@@ -170,9 +178,21 @@ theorem ancestor_tombstone_shadows_lower (ov : Overlay) (p a : Path)
     lookup ov p = none := by
   unfold lookup
   rw [hnone]
+  have hnd : isNonDirUpper ov a = true := by
+    unfold isTombstone at ht
+    unfold isNonDirUpper
+    cases hua : ov.upper a with
+    | none => rw [hua] at ht; cases ht
+    | some u =>
+      rw [hua] at ht
+      cases u with
+      | mk op _ =>
+        cases op with
+        | put _ => cases ht
+        | tombstone => rfl
   have hshad : isLowerShadowed ov p = true := by
     unfold isLowerShadowed
-    exact List.any_eq_true.mpr ⟨a, hanc, ht⟩
+    exact List.any_eq_true.mpr ⟨a, hanc, hnd⟩
   rw [hshad]
   rfl
 
@@ -212,7 +232,7 @@ theorem createFile_preserves_other (ov ov' : Overlay) (p q : Path) (e : Entry)
         apply list_any_ext
         intro a ha
         have hap : a ≠ p := fun heq => hnot_anc (heq ▸ ha)
-        unfold isTombstone
+        unfold isNonDirUpper
         simp [beq_false_of_ne hap]
       rw [hshad]
   · cases h
@@ -335,7 +355,7 @@ theorem wal_roundtrip_tracked_exact (ov : Overlay) (p : Path)
       unfold isLowerShadowed
       apply list_any_ext
       intro a ha
-      unfold isTombstone exportTrackedUpper
+      unfold isNonDirUpper exportTrackedUpper
       dsimp only
       cases hau : ov.upper a with
       | none => simp
@@ -343,5 +363,61 @@ theorem wal_roundtrip_tracked_exact (ov : Overlay) (p : Path)
         have hsa : ua.isScratch = false := by rw [hinv a ua hau, hanc_tracked a ha]
         simp [hsa]
     rw [hshad]
+
+/-- Theorem 11: Replacing a lower directory `a` with a file or symlink in upper ALWAYS shadows
+    every untouched lower descendant `p` (proves zero ghost lower files under replaced dirs!). -/
+theorem replaced_ancestor_shadows_lower (ov : Overlay) (p a : Path) (e : Entry) (scr : Bool)
+    (hnone : ov.upper p = none)
+    (hanc : a ∈ strictAncestors p)
+    (hrep : ov.upper a = some ⟨UpperOp.put e, scr⟩)
+    (hnotdir : e.kind ≠ EntryKind.dir) :
+    lookup ov p = none := by
+  unfold lookup
+  rw [hnone]
+  have hnd : isNonDirUpper ov a = true := by
+    unfold isNonDirUpper
+    rw [hrep]
+    cases hk : e.kind with
+    | dir => exact absurd hk hnotdir
+    | file => simp [hk]
+    | symlink => simp [hk]
+  have hshad : isLowerShadowed ov p = true := by
+    unfold isLowerShadowed
+    exact List.any_eq_true.mpr ⟨a, hanc, hnd⟩
+  rw [hshad]
+  rfl
+
+/-- Theorem 12: Read-only ACL (`writable = false`) blocks tracked `mkdirClean` mutations. -/
+theorem readonly_acl_blocks_tracked_mkdir (ov : Overlay) (dir : Path) (de : Entry)
+    (hro : ov.writable = false)
+    (htracked : isScratchPath dir = false) :
+    mkdirClean ov dir de = none := by
+  unfold mkdirClean canWrite
+  rw [hro, htracked]
+  rfl
+
+/-- Theorem 13: After `advanceBase ov newBase` (commit/rebind), every tracked path with tracked
+    ancestors resolves directly to `newBase p`. -/
+theorem advanceBase_lookup_tracked (ov : Overlay) (newBase : BaseTree) (p : Path)
+    (hinv : ∀ q u, ov.upper q = some u → u.isScratch = isScratchPath q)
+    (htracked : isScratchPath p = false)
+    (hanc_tracked : ∀ a ∈ strictAncestors p, isScratchPath a = false) :
+    lookup (advanceBase ov newBase) p = newBase p := by
+  unfold lookup
+  rw [advanceBase_clears_tracked ov newBase p hinv htracked]
+  have hshad : isLowerShadowed (advanceBase ov newBase) p = false := by
+    unfold isLowerShadowed
+    have hall : ∀ a ∈ strictAncestors p, isNonDirUpper (advanceBase ov newBase) a = false := by
+      intro a ha
+      unfold isNonDirUpper
+      rw [advanceBase_clears_tracked ov newBase a hinv (hanc_tracked a ha)]
+    cases h : (strictAncestors p).any (isNonDirUpper (advanceBase ov newBase)) with
+    | false => rfl
+    | true =>
+      obtain ⟨a, ha_mem, ha_true⟩ := List.any_eq_true.mp h
+      rw [hall a ha_mem] at ha_true
+      cases ha_true
+  rw [hshad]
+  rfl
 
 end SfsFormal
