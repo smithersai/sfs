@@ -8,7 +8,7 @@ Layers 2 & 3 (SrcFS + CitC) of the Smithers CitC Virtual Monorepo architecture.
 - **Layer 2 (SrcFS):** Compact binary `SFS1` tree manifests in RAM + bounded-capacity SHA-256 LRU disk cache with corruption detection (`src/disk_store.zig`) + `POST /v1/blobs/batch` sibling prefetching + non-enumerable `/s/` root with lazy automount on `/s/<org>/<repo>` and `/s/.stores/pnpm` / `/s/.stores/bun`.
 - **Layer 3 (CitC Overlay):** Disk-spilled Copy-on-Write dirty files (`DiskOverlayStore`), directory renames over lower read-only trees, whiteout tombstones, per-repo write ACLs, scratch redirection (`node_modules`, `.git`, `.jj`, `.zig-cache`, `zig-out`, `target`, `dist`, `.next`, `.flows`), durable `WAL2`/Hub flush across container sleep/wake, and atomic live `rebind`.
 - **Cross-platform mounts:**
-  - **Linux / Cloudflare Containers:** Raw Linux `/dev/fuse` kernel ABI (`src/fuse/linux.zig`) mounting directly via `mount(2)` — cross-compiles to static `x86_64-linux-musl` and `aarch64-linux-musl`.
+  - **Linux / Cloudflare Containers:** Raw Linux `/dev/fuse` kernel ABI (`src/fuse/linux.zig`): direct `mount(2)` when permitted, otherwise the standard distro `/usr/bin/fusermount3` helper (`src/fuse/mount_helper.zig`). Install `fuse3` (Debian); `sfsd` remains non-root with no added effective capabilities, receiving the device descriptor via `SCM_RIGHTS` with `clone3(CLONE_PIDFD)` helper ownership and source-bound kernel mount identities. Zero `libfuse3.so` link dependency; cross-compiles to static `x86_64-linux-musl` and `aarch64-linux-musl`.
   - **macOS:** Built-in localhost RFC 1813 NFSv3 + MOUNTv3 TCP server (`src/nfs/server.zig`) — zero kernel extensions (`macFUSE` not required).
   - **Browser:** **~10.2 KB** `sfs_core.wasm` (`wasm32-freestanding`, `ReleaseSmall`) wrapped by `@smithers/sfs`.
 - **Formally verified in Lean 4 (`formal/SfsFormal/Overlay.lean`):** 15 machine-checked zero-`sorry` theorems verifying tombstone shadowing, non-directory replacement ancestor shadowing, read-your-writes, directory-recreate non-resurrection, read-only ACLs (create, unlink, mkdir), scratch isolation, `advanceBase`, and WAL crash-recovery equivalence.
@@ -42,6 +42,10 @@ zig build bench
 
 # Machine-check all 15 Lean 4 theorems (0 sorry)
 (cd formal && lake build)
+
+# Native CLI framed HTTP completion & verified-commit tests
+node scripts/test-http-completion.mjs zig-out/bin/sfs
+node scripts/test-verified-commit.mjs zig-out/bin/sfs
 ```
 
 ### Effect SDK (`sdk/effect`)
@@ -68,13 +72,73 @@ sfs daemon --hub <url> --actor <user> [--token <bearer>] [--ctl-token <secret>] 
            --sandbox <id> --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>] \
            [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 
-sfs status    --ctl <url> [--ctl-token <secret>] <org/repo>
-sfs commit    --ctl <url> [--ctl-token <secret>] <org/repo> -m <message>
-sfs flush     --ctl <url> [--ctl-token <secret>]
-sfs prefetch  --ctl <url> [--ctl-token <secret>] <org/repo> [dir]
-sfs stats     --ctl <url> [--ctl-token <secret>]
-sfs fsmonitor --ctl <url> [--ctl-token <secret>] <org/repo> <version> <token>
+sfs status              --ctl <url> [--ctl-token <secret>] <org/repo>
+sfs commit              --ctl <url> [--ctl-token <secret>] <org/repo> -m <message> [--expected-git-tree-oid <40-hex>]
+sfs commit-capabilities
+sfs flush               --ctl <url> [--ctl-token <secret>]
+sfs prefetch            --ctl <url> [--ctl-token <secret>] <org/repo> [dir]
+sfs stats               --ctl <url> [--ctl-token <secret>]
+sfs fsmonitor           --ctl <url> [--ctl-token <secret>] <org/repo> <version> <token>
 ```
+
+### Non-root Linux helper verification
+
+The kernel must expose writable `/dev/fuse`, permit the packaged helper's normal
+setuid operation (`NoNewPrivs=0`), and retain the necessary mount capability in
+the helper's bounding policy. `sfsd` never changes its UID or capabilities. A
+restricted host that forbids these standard helper operations fails closed;
+there is no root-shell or custom privilege fallback.
+
+The mount handshake and helper exit are each bounded to five seconds, with
+bounded post-kill reaping. A received device descriptor proves this invocation
+created a mount; if its helper then fails, standard caller-scoped unmount runs
+before returning the error. No failed handshake blindly unmounts an unproven,
+possibly live target. Every received FD is close-on-exec; malformed or multiple
+rights close all received descriptors. Unmount uses the same standard helper
+when direct unmount is denied.
+
+`src/fuse/mount_helper.zig` tests actual Unix descriptor passing, truncation,
+cleanup and helper deadlines on Linux. `scripts/fuse-helper-probe.zig` exercises
+real kernel mount/read/write/unmount as UID1000 with `CapPrm=CapEff=0`, backed by a
+literal SFS1 fixture.
+
+The mountpoint must be a real, existing directory writable/searchable by the
+`sfsd` user (the CLI may create its final component when the parent permits it).
+A non-root process cannot create `/s` beneath `/`; provision and own that path
+before launch. The helper path is fixed at `/usr/bin/fusermount3`, supplied by
+the distro `fuse3` package. The Linux lifecycle uses `/proc/self/mountinfo`,
+`statx`, `CLOCK_MONOTONIC`, and `close_range(..., CLOSE_RANGE_CLOEXEC)` (Linux 5.11+).
+Helper process ownership is atomic via `clone3(CLONE_PIDFD)`, `pidfd_send_signal`,
+and `waitid(P_PIDFD)`. Unsupported or blocked operations fail closed.
+
+Mount roots (tmpfs, bind mounts, and provisioned volumes) are supported: the
+visible mount is selected by kernel mount ID via `O_PATH` + `statx(AT_EMPTY_PATH)`
+and bound to the filesystem/source hash so a reused numeric mount ID is never
+confused with the original SFS instance. `openAndMountLinuxFuseTracked` returns
+both device FD and mount identity, and `unmountLinuxFuseIdentityChecked` confirms
+that exact SFS instance is gone without detaching foreign or underlying mounts.
+
+Build a native Linux probe with `zig build kernel-probe -Dtarget=<arch>-linux-musl`
+and run `zig build test-kernel` on a suitable native host. Set `SFS_RUN_KERNEL_TESTS=1`
+when running the Linux test executable to include the real post-mount helper-failure
+cleanup case. `scripts/fuse-mount-root-test.sh <probe> [unit-binary] <root|nonroot>`
+runs the isolated tmpfs mount-root integration suite inside a disposable Linux mount namespace.
+
+### Git post-commit interoperability
+
+`sfs commit org/repo -m "subject" --expected-git-tree-oid <lowercase-40-hex>`
+requests conditional publication of the entire publishable overlay only if its
+canonical Git tree equals the supplied tree (`.git` and `.jj` remain scratch).
+The CLI uses `/ctl/commit-verified/...`, and the daemon uses the Hub's
+`/v1/repos/.../commits/verified-tree` route with fail-closed behavior against older peers.
+`sfs commit-capabilities` prints `verified-git-tree-v1`.
+
+For scoped Hubs advertising `commitProtocol: "sandbox-generation-v1"`, commits
+first fsync a bounded (1 MiB), checksummed intent in `intent-*.commit` (never
+containing bearer credentials), freeze repository/scratch mutations, flush, and
+rebind while an outcome is unknown, refuse commits while a prior overlay flush
+has an unresolved next-generation mirror (`FlushOutcomeUnknown`), and reconcile
+live accepted receipts in-place preserving open handles and inode identities.
 
 ## License
 

@@ -71,6 +71,10 @@ pub const DaemonState = struct {
     vfs: *vfs_mod.Vfs,
     overlay_store: ?*disk_store.DiskOverlayStore = null,
     hydrated_ok: bool = false,
+    scoped_commit_protocol: bool = false,
+    scoped_fork_base: ?[]u8 = null,
+    pending_commit: ?[]u8 = null,
+    reconciling_commit: bool = false,
     sandbox_generation: u64 = 0,
     /// Non-zero when a previous `flushOverlayToHub` suffered an ambiguous transport error and
     /// Hub could not yet be probed: WAL2 + mount-index writes mirror to BOTH `sandbox_generation`
@@ -78,6 +82,8 @@ pub const DaemonState = struct {
     ambiguous_next_generation: u64 = 0,
 
     pub fn deinit(self: *DaemonState) void {
+        if (self.pending_commit) |bytes| self.allocator.free(bytes);
+        if (self.scoped_fork_base) |base| self.allocator.free(base);
         self.allocator.free(self.sandbox_id);
         self.allocator.free(self.actor);
         if (self.verified_principal) |p| self.allocator.free(p);
@@ -252,6 +258,7 @@ pub const DaemonState = struct {
     }
 
     pub fn flushOverlayToHub(self: *DaemonState) !usize {
+        if (self.pending_commit != null) return error.CommitOutcomeUnknown;
         if (!self.hydrated_ok) return error.NotHydrated;
 
         var json_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -463,6 +470,7 @@ pub const DaemonState = struct {
             ref: []const u8,
             baseCommitId: []const u8,
             writable: bool = false,
+            forkBaseCommitId: ?[]const u8 = null,
         };
         const OverlayJson = struct {
             repoId: []const u8,
@@ -474,6 +482,7 @@ pub const DaemonState = struct {
         };
         const SandboxJson = struct {
             callerActor: []const u8 = "",
+            commitProtocol: []const u8 = "",
             generation: u64 = 1,
             mounts: []MountJson = &.{},
             overlay: []OverlayJson = &.{},
@@ -489,6 +498,36 @@ pub const DaemonState = struct {
         else
             self.actor;
 
+        // A rebind must never expose a target whose durable publication is unresolved.
+        // Keep the current sandbox untouched and available; it is a different identity.
+        if (!std.mem.eql(u8, target_sandbox_id, self.sandbox_id)) {
+            if (self.overlay_store) |store| switch (store.loadCommitIntent(self.allocator, self.hub_url, effective_principal, target_sandbox_id)) {
+                .not_found => {},
+                .io_error => return error.IoFailed,
+                .ok => |bytes| {
+                    self.allocator.free(bytes);
+                    return error.PendingTargetCommit;
+                },
+            };
+        }
+        if (!self.reconciling_commit and std.mem.eql(u8, target_sandbox_id, self.sandbox_id)) {
+            if (self.pending_commit == null) {
+                if (self.overlay_store) |store| switch (store.loadCommitIntent(self.allocator, self.hub_url, effective_principal, target_sandbox_id)) {
+                    .not_found => {},
+                    .io_error => return error.IoFailed,
+                    .ok => |bytes| self.pending_commit = bytes,
+                };
+            }
+            if (self.pending_commit != null) {
+                try self.setVerifiedPrincipal(effective_principal);
+                const receipt = self.reconcileCommitIntent() catch |err| {
+                    if (err == error.CommitRejected) return self.hydrateSandboxAtomic(target_sandbox_id, false);
+                    return err;
+                };
+                self.allocator.free(receipt);
+                return self.hydrateSandboxAtomic(target_sandbox_id, false);
+            }
+        }
         var staged_repos: std.StringHashMapUnmanaged(*vfs_mod.MountedRepo) = .{};
         errdefer {
             var it = staged_repos.iterator();
@@ -698,6 +737,11 @@ pub const DaemonState = struct {
         self.vfs.clearInodesExceptRoot();
 
         self.hydrated_ok = true;
+        const fork_base = if (parsed.value.mounts.len == 1) parsed.value.mounts[0].forkBaseCommitId else null;
+        const fork_copy = if (fork_base) |base| try self.allocator.dupe(u8, base) else null;
+        if (self.scoped_fork_base) |old| self.allocator.free(old);
+        self.scoped_fork_base = fork_copy;
+        self.scoped_commit_protocol = std.mem.eql(u8, parsed.value.commitProtocol, "sandbox-generation-v1");
         self.sandbox_generation = parsed.value.generation;
         return applied_count;
     }
@@ -708,6 +752,7 @@ pub const DaemonState = struct {
 
     pub fn rebindSandbox(self: *DaemonState, new_sandbox_id: []const u8) !usize {
         if (!manifest_mod.isSafeIdentifier(new_sandbox_id)) return error.InvalidResponse;
+        if (self.pending_commit != null) return error.CommitOutcomeUnknown;
         const new_id_copy = try self.allocator.dupe(u8, new_sandbox_id);
         errdefer self.allocator.free(new_id_copy);
         // Require a confirmed Hub flush OR complete local WAL2 + mount-index checkpoint whenever ANY
@@ -727,7 +772,167 @@ pub const DaemonState = struct {
         return count;
     }
 
+    fn freezePublication(self: *DaemonState, frozen: bool) void {
+        self.vfs.publication_frozen = frozen;
+        var iterator = self.vfs.repos.valueIterator();
+        while (iterator.next()) |mounted| mounted.*.overlay.publication_frozen = frozen;
+    }
+
+    fn clearCommitIntent(self: *DaemonState) !void {
+        if (self.pending_commit == null) return;
+        const store = self.overlay_store orelse return error.IoFailed;
+        const principal = self.walPrincipal() orelse return error.AccessDenied;
+        if (!store.removeCommitIntent(self.hub_url, principal, self.sandbox_id)) return error.IoFailed;
+        self.allocator.free(self.pending_commit.?);
+        self.pending_commit = null;
+        self.freezePublication(false);
+    }
+
+    fn prepareCommitIntent(self: *DaemonState, path: []const u8, body: []const u8) !void {
+        if (!self.scoped_commit_protocol) return;
+        const store = self.overlay_store orelse return error.IoFailed;
+        const principal = self.walPrincipal() orelse return error.AccessDenied;
+        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer payload.deinit(self.allocator);
+        try payload.appendSlice(self.allocator, "{\"path\":");
+        try http_client.appendJsonString(self.allocator, &payload, path);
+        try payload.appendSlice(self.allocator, ",\"forkBaseCommitId\":");
+        try http_client.appendJsonString(self.allocator, &payload, self.scoped_fork_base orelse return error.InvalidResponse);
+        try payload.appendSlice(self.allocator, ",\"body\":");
+        try http_client.appendJsonString(self.allocator, &payload, body);
+        try payload.append(self.allocator, '}');
+        if (payload.items.len > 1024 * 1024 - 32) return error.CommitIntentTooLarge;
+        const bytes = try self.allocator.alloc(u8, 32 + payload.items.len);
+        var transferred = false;
+        errdefer if (!transferred) self.allocator.free(bytes);
+        std.crypto.hash.sha2.Sha256.hash(payload.items, bytes[0..32], .{});
+        @memcpy(bytes[32..], payload.items);
+        const report = self.persistAllLocalWalsStrict();
+        if (report.failed != 0) return error.IoFailed;
+        self.pending_commit = bytes;
+        transferred = true;
+        self.freezePublication(true);
+        if (!store.saveCommitIntent(self.hub_url, principal, self.sandbox_id, bytes)) {
+            return self.failedIntentSave();
+        }
+    }
+
+    fn failedIntentSave(self: *DaemonState) !void {
+        // Atomic rename may have landed even when directory fsync failed. Only
+        // confirmed unlink+directory fsync permits new writes after this error.
+        self.clearCommitIntent() catch return error.CommitOutcomeUnknown;
+        return error.IoFailed;
+    }
+
+    const CommitIntent = struct { path: []const u8, body: []const u8, forkBaseCommitId: ?[]const u8 = null };
+
+    fn parseCommitIntent(self: *DaemonState) !std.json.Parsed(CommitIntent) {
+        const bytes = self.pending_commit orelse return error.InvalidCommitIntent;
+        if (bytes.len < 32 or bytes.len > 1024 * 1024) return error.InvalidCommitIntent;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes[32..], &digest, .{});
+        if (!std.mem.eql(u8, &digest, bytes[0..32])) return error.InvalidCommitIntent;
+        const parsed = try std.json.parseFromSlice(CommitIntent, self.allocator, bytes[32..], .{});
+        errdefer parsed.deinit();
+        if (!std.mem.startsWith(u8, parsed.value.path, "/v1/repos/") or
+            !(std.mem.endsWith(u8, parsed.value.path, "/commits") or std.mem.endsWith(u8, parsed.value.path, "/commits/verified-tree"))) return error.InvalidCommitIntent;
+        return parsed;
+    }
+
+    fn proveRejectedCommit(self: *DaemonState, intent: CommitIntent, error_body: []const u8) !bool {
+        const ErrorBody = struct { tag: []const u8 = "", code: []const u8 = "" };
+        const rejected = std.json.parseFromSlice(ErrorBody, self.allocator, error_body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer rejected.deinit();
+        if (!std.mem.eql(u8, rejected.value.tag, "HubInvalidInputError") or
+            !std.mem.eql(u8, rejected.value.code, "verified_tree_candidate_rejected")) return false;
+        const Original = struct { expectedGeneration: u64, baseCommitId: []const u8, targetRef: []const u8, expectedGitTreeOid: []const u8 };
+        const original = std.json.parseFromSlice(Original, self.allocator, intent.body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer original.deinit();
+        const fork_base = intent.forkBaseCommitId orelse return false;
+        if (!validGitTreeOid(original.value.expectedGitTreeOid)) return false;
+        const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id});
+        defer self.allocator.free(path);
+        const response = http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "") catch return false;
+        defer self.allocator.free(response.body);
+        if (response.status != 200) return false;
+        const Mount = struct { repoId: []const u8, ref: []const u8, baseCommitId: []const u8, forkBaseCommitId: ?[]const u8 = null, writable: bool = false };
+        const Sandbox = struct { callerActor: []const u8, commitProtocol: []const u8, generation: u64, mounts: []Mount };
+        const sandbox = std.json.parseFromSlice(Sandbox, self.allocator, response.body, .{ .ignore_unknown_fields = true }) catch return false;
+        defer sandbox.deinit();
+        const principal = self.walPrincipal() orelse return false;
+        if (!std.mem.eql(u8, sandbox.value.callerActor, principal) or
+            !std.mem.eql(u8, sandbox.value.commitProtocol, "sandbox-generation-v1") or
+            sandbox.value.generation != original.value.expectedGeneration or sandbox.value.mounts.len != 1) return false;
+        const mount = sandbox.value.mounts[0];
+        const expected_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits/verified-tree", .{mount.repoId});
+        defer self.allocator.free(expected_path);
+        // Both the mismatch and all authority/base checks describe this exact,
+        // immutable request. Any delayed identical request necessarily rejects.
+        return mount.writable and std.mem.eql(u8, expected_path, intent.path) and
+            std.mem.eql(u8, mount.ref, original.value.targetRef) and
+            std.mem.eql(u8, mount.baseCommitId, original.value.baseCommitId) and
+            std.mem.eql(u8, mount.forkBaseCommitId orelse return false, fork_base);
+    }
+
+    fn reconcileCommitIntent(self: *DaemonState) anyerror![]u8 {
+        const parsed = try self.parseCommitIntent();
+        defer parsed.deinit();
+        self.freezePublication(true);
+        const response = http_client.httpRequest(self.allocator, self.hub_url, "POST", parsed.value.path, self.actor, self.bearer_token, "application/json", parsed.value.body) catch return error.CommitOutcomeUnknown;
+        errdefer self.allocator.free(response.body);
+        if (response.status == 400 and try self.proveRejectedCommit(parsed.value, response.body)) {
+            try self.clearCommitIntent();
+            return error.CommitRejected;
+        }
+        // A rejection of a replay (for example an expired credential) does not
+        // prove that the original request was rejected. Retain intent and freeze.
+        if (response.status != 200 and response.status != 201) return error.CommitOutcomeUnknown;
+        const Receipt = struct { commitId: []const u8, sandboxGeneration: u64 };
+        const receipt = std.json.parseFromSlice(Receipt, self.allocator, response.body, .{ .ignore_unknown_fields = true }) catch return error.CommitAcceptedRecoveryRequired;
+        defer receipt.deinit();
+        if (self.hydrated_ok) {
+            var iterator = self.vfs.repos.valueIterator();
+            while (iterator.next()) |mounted| {
+                const path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits{s}", .{ mounted.*.repo_id, if (std.mem.endsWith(u8, parsed.value.path, "/verified-tree")) "/verified-tree" else "" });
+                defer self.allocator.free(path);
+                if (std.mem.eql(u8, path, parsed.value.path)) return self.applyCommitReceipt(mounted.*, response.body);
+            }
+            return error.CommitAcceptedRecoveryRequired;
+        }
+        self.reconciling_commit = true;
+        defer self.reconciling_commit = false;
+        _ = self.hydrateSandboxAtomic(self.sandbox_id, false) catch return error.CommitAcceptedRecoveryRequired;
+        try self.clearCommitIntent();
+        return response.body;
+    }
+
     pub fn commitRepo(self: *DaemonState, repo_id: []const u8, message: []const u8) ![]u8 {
+        return self.commitRepoExpected(repo_id, message, null);
+    }
+
+    pub fn commitRepoExpected(self: *DaemonState, repo_id: []const u8, message: []const u8, expected_git_tree: ?[]const u8) ![]u8 {
+        if (expected_git_tree) |oid| if (!validGitTreeOid(oid)) {
+            return error.InvalidGitTreeOid;
+        };
+        if (self.pending_commit != null) {
+            const intent = try self.parseCommitIntent();
+            defer intent.deinit();
+            const Expected = struct { message: []const u8, expectedGitTreeOid: ?[]const u8 = null };
+            const original = try std.json.parseFromSlice(Expected, self.allocator, intent.value.body, .{ .ignore_unknown_fields = true });
+            defer original.deinit();
+            const path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits{s}", .{ repo_id, if (expected_git_tree != null) "/verified-tree" else "" });
+            defer self.allocator.free(path);
+            if (!std.mem.eql(u8, path, intent.value.path) or !std.mem.eql(u8, message, original.value.message) or
+                !std.meta.eql(expected_git_tree == null, original.value.expectedGitTreeOid == null) or
+                (if (expected_git_tree) |oid| !std.mem.eql(u8, oid, original.value.expectedGitTreeOid.?) else false)) return error.CommitPendingDifferentRequest;
+            return self.reconcileCommitIntent();
+        }
+        if (self.scoped_commit_protocol and self.ambiguous_next_generation != 0) return error.FlushOutcomeUnknown;
+        if ((expected_git_tree != null or self.scoped_commit_protocol) and self.vfs.repos.count() != 1) return error.MultipleMountedRepos;
+        // The host already serializes ctl and FUSE/NFS with one OsMutex. Freeze
+        // before the snapshot as an explicit invariant, including failure paths.
+        if (self.scoped_commit_protocol) self.freezePublication(true);
+        errdefer if (self.scoped_commit_protocol and self.pending_commit == null) self.freezePublication(false);
         const mounted = self.vfs.repos.get(repo_id) orelse return error.NotFound;
         const dirty = try mounted.overlay.exportDirtyDelta(self.allocator);
         defer overlay_mod.RepoOverlay.freeDirtyDelta(self.allocator, dirty);
@@ -735,7 +940,13 @@ pub const DaemonState = struct {
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
 
-        try body.appendSlice(self.allocator, "{\"baseCommitId\":");
+        try body.appendSlice(self.allocator, "{");
+        if (self.scoped_commit_protocol and self.sandbox_generation > 0) {
+            const generation_field = try std.fmt.allocPrint(self.allocator, "\"expectedGeneration\":{d},", .{self.sandbox_generation});
+            defer self.allocator.free(generation_field);
+            try body.appendSlice(self.allocator, generation_field);
+        }
+        try body.appendSlice(self.allocator, "\"baseCommitId\":");
         try http_client.appendJsonString(self.allocator, &body, mounted.base_commit_id);
         try body.appendSlice(self.allocator, ",\"expectedHeadCommitId\":");
         try http_client.appendJsonString(self.allocator, &body, mounted.base_commit_id);
@@ -743,6 +954,10 @@ pub const DaemonState = struct {
         try http_client.appendJsonString(self.allocator, &body, mounted.ref_name);
         try body.appendSlice(self.allocator, ",\"message\":");
         try http_client.appendJsonString(self.allocator, &body, message);
+        if (expected_git_tree) |oid| {
+            try body.appendSlice(self.allocator, ",\"expectedGitTreeOid\":");
+            try http_client.appendJsonString(self.allocator, &body, oid);
+        }
         try body.appendSlice(self.allocator, ",\"delta\":[");
 
         for (dirty, 0..) |d, i| {
@@ -767,21 +982,44 @@ pub const DaemonState = struct {
         }
         try body.appendSlice(self.allocator, "]}");
 
-        const commit_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits", .{repo_id});
+        const commit_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits{s}", .{ repo_id, if (expected_git_tree != null) "/verified-tree" else "" });
         defer self.allocator.free(commit_path);
-        const resp = try http_client.httpRequest(self.allocator, self.hub_url, "POST", commit_path, self.actor, self.bearer_token, "application/json", body.items);
+        try self.prepareCommitIntent(commit_path, body.items);
+        const resp = http_client.httpRequest(self.allocator, self.hub_url, "POST", commit_path, self.actor, self.bearer_token, "application/json", body.items) catch |err| {
+            if (self.pending_commit != null) return error.CommitOutcomeUnknown;
+            return err;
+        };
         // Single owner on error paths (NO double-free!)
         errdefer self.allocator.free(resp.body);
+        if (resp.status >= 400 and resp.status < 500 and resp.status != 408) try self.clearCommitIntent();
         if (resp.status == 401 or resp.status == 403) return error.AccessDenied;
         if (resp.status == 409) return error.Conflict;
-        if (resp.status != 200 and resp.status != 201) return error.HttpError;
+        if (resp.status >= 400 and resp.status < 500 and resp.status != 408) return error.CommitRejected;
+        if (resp.status != 200 and resp.status != 201) return if (self.pending_commit != null) error.CommitOutcomeUnknown else error.HttpError;
 
+        return self.applyCommitReceipt(mounted, resp.body);
+    }
+
+    // Preserve the current MountedRepo, inode table, CWDs and scratch editors.
+    // Only a real sandbox rebind replaces the VFS identity.
+    fn applyCommitReceipt(self: *DaemonState, mounted: *vfs_mod.MountedRepo, response_body: []u8) anyerror![]u8 {
         // Parse the EXACT returned commitId and fetch its pinned manifest (never mutable ref!)
-        const CommitRespJson = struct { commitId: []const u8 };
-        const parsed = std.json.parseFromSlice(CommitRespJson, self.allocator, resp.body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
+        const CommitRespJson = struct { commitId: []const u8, sandboxGeneration: ?u64 = null };
+        const parsed = std.json.parseFromSlice(CommitRespJson, self.allocator, response_body, .{ .ignore_unknown_fields = true }) catch return if (self.pending_commit != null) error.CommitAcceptedRecoveryRequired else error.InvalidResponse;
         defer parsed.deinit();
 
-        var loaded = try self.backend.loadRepoAtCommit(self.allocator, mounted.org, mounted.name, mounted.ref_name, parsed.value.commitId);
+        if (parsed.value.sandboxGeneration) |generation| {
+            if (generation == self.sandbox_generation and std.mem.eql(u8, mounted.base_commit_id, parsed.value.commitId)) {
+                if (self.overlay_store != null and !self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
+                try self.clearCommitIntent();
+                return response_body;
+            }
+            if (self.sandbox_generation == std.math.maxInt(u64) or generation != self.sandbox_generation + 1) return error.CommitAcceptedRecoveryRequired;
+        }
+        var loaded = self.backend.loadRepoAtCommit(self.allocator, mounted.org, mounted.name, mounted.ref_name, parsed.value.commitId) catch |err| {
+            if (self.pending_commit != null) return error.CommitAcceptedRecoveryRequired;
+            return err;
+        };
         var base_transferred = false;
         errdefer if (!base_transferred) {
             loaded.manifest.deinit();
@@ -790,6 +1028,7 @@ pub const DaemonState = struct {
         };
         try mounted.overlay.advanceBase(loaded.manifest, true);
         base_transferred = true;
+        mounted.overlay.setWritable(loaded.writable);
         if (self.overlay_store) |store| {
             if (self.walPrincipal()) |principal| {
                 store.removeWalScoped(
@@ -816,12 +1055,25 @@ pub const DaemonState = struct {
         self.allocator.free(loaded.ref_name);
         mounted.base_commit_id = loaded.base_commit_id;
         mounted.hydrated_clock = mounted.overlay.clock;
+        if (parsed.value.sandboxGeneration) |generation| {
+            // The scoped Hub atomically advanced this exact base and removed its
+            // persisted draft. Never GET-latest then overwrite a newer generation.
+            self.sandbox_generation = generation;
+            self.ambiguous_next_generation = 0;
+            // No second publication is needed. The next explicit flush uses this
+            // receipt generation as its CAS. A crash before here hydrates the
+            // server's new generation and cannot replay old-generation WAL.
+            if (self.overlay_store != null and !self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
+            try self.clearCommitIntent();
+            return response_body;
+        }
+        if (self.scoped_commit_protocol) return error.CommitAcceptedRecoveryRequired;
         // Flush updated sandbox mount baseCommitId to Hub; if Hub flush fails, durably persist BOTH
         // the clean WAL2 at the new base and the local mount index (failing if neither succeeds)!
         _ = self.flushOverlayToHub() catch {
             if (!self.saveRepoWalAndIndex(mounted)) return error.IoFailed;
         };
-        return resp.body;
+        return response_body;
     }
 
     pub fn prefetchRepoDir(self: *DaemonState, repo_id: []const u8, dir_path: []const u8) !usize {
@@ -1106,8 +1358,8 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         http_client.appendJsonString(alloc, &out, mounted.base_commit_id) catch return .{ .status = 500, .body = &.{} };
         const mid = std.fmt.allocPrint(
             alloc,
-            ",\"instanceId\":{d},\"clock\":{d},\"lastDeleteClock\":{d},\"writable\":{s},\"dirty\":[",
-            .{ state.vfs.instance_id, mounted.overlay.clock, mounted.overlay.last_delete_clock, if (mounted.overlay.writable) "true" else "false" },
+            ",\"instanceId\":{d},\"clock\":{d},\"lastDeleteClock\":{d},\"writable\":{s},\"publicationFrozen\":{s},\"dirty\":[",
+            .{ state.vfs.instance_id, mounted.overlay.clock, mounted.overlay.last_delete_clock, if (mounted.overlay.writable) "true" else "false", if (mounted.overlay.publication_frozen) "true" else "false" },
         ) catch return .{ .status = 500, .body = &.{} };
         defer alloc.free(mid);
         out.appendSlice(alloc, mid) catch return .{ .status = 500, .body = &.{} };
@@ -1129,21 +1381,32 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         return .{ .status = 200, .body = out.toOwnedSlice(alloc) catch &.{} };
     }
 
-    if (std.mem.eql(u8, method, "POST") and std.mem.startsWith(u8, raw_path, "/ctl/commit/")) {
-        const repo_id = raw_path["/ctl/commit/".len..];
+    const verified_commit = std.mem.startsWith(u8, raw_path, "/ctl/commit-verified/");
+    if (std.mem.eql(u8, method, "POST") and (verified_commit or std.mem.startsWith(u8, raw_path, "/ctl/commit/"))) {
+        const prefix: []const u8 = if (verified_commit) "/ctl/commit-verified/" else "/ctl/commit/";
+        const repo_id = raw_path[prefix.len..];
         if (!isValidRepoId(repo_id)) {
             return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_repo_id\"}") catch &.{} };
         }
-        const MsgJson = struct { message: []const u8 = "commit from sfs" };
+        const MsgJson = struct { message: []const u8 = "commit from sfs", expectedGitTreeOid: ?[]const u8 = null };
         const parsed = std.json.parseFromSlice(MsgJson, alloc, if (body.len > 0) body else "{}", .{ .ignore_unknown_fields = true }) catch {
             return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
         };
         defer parsed.deinit();
-        const commit_json = state.commitRepo(repo_id, parsed.value.message) catch |err| {
+        if ((verified_commit and parsed.value.expectedGitTreeOid == null) or
+            (if (parsed.value.expectedGitTreeOid) |oid| !validGitTreeOid(oid) else false))
+        {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_git_tree_oid\"}") catch &.{} };
+        }
+        const commit_json = state.commitRepoExpected(repo_id, parsed.value.message, parsed.value.expectedGitTreeOid) catch |err| {
             const st: u16 = switch (err) {
                 error.AccessDenied => 403,
                 error.NotFound => 404,
                 error.Conflict => 409,
+                error.MultipleMountedRepos, error.CommitPendingDifferentRequest => 409,
+                error.CommitRejected => 400,
+                error.CommitOutcomeUnknown, error.CommitAcceptedRecoveryRequired, error.FlushOutcomeUnknown => 503,
+                error.CommitIntentTooLarge => 413,
                 else => 500,
             };
             const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"commit_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
@@ -1167,6 +1430,7 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
                 error.AccessDenied => 403,
                 error.Conflict => 409,
                 error.InvalidResponse => 400,
+                error.CommitOutcomeUnknown => 503,
                 else => 500,
             };
             const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"rebind_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
@@ -1177,6 +1441,12 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
     }
 
     return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"not_found\"}") catch &.{} };
+}
+/// SHA-1 Git tree identity, deliberately canonical at both CLI and control ingress.
+pub fn validGitTreeOid(oid: []const u8) bool {
+    if (oid.len != 40) return false;
+    for (oid) |char| if (!(char >= '0' and char <= '9') and !(char >= 'a' and char <= 'f')) return false;
+    return true;
 }
 
 test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer-Encoding rejected, and sandboxId/repoId traversal blocked" {
@@ -1386,4 +1656,99 @@ test "Control plane enforces ctl_token bearer auth and strict Content-Length par
     const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{tmp_cache}, 0);
     defer alloc.free(ca_z);
     _ = c.rmdir(ca_z.ptr);
+}
+
+test "verified Git tree OID accepts only canonical SHA-1" {
+    try std.testing.expect(validGitTreeOid("0123456789abcdef0123456789abcdef01234567"));
+    for ([_][]const u8{ "", "abc", "0123456789ABCDEF0123456789abcdef01234567", "g123456789abcdef0123456789abcdef01234567", "0123456789abcdef0123456789abcdef012345678" }) |oid| {
+        try std.testing.expect(!validGitTreeOid(oid));
+    }
+}
+
+test "verified commit rejects malformed identities and multi-repo before touching repository state" {
+    const alloc = std.testing.allocator;
+    var vfs: vfs_mod.Vfs = undefined;
+    vfs.repos = .{};
+    defer vfs.repos.deinit(alloc);
+    var state: DaemonState = undefined;
+    state.allocator = alloc;
+    state.ctl_token = null;
+    state.vfs = &vfs;
+    state.pending_commit = null;
+    state.scoped_commit_protocol = false;
+    const bodies = [_][]const u8{
+        "{}",
+        "{\"expectedGitTreeOid\":\"ABCDEF0123456789abcdef0123456789abcdef0123\"}",
+        "{\"expectedGitTreeOid\":\"abc\"}",
+        "{\"expectedGitTreeOid\":null}",
+    };
+    for (bodies) |body| {
+        const request = ParsedControlRequest{ .allocator = alloc, .raw = undefined, .method = "POST", .path = "/ctl/commit-verified/acme/demo", .body = body, .auth_bearer = null };
+        const response = dispatchControlRequest(&state, &request);
+        defer alloc.free(response.body);
+        try std.testing.expectEqual(@as(u16, 400), response.status);
+    }
+    // Sentinel repositories are intentionally never dereferenced. The rejection
+    // must precede dirty export, blob upload or remote publication.
+    try vfs.repos.put(alloc, "acme/demo", undefined);
+    try vfs.repos.put(alloc, "acme/other", undefined);
+    try std.testing.expectError(error.MultipleMountedRepos, state.commitRepoExpected("acme/demo", "subject", "0123456789abcdef0123456789abcdef01234567"));
+}
+
+test "commit intent rejects corrupt metadata before any transport" {
+    const alloc = std.testing.allocator;
+    var state: DaemonState = undefined;
+    state.allocator = alloc;
+    const bytes = try alloc.alloc(u8, 40);
+    defer alloc.free(bytes);
+    @memset(bytes, 0);
+    state.pending_commit = bytes;
+    try std.testing.expectError(error.InvalidCommitIntent, state.parseCommitIntent());
+}
+
+test "post-rename intent save failure permits writes only after confirmed removal" {
+    const alloc = std.testing.allocator;
+    const directory = try std.fmt.allocPrint(alloc, "/tmp/sfs-intent-cleanup-{d}", .{std.c.getpid()});
+    defer alloc.free(directory);
+    var store = disk_store.DiskOverlayStore.init(alloc, directory);
+    var vfs: vfs_mod.Vfs = undefined;
+    vfs.repos = .{};
+    var state: DaemonState = undefined;
+    state.allocator = alloc;
+    state.vfs = &vfs;
+    state.overlay_store = &store;
+    state.hub_url = @constCast("hub");
+    state.actor = @constCast("actor");
+    state.sandbox_id = @constCast("sandbox");
+    state.verified_principal = null;
+    state.bearer_token = null;
+    // Real residual file represents rename having landed before fsync failed.
+    try std.testing.expect(store.saveCommitIntent("hub", "actor", "sandbox", "residual intent"));
+    state.pending_commit = try alloc.dupe(u8, "residual intent");
+    state.freezePublication(true);
+    try std.testing.expectError(error.IoFailed, state.failedIntentSave());
+    try std.testing.expect(state.pending_commit == null);
+    try std.testing.expect(!vfs.publication_frozen);
+    try std.testing.expect(store.loadCommitIntent(alloc, "hub", "actor", "sandbox") == .not_found);
+    // An unavailable cleanup service cannot claim that the renamed file vanished.
+    try std.testing.expect(store.saveCommitIntent("hub", "actor", "sandbox", "residual intent"));
+    state.pending_commit = try alloc.dupe(u8, "residual intent");
+    state.freezePublication(true);
+    state.overlay_store = null;
+    try std.testing.expectError(error.CommitOutcomeUnknown, state.failedIntentSave());
+    try std.testing.expect(state.pending_commit != null);
+    try std.testing.expect(vfs.publication_frozen);
+    state.overlay_store = &store;
+    try state.clearCommitIntent();
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}", .{directory}, 0);
+    defer alloc.free(path);
+    _ = std.c.rmdir(path);
+}
+
+test "scoped commit refuses unresolved flush before snapshot or publication" {
+    var state: DaemonState = undefined;
+    state.pending_commit = null;
+    state.scoped_commit_protocol = true;
+    state.ambiguous_next_generation = 2;
+    try std.testing.expectError(error.FlushOutcomeUnknown, state.commitRepoExpected("acme/demo", "subject", null));
 }

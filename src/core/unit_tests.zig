@@ -358,7 +358,6 @@ test "Pass 2 fixes: RENAME_EXCHANGE file<->symlink, mode 0000, WAL2 atomic repla
     try std.testing.expect(vfs.pathForInode(1) != null);
     try std.testing.expect(vfs.instance_id != prev_inst);
 }
-
 test "Neon audit fixes: ghost lower files beneath replaced file/symlink, Vfs org/repo traversal guard, symlink NUL rejection, and strict WAL2 payload checks" {
     const alloc = std.testing.allocator;
     const sha_sec = overlay_mod.computeSha256("lower-secret");
@@ -440,4 +439,44 @@ test "Neon audit fixes: ghost lower files beneath replaced file/symlink, Vfs org
     try std.testing.expectError(error.InvalidPath, vfs.getattr(".."));
     try std.testing.expectError(error.InvalidPath, vfs.getattr("org/../victim"));
     try std.testing.expectError(error.InvalidPath, vfs.getattr("org/repo?x=1"));
+}
+
+test "ambiguous publication freezes all user mutations including scratch until reconciliation" {
+    const alloc = std.testing.allocator;
+    var blobs = StaticBlobs{ .allocator = alloc, .data = "" };
+    var overlay = overlay_mod.RepoOverlay.init(alloc, manifest_mod.Manifest.initEmpty(alloc), true, blobs.source());
+    defer overlay.deinit();
+    try overlay.createFile("file", 0o644, "before");
+    try overlay.mkdir("dir", 0o755);
+    try overlay.mkdir(".git", 0o755);
+    overlay.publication_frozen = true;
+    try std.testing.expectError(error.AccessDenied, overlay.createFile("later", 0o644, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.createFile(".git/later", 0o644, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.writeAt("file", 0, "lost"));
+    try std.testing.expectError(error.AccessDenied, overlay.truncate("file", 0));
+    try std.testing.expectError(error.AccessDenied, overlay.chmod("file", 0o755));
+    try std.testing.expectError(error.AccessDenied, overlay.mkdir("later", 0o755));
+    try std.testing.expectError(error.AccessDenied, overlay.symlink("later", "file"));
+    try std.testing.expectError(error.AccessDenied, overlay.unlink("file"));
+    try std.testing.expectError(error.AccessDenied, overlay.rmdir("dir"));
+    try std.testing.expectError(error.AccessDenied, overlay.rename("file", "later"));
+    const retained = try overlay.readFile(alloc, "file");
+    defer alloc.free(retained);
+    try std.testing.expectEqualStrings("before", retained);
+    overlay.publication_frozen = false;
+    _ = try overlay.writeAt("file", 0, "after!");
+}
+
+test "publication freeze refuses lazy repository and package mounts before loader effects" {
+    const alloc = std.testing.allocator;
+    var vfs: vfs_mod.Vfs = undefined;
+    vfs.allocator = alloc;
+    vfs.repos = .{};
+    vfs.stores = .{};
+    vfs.publication_frozen = true;
+    // Loader is deliberately absent: the global gate must precede any I/O.
+    try std.testing.expectError(error.AccessDenied, vfs.ensureRepoMounted("other", "repo"));
+    try std.testing.expectError(error.AccessDenied, vfs.ensureStoreMounted("pnpm"));
+    try std.testing.expectEqual(@as(usize, 0), vfs.repos.count());
+    try std.testing.expectEqual(@as(usize, 0), vfs.stores.count());
 }
