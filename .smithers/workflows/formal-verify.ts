@@ -27,7 +27,7 @@ const zigFuseWasmFuzz = CiJob.make("zig-fuse-wasm-fuzz", {
     {
       name: "zig-test-and-fuzz",
       run: "if command -v zig >/dev/null 2>&1; then zig build test && zig build fuzz; else echo 'zig not installed on runner; skipping zig test/fuzz'; fi",
-      timeoutSeconds: 900
+      timeoutSeconds: 600
     }
   ]
 })
