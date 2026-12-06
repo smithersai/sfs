@@ -48,7 +48,7 @@ jobs:
       - name: Run Zig unit, simulation, FUSE & NFSv3 tests
         run: zig build test
 
-      - name: Run 45,000-case wire-protocol & stateful oracle fuzzer
+      - name: Run path, wire-protocol & stateful oracle fuzzer
         run: zig build fuzz
 
       - name: Run reproducible ReleaseFast benchmark smoke

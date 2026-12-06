@@ -6,7 +6,7 @@
   - Mutable Layer 3 CitC Copy-on-Write overlay (`Overlay`) with whiteout tombstones,
     ancestor shadowing, scratch-path isolation, read-only ACLs, `advanceBase`, and WAL recovery.
 
-  Every theorem below is proven with ZERO `sorry`s and checked by `lake build`.
+  Every theorem below is proven without placeholders and checked by `lake build`.
 -/
 
 namespace SfsFormal

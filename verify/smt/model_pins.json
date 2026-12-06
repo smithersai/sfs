@@ -1,0 +1,10 @@
+{
+  "src/core/manifest.zig": "43fbcd0fb487ccaf9f5acd3f6021f861b7545e1f948e64a9bc387e35524ef63f",
+  "src/core/overlay.zig": "1e85e53bbeb530555eb4e8e7af6e9fc17fac6d1bb010b1cb064c9537aaae6f1d",
+  "src/ctl/server.zig": "8e83acceaebe0a29f7c915ba008068bec5792bbc3cf01d23444491dcbd4f7d8b",
+  "src/fuse/linux.zig": "1dbe4486d48cde69c5e825f6bde99bb8d27cb228db39e5bfda541c2c3c4fafd3",
+  "verify/smt/proofs/fuse.smt2": "8cac2466c96c53cba0aca97eee24f5f55a077be7c3afc1f82bd2d7162d489f59",
+  "verify/smt/proofs/http.smt2": "d408d8b7f69b9329dd57a3a99b326d748d9ca6c4c582e16f7e317d2b5ff08192",
+  "verify/smt/proofs/tree.smt2": "c791b7d8136939c95ee8d4ba553be4c44cecdf3d0f74bbe0cef4985d0c10eecc",
+  "verify/smt/proofs/whiteout.smt2": "e61e863374ce3ee88f8558b0a159359003470d3524b1d81ddf939d8f544b7dd8"
+}

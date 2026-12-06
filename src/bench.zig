@@ -27,6 +27,7 @@ const BenchStats = struct {
     min_ns: f64,
     p50_ns: f64,
     p95_ns: f64,
+    iqr_ns: f64,
     p99_ns: f64,
     mean_ns: f64,
     ops_per_sec: f64,
@@ -70,6 +71,7 @@ fn summarizeSamples(
         .min_ns = @as(f64, @floatFromInt(samples[0])) / denom_ops,
         .p50_ns = @as(f64, @floatFromInt(samples[percentileIdx(samples.len, 50)])) / denom_ops,
         .p95_ns = @as(f64, @floatFromInt(samples[percentileIdx(samples.len, 95)])) / denom_ops,
+        .iqr_ns = @as(f64, @floatFromInt(samples[percentileIdx(samples.len, 75)] - samples[percentileIdx(samples.len, 25)])) / denom_ops,
         .p99_ns = @as(f64, @floatFromInt(samples[percentileIdx(samples.len, 99)])) / denom_ops,
         .mean_ns = mean_ns,
         .ops_per_sec = ops_per_sec,
@@ -111,6 +113,13 @@ fn buildSyntheticManifest(alloc: std.mem.Allocator, file_count: usize) ![]u8 {
 }
 
 fn benchDecode(alloc: std.mem.Allocator, name: []const u8, raw: []const u8, warmup: usize, comptime sample_count: usize) !BenchStats {
+    {
+        var decoded = try manifest_mod.Manifest.decode(alloc, raw);
+        defer decoded.deinit();
+        const encoded = try manifest_mod.encode(alloc, decoded.entries);
+        defer alloc.free(encoded);
+        if (!std.mem.eql(u8, encoded, raw)) return error.ManifestParity;
+    }
     for (0..warmup) |_| {
         var m = try manifest_mod.Manifest.decode(alloc, raw);
         std.mem.doNotOptimizeAway(m.entries.len);
@@ -310,7 +319,7 @@ pub fn main(init: std.process.Init) !void {
     for (all_stats, 0..) |st, idx| {
         const entry = try std.fmt.allocPrint(
             alloc,
-            "{s}{{\"name\":\"{s}\",\"warmup\":{d},\"samples\":{d},\"batchOps\":{d},\"minUs\":{d:.3},\"p50Us\":{d:.3},\"p95Us\":{d:.3},\"p99Us\":{d:.3},\"meanUs\":{d:.3},\"opsPerSec\":{d:.1}}}",
+            "{s}{{\"name\":\"{s}\",\"warmup\":{d},\"samples\":{d},\"batchOps\":{d},\"minUs\":{d:.3},\"p50Us\":{d:.3},\"p95Us\":{d:.3},\"iqrUs\":{d:.3},\"p99Us\":{d:.3},\"meanUs\":{d:.3},\"opsPerSec\":{d:.1}}}",
             .{
                 if (idx == 0) "" else ",",
                 st.name,
@@ -320,6 +329,7 @@ pub fn main(init: std.process.Init) !void {
                 st.min_ns / 1000.0,
                 st.p50_ns / 1000.0,
                 st.p95_ns / 1000.0,
+                st.iqr_ns / 1000.0,
                 st.p99_ns / 1000.0,
                 st.mean_ns / 1000.0,
                 st.ops_per_sec,

@@ -353,6 +353,7 @@ test "SFS1 manifest encode/decode round-trip and directory index" {
     const encoded = try encode(alloc, &input);
     defer alloc.free(encoded);
 
+    try std.testing.checkAllAllocationFailures(alloc, decodeForOom, .{encoded});
     var m = try Manifest.decode(alloc, encoded);
     defer m.deinit();
 
@@ -362,4 +363,9 @@ test "SFS1 manifest encode/decode round-trip and directory index" {
     try std.testing.expectEqualStrings("src/main.ts", m.lookup("link").?.target);
     try std.testing.expectEqual(@as(usize, 2), m.listDir("").len);
     try std.testing.expectEqual(@as(usize, 1), m.listDir("src").len);
+}
+
+fn decodeForOom(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var m = try Manifest.decode(allocator, bytes);
+    defer m.deinit();
 }

@@ -1,0 +1,7 @@
+ownership:
+  title: Ownership and model drift
+  run: bash .agents/uphill/metrics.sh
+  memory-review:
+    description: Review changed Zig modules and update MEMORY.md.
+  model-review:
+    description: Review implementation changes against pinned SMT models.

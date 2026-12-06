@@ -1,0 +1,10 @@
+; idx and cl are unsigned usize. Both additions must have carry zero.
+(define-sort Word () (_ BitVec 64))
+(declare-const idx Word)
+(declare-const cl Word)
+(define-fun hdr () Word (bvadd idx (_ bv4 64)))
+(define-fun total () Word (bvadd hdr cl))
+(assert (and (bvuge hdr idx) (bvuge total hdr) (bvule total (_ bv1048576 64))))
+(check-sat)
+(assert (or (bvugt cl (_ bv1048572 64)) (distinct (bvsub total hdr) cl)))
+(check-sat)

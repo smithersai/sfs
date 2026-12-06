@@ -15,7 +15,7 @@ Engineering rules, coding conventions, and required verification gates for contr
   - Keep `src/core/` completely free of OS mount dependencies so it compiles cleanly to `wasm32-freestanding`.
   - Use explicit bounds, bounded HTTP framing outside the global VFS mutex, `O_NOFOLLOW` on cache/spill reads, and owner-only permissions (`0700`/`0600`).
 - **Effect v4 + VibeLang** in `sdk/effect` (`@smithers/sfs`).
-- **Lean 4** in `formal/SfsFormal/` (`leanprover/lean4:v4.32.0`) — **0 `sorry`, 0 `admit`, 0 custom axioms**.
+- **Lean 4** in `formal/SfsFormal/` (`leanprover/lean4:v4.35.0`) — **0 `sorry`, 0 `admit`, 0 custom axioms**.
 
 ## Critical Security & Correctness Invariants (Do Not Break)
 
@@ -53,7 +53,7 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 - `src/nfs/server.zig` — Localhost RFC 1813 NFSv3 + MOUNTv3 TCP server for macOS
 - `src/ctl/server.zig` — Local HTTP/JSON control plane (`/ctl/status`, `/ctl/commit`, `/ctl/commit-verified`, `/ctl/flush`, `/ctl/rebind`, `/ctl/fsmonitor`)
 - `src/wasm.zig` — `wasm32-freestanding` browser core (`sfs_core.wasm`)
-- `src/fuzz.zig` — 45,000-case wire-protocol & stateful oracle fuzzer
+- `src/fuzz.zig` — path, wire-protocol & stateful oracle fuzzer
 - `src/bench.zig` + `bench/` — Reproducible `ReleaseFast` benchmark suite
 - `formal/SfsFormal/Overlay.lean` — 15 machine-checked Lean 4 theorems
 - `sdk/effect/` — `@smithers/sfs` Effect v4 / VibeLang SDK

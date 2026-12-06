@@ -1,6 +1,6 @@
 # `sfs` / `sfsd` Architecture
 
-`sfs` implements **Layers 2 & 3 (SrcFS + CitC)** of the Smithers Virtual Monorepo stack in pure **Zig 0.17.1**, paired with a **~10.2 KB browser WASM core**, an **Effect v4 / VibeLang SDK (`@smithers/sfs`)**, and a **15-theorem zero-`sorry` Lean 4 formal specification**.
+`sfs` implements **Layers 2 & 3 (SrcFS + CitC)** of the Smithers Virtual Monorepo stack in pure **Zig 0.17.1**, paired with a **~10.2 KB browser WASM core**, an **Effect v4 / VibeLang SDK (`@smithers/sfs`)**, and a **multi-module zero-`sorry` Lean 4 formal specification**.
 
 ## 1. System Topology
 
@@ -100,7 +100,7 @@ This guarantees zero "ghost" lower files can ever bleed through a deleted direct
 
 ## 6. Formal Specification (`formal/SfsFormal/Overlay.lean`)
 
-15 machine-checked zero-`sorry`, zero-custom-axiom Lean 4 theorems (`leanprover/lean4:v4.32.0`) verified via `(cd formal && lake build)`:
+Overlay module with 15 machine-checked zero-`sorry`, zero-custom-axiom Lean 4 theorems (`leanprover/lean4:v4.35.0`) verified via `(cd formal && lake build)`:
 
 | # | Theorem | Verified Property |
 | --- | --- | --- |
@@ -119,3 +119,8 @@ This guarantees zero "ghost" lower files can ever bleed through a deleted direct
 | 13 | `replaced_ancestor_shadows_lower` | Replacing a lower dir with a file/symlink shadows all lower descendants. |
 | 14 | `readonly_acl_blocks_tracked_mkdir` | `writable = false` blocks tracked `mkdirClean`. |
 | 15 | `advanceBase_lookup_tracked` | After `advanceBase`, every tracked path resolves directly to `newBase`. |
+
+The companion `SfsFormal.Path` module proves that a valid path contains
+no parent component and checks an ordinary component. `formal/Oracle.lean`
+enumerates the verdicts in the same order as the Zig fuzzer. This comparison
+covers ASCII and NUL. Invalid UTF-8 remains a Zig-specific concern.

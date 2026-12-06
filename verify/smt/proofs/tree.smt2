@@ -1,0 +1,10 @@
+; A pending intent can only be reused with the same optional tree.
+(declare-const verified Bool)
+(declare-const stored Bool)
+(declare-const oid String)
+(declare-const original String)
+(assert (= (ite verified "/verified-tree" "") (ite stored "/verified-tree" "")))
+(assert (=> verified (= oid original)))
+(check-sat)
+(assert (or (xor verified stored) (and stored (distinct oid original))))
+(check-sat)

@@ -26,7 +26,22 @@ See [`docs/architecture.md`](docs/architecture.md) for full overlay, FUSE/NFSv3,
 
 ## Build, Verification, Fuzzing, Benchmarks & Formal Proofs
 
-All 6 quality pillars are verified locally and in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+Cloudflare verification snapshot on four vCPUs
+
+| Check | Observed result |
+| --- | --- |
+| Lean | 17 theorems across the overlay and path modules |
+| Z3 | 4 models, 4 production file pins, altered pin rejected |
+| [Ownership audit](MEMORY.md) | 19 Zig files, no drift |
+| Path oracle | 16,384 matching Zig and Lean verdicts, 10,000 traversal injections rejected |
+| Stateful fuzzing | 20,000 operations, 1,358 content checks, 92 WAL round trips |
+| Integration | 15 HTTP cases, verified commit checks, 2 SDK tests |
+| ReleaseFast | 9 benchmarks with p50/p95/p99 and IQR. The 10k manifest decode median was 1,633.801 µs in one run. |
+
+Run `bash scripts/quality.sh` with Python, Z3, Zig and Lean installed.
+The SMT files model selected decisions. Their hashes require code review
+when the implementation changes. The benchmark checks byte-for-byte SFS1
+re-encoding before collecting timings. Latencies vary by host.
 
 ```bash
 # Formatting check
@@ -44,13 +59,13 @@ zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -p zig-out-linux
 # Run core, simulation, NFSv3, Linux FUSE, disk store, HTTP, and control-plane tests
 zig build test
 
-# Run 45,000-case wire-protocol & stateful oracle fuzzer
+# Run path, manifest mutation, wire-protocol & stateful oracle fuzzer
 zig build fuzz
 
 # Run reproducible ReleaseFast benchmarks with warmup + p50/p95/ops/sec (see bench/results.md)
 zig build bench
 
-# Machine-check all 15 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
+# Machine-check all 17 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
 (cd formal && lake build)
 
 # Native CLI framed HTTP completion & verified-commit tests

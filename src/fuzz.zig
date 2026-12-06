@@ -102,6 +102,32 @@ pub fn main(init: std.process.Init) !void {
 
     var prng = std.Random.DefaultPrng.init(0x5f51_f022_2026);
     const rng = prng.random();
+    var verdicts: [16384]u8 = undefined;
+    for (&verdicts, 0..) |*v, i| {
+        var path: [7]u8 = undefined;
+        var n = i;
+        for (&path) |*ch| {
+            ch.* = "a./\x00"[n % 4];
+            n /= 4;
+        }
+        v.* = if (manifest_mod.validatePath(&path)) '1' else '0';
+    }
+    if (c.getenv("SFS_PATH_ORACLE") != null) {
+        writeStdout("paths=");
+        writeStdout(&verdicts);
+        writeStdout("\n");
+    }
+
+    // Keep the original wire corpus stable while mutating both sides of a traversal.
+    var havoc = std.Random.DefaultPrng.init(0x5f51_dead);
+    const random = havoc.random();
+    for (0..10000) |_| {
+        var path: [128]u8 = undefined;
+        for (&path) |*ch| ch.* = "abc./"[random.uintLessThan(usize, 5)];
+        const at = random.uintLessThan(usize, path.len - 3);
+        @memcpy(path[at..][0..4], "/../");
+        if (manifest_mod.validatePath(&path)) return error.TraversalAccepted;
+    }
     var buf: [4096]u8 = undefined;
 
     // 1. Fuzz SFS1 Manifest.decode (5,000 random & near-valid inputs up to 4 KB)
@@ -120,6 +146,28 @@ pub fn main(init: std.process.Init) !void {
             m.deinit();
             sfs1_decoded += 1;
         } else |_| {}
+    }
+
+    // Random frames rarely reach index construction. Mutate a canonical single-file frame.
+    const seed_frame = try manifest_mod.encode(alloc, &.{
+        .{ .kind = .file, .mode = 0o100644, .size = 15, .sha256 = overlay_mod.computeSha256("fuzz-lower-blob"), .path = "base.txt", .target = "" },
+    });
+    defer alloc.free(seed_frame);
+    var accepted: usize = 0;
+    for (0..1000) |i| {
+        const frame = buf[0..seed_frame.len];
+        @memcpy(frame, seed_frame);
+        const at = if (i % 2 == 0) 29 + random.uintLessThan(usize, 32) else random.uintLessThan(usize, frame.len);
+        frame[at] ^= 1;
+        var decoded = manifest_mod.Manifest.decode(alloc, frame) catch |err| {
+            if (i % 2 == 0 or err == error.OutOfMemory) return err;
+            continue;
+        };
+        defer decoded.deinit();
+        const encoded = try manifest_mod.encode(alloc, decoded.entries);
+        defer alloc.free(encoded);
+        if (!std.mem.eql(u8, frame, encoded)) return error.ManifestRoundtrip;
+        accepted += 1;
     }
 
     // 2. Fuzz WAL2 replayWal (5,000 random & near-valid inputs up to 4 KB)
@@ -327,8 +375,8 @@ pub fn main(init: std.process.Init) !void {
 
     const summary = try std.fmt.allocPrint(
         alloc,
-        "{{\"fuzz\":\"pass\",\"sfs1Cases\":5000,\"sfs1Valid\":{d},\"wal2Cases\":5000,\"nfsCases\":5000,\"fuseCases\":5000,\"httpCases\":5000,\"httpValid\":{d},\"stateMachineOps\":{d},\"oracleChecks\":{d},\"walRoundtrips\":{d}}}\n",
-        .{ sfs1_decoded, http_valid, total_ops, oracle_checks, wal_roundtrips },
+        "{{\"fuzz\":\"pass\",\"traversalCases\":10000,\"seedMutations\":1000,\"seedValid\":{d},\"sfs1Cases\":5000,\"sfs1Valid\":{d},\"wal2Cases\":5000,\"nfsCases\":5000,\"fuseCases\":5000,\"httpCases\":5000,\"httpValid\":{d},\"stateMachineOps\":{d},\"oracleChecks\":{d},\"walRoundtrips\":{d}}}\n",
+        .{ accepted, sfs1_decoded, http_valid, total_ops, oracle_checks, wal_roundtrips },
     );
     defer alloc.free(summary);
     writeStdout(summary);
