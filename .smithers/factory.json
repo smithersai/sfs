@@ -1,0 +1,63 @@
+{
+  "apiVersion": 1,
+  "id": "repository",
+  "summary": "sfs: virtual monorepo filesystem daemon (Zig FUSE3/NFSv3/WASM), Lean 4 overlay proofs, and @smithers/sfs SDK.",
+  "contributes": {
+    "triggers": [
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "cron": "45 8 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily repository gardening"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "formal-verify",
+        "cron": "40 4 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily Lean 4, Zig FUSE/WASM/fuzz, and SDK formal verification"
+      },
+      {
+        "on": "manual",
+        "flow": "formal-verify",
+        "title": "Run Lean 4, Zig FUSE/WASM/fuzz, and SDK formal verification"
+      }
+    ]
+  },
+  "flows": [
+    {
+      "id": "gardening",
+      "summary": "Daily sfs gardening checks across Lean 4, Zig/WASM, and @smithers/sfs SDK.",
+      "description": "Daily sfs gardening: verify prompt, Lean 0-sorry formal proofs, Zig build/WASM/tests, and @smithers/sfs SDK unit tests.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": ["sandbox:job"],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
+    },
+    {
+      "id": "formal-verify",
+      "summary": "Lean 4 0-sorry proofs, Zig FUSE/WASM/fuzz suites, and SDK tests.",
+      "description": "Formal verification for sfs: Lean 4 0-sorry proof build, Zig FUSE/WASM/fuzz suites, and @smithers/sfs SDK unit & WASM tests.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/formal-verify.ts",
+      "capabilities": ["sandbox:job"],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
+    }
+  ]
+}
