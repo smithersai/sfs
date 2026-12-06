@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zig-and-sdk:
+    name: Zig 0.17.1 Build, WASM, Linux-Musl, Test, Fuzz, Bench & SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Zig formatting
+        run: zig fmt --check src build.zig
+
+      - name: Build native sfs + sfsd
+        run: zig build
+
+      - name: Build browser WASM core
+        run: zig build wasm
+
+      - name: Cross-compile static x86_64-linux-musl binary
+        run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -p zig-out-linux
+
+      - name: Run Zig unit, simulation, FUSE & NFSv3 tests
+        run: zig build test
+
+      - name: Run 45,000-case wire-protocol & stateful oracle fuzzer
+        run: zig build fuzz
+
+      - name: Run reproducible ReleaseFast benchmark smoke
+        run: zig build bench
+
+      - name: Native CLI framed HTTP completion & verified-commit tests
+        run: |
+          node scripts/test-http-completion.mjs zig-out/bin/sfs
+          node scripts/test-verified-commit.mjs zig-out/bin/sfs
+
+      - name: "@smithers/sfs SDK check, build, and WASM unit tests"
+        working-directory: sdk/effect
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run check:unit
+          pnpm run build
+          pnpm run test:unit
+
+  formal-verify:
+    name: Lean 4 Formal Verification (0 sorry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Forbid sorry, admit, and custom axioms
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const files = ["formal/SfsFormal.lean", "formal/SfsFormal/Overlay.lean"];
+            for (const f of files) {
+              const src = fs.readFileSync(f, "utf8")
+                .replace(/\/-[\s\S]*?-\//g, "")
+                .replace(/--.*$/gm, "");
+              if (/\b(sorry|admit)\b/.test(src)) {
+                console.error("Found sorry/admit in", f);
+                process.exit(1);
+              }
+              if (/^\s*axiom\b/m.test(src)) {
+                console.error("Found custom axiom in", f);
+                process.exit(1);
+              }
+            }
+            console.log("Lean 0-sorry / 0-axiom check passed");
+          '
+
+      - name: Setup Lean 4 (elan)
+        uses: leanprover/lean-action@v1
+        with:
+          lean-version-file: formal/lean-toolchain
+          lake-package-directory: formal
+          build: false
+
+      - name: Build and verify Lean 4 proofs
+        working-directory: formal
+        run: lake build

@@ -1,6 +1,11 @@
 # `sfs` / `sfsd` — Smithers Virtual Monorepo Filesystem (Pure Zig + Lean 4 + Effect/VibeLang SDK)
 
+[![CI](https://github.com/smithersai/sfs/actions/workflows/ci.yml/badge.svg)](https://github.com/smithersai/sfs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Layers 2 & 3 (SrcFS + CitC) of the Smithers CitC Virtual Monorepo architecture.
+
+See [`docs/architecture.md`](docs/architecture.md) for full overlay, FUSE/NFSv3, WASM, durability, and formal-proof design, and [`AGENTS.md`](AGENTS.md) for engineering rules and `jj` workflow.
 
 ## Architecture
 
@@ -11,7 +16,7 @@ Layers 2 & 3 (SrcFS + CitC) of the Smithers CitC Virtual Monorepo architecture.
   - **Linux / Cloudflare Containers:** Raw Linux `/dev/fuse` kernel ABI (`src/fuse/linux.zig`): direct `mount(2)` when permitted, otherwise the standard distro `/usr/bin/fusermount3` helper (`src/fuse/mount_helper.zig`). Install `fuse3` (Debian); `sfsd` remains non-root with no added effective capabilities, receiving the device descriptor via `SCM_RIGHTS` with `clone3(CLONE_PIDFD)` helper ownership and source-bound kernel mount identities. Zero `libfuse3.so` link dependency; cross-compiles to static `x86_64-linux-musl` and `aarch64-linux-musl`.
   - **macOS:** Built-in localhost RFC 1813 NFSv3 + MOUNTv3 TCP server (`src/nfs/server.zig`) — zero kernel extensions (`macFUSE` not required).
   - **Browser:** **~10.2 KB** `sfs_core.wasm` (`wasm32-freestanding`, `ReleaseSmall`) wrapped by `@smithers/sfs`.
-- **Formally verified in Lean 4 (`formal/SfsFormal/Overlay.lean`):** 15 machine-checked zero-`sorry` theorems verifying tombstone shadowing, non-directory replacement ancestor shadowing, read-your-writes, directory-recreate non-resurrection, read-only ACLs (create, unlink, mkdir), scratch isolation, `advanceBase`, and WAL crash-recovery equivalence.
+- **Formally verified in Lean 4 (`formal/SfsFormal/Overlay.lean`):** 15 machine-checked zero-`sorry`, zero-custom-axiom theorems verifying tombstone shadowing, non-directory replacement ancestor shadowing, read-your-writes, directory-recreate non-resurrection, read-only ACLs (create, unlink, mkdir), scratch isolation, `advanceBase`, and WAL crash-recovery equivalence.
 
 ## Requirements
 
@@ -19,9 +24,14 @@ Layers 2 & 3 (SrcFS + CitC) of the Smithers CitC Virtual Monorepo architecture.
 - Node.js `>=22.19.0` + `pnpm` for [`sdk/effect`](sdk/effect) (`@smithers/sfs`)
 - Lean 4 toolchain (`lake`) for formal proof verification (see [`formal/lean-toolchain`](formal/lean-toolchain))
 
-## Build & Verification
+## Build, Verification, Fuzzing, Benchmarks & Formal Proofs
+
+All 6 quality pillars are verified locally and in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```bash
+# Formatting check
+zig fmt --check src build.zig
+
 # Build native `sfs` + `sfsd` binaries (zig-out/bin/)
 zig build
 
@@ -37,10 +47,10 @@ zig build test
 # Run 45,000-case wire-protocol & stateful oracle fuzzer
 zig build fuzz
 
-# Run reproducible benchmarks (see bench/results.md)
+# Run reproducible ReleaseFast benchmarks with warmup + p50/p95/ops/sec (see bench/results.md)
 zig build bench
 
-# Machine-check all 15 Lean 4 theorems (0 sorry)
+# Machine-check all 15 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
 (cd formal && lake build)
 
 # Native CLI framed HTTP completion & verified-commit tests
@@ -52,7 +62,7 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 
 ```bash
 cd sdk/effect
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run build
 
 # Standalone SDK + WASM unit tests (requires `zig build wasm`)
@@ -139,6 +149,13 @@ containing bearer credentials), freeze repository/scratch mutations, flush, and
 rebind while an outcome is unknown, refuse commits while a prior overlay flush
 has an unresolved next-generation mirror (`FlushOutcomeUnknown`), and reconcile
 live accepted receipts in-place preserving open handles and inode identities.
+
+## Documentation
+
+- [`docs/architecture.md`](docs/architecture.md) — FUSE/NFSv3 overlay semantics, lower shadowing, CitC flush/commit, static Linux-musl & WASM builds, and Lean 4 theorems
+- [`AGENTS.md`](AGENTS.md) — TigerStyle Zig rules, security invariants, and verification gates
+- [`bench/results.md`](bench/results.md) — Reproducible `ReleaseFast` benchmark methodology and results
+- [`formal/SfsFormal/Overlay.lean`](formal/SfsFormal/Overlay.lean) — Lean 4 formal specification
 
 ## License
 
