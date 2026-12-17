@@ -9,14 +9,17 @@
 const std = @import("std");
 const manifest_mod = @import("manifest.zig");
 const overlay_mod = @import("overlay.zig");
+const journal_mod = @import("journal.zig");
 
 pub const Manifest = manifest_mod.Manifest;
 pub const EntryKind = manifest_mod.EntryKind;
 pub const RepoOverlay = overlay_mod.RepoOverlay;
 pub const BlobSource = overlay_mod.BlobSource;
+pub const BlobSink = overlay_mod.BlobSink;
 pub const FsError = overlay_mod.FsError;
 pub const Attr = overlay_mod.Attr;
 pub const DirEntry = overlay_mod.DirEntry;
+pub const ObservationJournal = journal_mod.ObservationJournal;
 
 pub const LoadedRepo = struct {
     manifest: Manifest,
@@ -55,6 +58,30 @@ pub const MountedStore = struct {
     overlay: RepoOverlay,
 };
 
+/// Isolated Copy-on-Write workspace view mounted under `/.views/<view_id>/...`.
+/// Each view owns an immutable lower `Manifest` snapshot, a private upper overlay,
+/// an independent `instance_id` salt, a per-lease verification challenge, and an
+/// optional shadow `ObservationJournal`.
+pub const MountedView = struct {
+    view_id: []u8,
+    parent_view_id: ?[]u8 = null,
+    base_digest: [32]u8,
+    instance_id: u64,
+    challenge: [16]u8 = @splat(0),
+    ephemeral: bool = true,
+    observed: bool = false,
+    sealed: bool = false,
+    overlay: RepoOverlay,
+    journal: ?ObservationJournal = null,
+};
+
+pub const ViewOptions = struct {
+    writable: bool = true,
+    ephemeral: bool = true,
+    observed: bool = false,
+    challenge: [16]u8 = @splat(0),
+};
+
 pub const WalSyncHook = struct {
     ctx: *anyopaque,
     syncRepoFn: *const fn (ctx: *anyopaque, mounted: *const MountedRepo) FsError!void,
@@ -68,6 +95,7 @@ pub const Vfs = struct {
     publication_frozen: bool = false,
     allocator: std.mem.Allocator,
     blob_source: BlobSource,
+    blob_sink: ?BlobSink = null,
     loader: RepoLoader,
     spill_store: ?overlay_mod.SpillStore = null,
     spill_threshold: usize = 4096,
@@ -77,8 +105,10 @@ pub const Vfs = struct {
     /// Boot-unique instance ID (embedded in NFS filehandles & fsmonitor tokens so
     /// stale handles/tokens across daemon restarts or rebinds are cleanly rejected).
     instance_id: u64 = 1,
+    next_view_instance: u64 = 1,
     repos: std.StringHashMapUnmanaged(*MountedRepo),
     stores: std.StringHashMapUnmanaged(*MountedStore),
+    views: std.StringHashMapUnmanaged(*MountedView) = .{},
     /// Active path -> inode mapping. Unlink/rmdir/rename detaches the old path->ino entry
     /// so recreating a file at the same path mints a FRESH inode; stale handles never alias
     /// a newly created replacement file!
@@ -98,8 +128,10 @@ pub const Vfs = struct {
             .wal_hook = null,
             .expected_uid = null,
             .instance_id = 1,
+            .next_view_instance = 1,
             .repos = .{},
             .stores = .{},
+            .views = .{},
             .path_to_ino = .{},
             .ino_to_path = .{},
             .exclusive_verfs = .{},
@@ -114,18 +146,35 @@ pub const Vfs = struct {
         return self;
     }
 
+    pub fn setBlobSink(self: *Vfs, sink: BlobSink) void {
+        self.blob_sink = sink;
+    }
+
     pub fn setWalHook(self: *Vfs, hook: WalSyncHook) void {
         self.wal_hook = hook;
     }
 
     /// Durably checkpoint the repo containing `vpath` to local WAL2 storage.
-    /// Fail-closed: returns `error.BlobUnavailable` if no durable WAL hook is configured or path fails to resolve!
+    /// Ephemeral views under `/.views/<id>` intentionally skip WAL2 `fsync`.
+    /// Fail-closed for durable repos: returns `error.BlobUnavailable` if no durable WAL hook is configured!
     pub fn syncPathDurably(self: *Vfs, vpath: []const u8) FsError!void {
-        const hook = self.wal_hook orelse return error.BlobUnavailable;
-        const res = try self.resolve(vpath, false);
+        const res = self.resolve(vpath, false) catch |err| {
+            if (self.wal_hook == null) return error.BlobUnavailable;
+            return err;
+        };
         switch (res) {
-            .repo_path => |rp| try hook.syncRepo(rp.mounted),
-            else => return error.AccessDenied,
+            .view_path => |vp| {
+                if (vp.view.ephemeral) return;
+                return error.BlobUnavailable;
+            },
+            .repo_path => |rp| {
+                const hook = self.wal_hook orelse return error.BlobUnavailable;
+                try hook.syncRepo(rp.mounted);
+            },
+            else => {
+                if (self.wal_hook == null) return error.BlobUnavailable;
+                return error.AccessDenied;
+            },
         }
     }
 
@@ -176,12 +225,15 @@ pub const Vfs = struct {
         self.spill_threshold = threshold;
         var it = self.repos.valueIterator();
         while (it.next()) |m| m.*.overlay.setSpillStore(store, threshold);
+        var vit = self.views.valueIterator();
+        while (vit.next()) |v| v.*.overlay.setSpillStore(store, threshold);
     }
 
     pub fn mutationClock(self: *Vfs, vpath: []const u8) u64 {
         const res = self.resolve(vpath, false) catch return 1;
         return switch (res) {
             .repo_path => |rp| rp.mounted.overlay.clock,
+            .view_path => |vp| vp.view.overlay.clock,
             else => 1,
         };
     }
@@ -191,8 +243,204 @@ pub const Vfs = struct {
         const res = self.resolve(vpath, false) catch return false;
         return switch (res) {
             .repo_path => |rp| rp.mounted.overlay.writable or overlay_mod.isScratchPath(rp.rel),
+            .view_path => |vp| !vp.view.sealed and (vp.view.overlay.writable or overlay_mod.isScratchPath(vp.rel)),
             else => false,
         };
+    }
+
+    fn allocViewInstanceId(self: *Vfs) u64 {
+        self.next_view_instance +%= 1;
+        if (self.next_view_instance == 0) self.next_view_instance = 1;
+        return (self.instance_id ^ (self.next_view_instance *% 0x9e3779b97f4a7c15)) | 1;
+    }
+
+    /// Create an isolated CoW view mounted at `/.views/<view_id>` over an immutable `Manifest`.
+    pub fn createView(
+        self: *Vfs,
+        view_id: []const u8,
+        base_manifest: Manifest,
+        base_digest: [32]u8,
+        parent_view_id: ?[]const u8,
+        opts: ViewOptions,
+    ) FsError!*MountedView {
+        var owned_manifest = base_manifest;
+        errdefer owned_manifest.deinit();
+
+        if (!manifest_mod.isSafeIdentifier(view_id)) return error.InvalidPath;
+        if (self.views.contains(view_id)) return error.AlreadyExists;
+
+        const id_copy = try self.allocator.dupe(u8, view_id);
+        errdefer self.allocator.free(id_copy);
+        const parent_copy: ?[]u8 = if (parent_view_id) |pid| try self.allocator.dupe(u8, pid) else null;
+        errdefer if (parent_copy) |pc| self.allocator.free(pc);
+
+        const view = try self.allocator.create(MountedView);
+        errdefer self.allocator.destroy(view);
+        try self.views.ensureUnusedCapacity(self.allocator, 1);
+
+        var overlay = RepoOverlay.init(self.allocator, owned_manifest, opts.writable, self.blob_source);
+        if (self.spill_store) |sp| overlay.setSpillStore(sp, self.spill_threshold);
+
+        view.* = .{
+            .view_id = id_copy,
+            .parent_view_id = parent_copy,
+            .base_digest = base_digest,
+            .instance_id = self.allocViewInstanceId(),
+            .challenge = opts.challenge,
+            .ephemeral = opts.ephemeral,
+            .observed = opts.observed,
+            .sealed = false,
+            .overlay = overlay,
+            .journal = if (opts.observed) ObservationJournal.init(self.allocator) else null,
+        };
+        self.views.putAssumeCapacity(view.view_id, view);
+        return view;
+    }
+
+    /// Fork an existing view into an isolated child view whose lower is a frozen immutable snapshot
+    /// of the parent's current live state. Subsequent parent writes are never visible to the child.
+    pub fn forkView(
+        self: *Vfs,
+        parent_view_id: []const u8,
+        child_view_id: []const u8,
+        include_dirty: bool,
+        include_scratch: bool,
+        opts: ViewOptions,
+    ) FsError!*MountedView {
+        const parent = self.views.get(parent_view_id) orelse return error.NotFound;
+        const manifest_bytes = try parent.overlay.snapshotManifestBytes(
+            self.allocator,
+            include_dirty,
+            include_scratch,
+            self.blob_sink,
+        );
+        defer self.allocator.free(manifest_bytes);
+        const base_digest = overlay_mod.computeSha256(manifest_bytes);
+        const manifest = Manifest.decode(self.allocator, manifest_bytes) catch return error.CorruptData;
+        return self.createView(child_view_id, manifest, base_digest, parent_view_id, opts);
+    }
+
+    /// Fork a mounted Hub repository (`/s/<org>/<repo>`) into an isolated private view `/.views/<child_view_id>`.
+    /// Used by Cloud Forks (`AgentCi`) to run CI against an immutable snapshot without mutating the fork.
+    pub fn forkRepoToView(
+        self: *Vfs,
+        org: []const u8,
+        repo: []const u8,
+        child_view_id: []const u8,
+        include_dirty: bool,
+        include_scratch: bool,
+        opts: ViewOptions,
+    ) FsError!*MountedView {
+        const mounted = try self.ensureRepoMounted(org, repo);
+        const manifest_bytes = try mounted.overlay.snapshotManifestBytes(
+            self.allocator,
+            include_dirty,
+            include_scratch,
+            self.blob_sink,
+        );
+        defer self.allocator.free(manifest_bytes);
+        const base_digest = overlay_mod.computeSha256(manifest_bytes);
+        const manifest = Manifest.decode(self.allocator, manifest_bytes) catch return error.CorruptData;
+        return self.createView(child_view_id, manifest, base_digest, mounted.repo_id, opts);
+    }
+
+    pub fn getView(self: *const Vfs, view_id: []const u8) ?*MountedView {
+        return self.views.get(view_id);
+    }
+
+    /// Freeze writes on a view and seal its shadow observation journal (if present).
+    pub fn sealView(self: *Vfs, view_id: []const u8) FsError!?journal_mod.SealSummary {
+        const view = self.views.get(view_id) orelse return error.NotFound;
+        view.sealed = true;
+        view.overlay.setWritable(false);
+        if (view.journal) |*j| {
+            return j.seal(view.view_id, view.instance_id, view.base_digest);
+        }
+        return null;
+    }
+
+    /// Invalidate all inodes under `/.views/<view_id>` and discard the view's upper & spill storage.
+    pub fn discardView(self: *Vfs, view_id: []const u8) FsError!void {
+        const kv = self.views.fetchRemove(view_id) orelse return error.NotFound;
+        const view = kv.value;
+        const prefix = std.fmt.allocPrint(self.allocator, ".views/{s}", .{view_id}) catch null;
+        if (prefix) |p| {
+            defer self.allocator.free(p);
+            self.invalidatePathInode(p);
+            var stale: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer stale.deinit(self.allocator);
+            var it = self.path_to_ino.iterator();
+            while (it.next()) |entry| {
+                const ep = entry.key_ptr.*;
+                if (ep.len > p.len and std.mem.startsWith(u8, ep, p) and ep[p.len] == '/') {
+                    stale.append(self.allocator, ep) catch break;
+                }
+            }
+            for (stale.items) |k| self.invalidatePathInode(k);
+        }
+        if (view.journal) |*j| j.deinit();
+        view.overlay.deinit();
+        if (view.parent_view_id) |pid| self.allocator.free(pid);
+        self.allocator.free(view.view_id);
+        self.allocator.destroy(view);
+    }
+
+    fn recordViewPreimage(self: *Vfs, view: *MountedView, rel: []const u8) void {
+        if (view.journal) |*j| {
+            var pre = view.overlay.preimageOf(self.allocator, rel);
+            defer pre.deinit(self.allocator);
+            if (!pre.exists) {
+                j.record(.mutation_preimage, rel, null, 0, 0, manifest_mod.zero_sha256, "missing");
+            } else if (pre.kind == .symlink) {
+                j.record(.mutation_preimage, rel, .symlink, pre.mode, pre.size, manifest_mod.zero_sha256, pre.target orelse "");
+            } else {
+                j.record(.mutation_preimage, rel, pre.kind, pre.mode, pre.size, pre.sha256, "exists");
+            }
+        }
+    }
+
+    /// Record an explicit OPEN reply boundary into an observed view's shadow journal.
+    pub fn recordOpen(self: *Vfs, vpath: []const u8, is_write: bool) void {
+        const res = self.resolve(vpath, false) catch return;
+        switch (res) {
+            .view_path => |vp| {
+                if (vp.view.journal) |*j| {
+                    if (vp.view.overlay.getattr(vp.rel)) |attr| {
+                        j.record(
+                            .open_read,
+                            vp.rel,
+                            attr.kind,
+                            attr.mode,
+                            attr.size,
+                            attr.sha256,
+                            if (is_write) "rw" else "ro",
+                        );
+                    } else |_| {
+                        j.record(.lookup_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, "ENOENT");
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// Record an explicit ACCESS probe into an observed view's shadow journal.
+    pub fn recordAccess(self: *Vfs, vpath: []const u8, mask: u32) void {
+        const res = self.resolve(vpath, false) catch return;
+        switch (res) {
+            .view_path => |vp| {
+                if (vp.view.journal) |*j| {
+                    var mbuf: [16]u8 = undefined;
+                    const mstr = std.fmt.bufPrint(&mbuf, "mask={d}", .{mask}) catch "mask";
+                    if (vp.view.overlay.getattr(vp.rel)) |attr| {
+                        j.record(.access, vp.rel, attr.kind, attr.mode, attr.size, attr.sha256, mstr);
+                    } else |_| {
+                        j.record(.lookup_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, "ENOENT");
+                    }
+                }
+            },
+            else => {},
+        }
     }
 
     pub fn deinit(self: *Vfs) void {
@@ -217,6 +465,17 @@ pub const Vfs = struct {
             self.allocator.destroy(st);
         }
         self.stores.deinit(self.allocator);
+
+        var view_it = self.views.iterator();
+        while (view_it.next()) |kv| {
+            const v = kv.value_ptr.*;
+            if (v.journal) |*j| j.deinit();
+            v.overlay.deinit();
+            if (v.parent_view_id) |pid| self.allocator.free(pid);
+            self.allocator.free(v.view_id);
+            self.allocator.destroy(v);
+        }
+        self.views.deinit(self.allocator);
 
         var pit = self.path_to_ino.iterator();
         while (pit.next()) |kv| self.allocator.free(kv.key_ptr.*);
@@ -342,7 +601,9 @@ pub const Vfs = struct {
     const ResolvedPath = union(enum) {
         root,
         stores_root,
+        views_root,
         store_path: struct { store: *MountedStore, rel: []const u8 },
+        view_path: struct { view: *MountedView, rel: []const u8 },
         org_dir: []const u8,
         repo_path: struct { mounted: *MountedRepo, rel: []const u8 },
     };
@@ -358,6 +619,14 @@ pub const Vfs = struct {
         const first = it.next().?;
         const second = it.next();
         const rest = it.rest();
+
+        if (std.mem.eql(u8, first, ".views")) {
+            if (second == null) return .views_root;
+            const vid = second.?;
+            if (!manifest_mod.isSafeIdentifier(vid)) return error.InvalidPath;
+            const view = self.views.get(vid) orelse return error.NotFound;
+            return .{ .view_path = .{ .view = view, .rel = rest } };
+        }
 
         if (std.mem.eql(u8, first, ".stores")) {
             if (second == null) return .stores_root;
@@ -390,7 +659,7 @@ pub const Vfs = struct {
 
     pub fn getattr(self: *Vfs, vpath: []const u8) FsError!Attr {
         return switch (try self.resolve(vpath, true)) {
-            .root, .stores_root, .org_dir => .{
+            .root, .stores_root, .views_root, .org_dir => .{
                 .kind = .dir,
                 .mode = 0o040755,
                 .size = 0,
@@ -399,6 +668,19 @@ pub const Vfs = struct {
             },
             .store_path => |sp| sp.store.overlay.getattr(sp.rel),
             .repo_path => |rp| rp.mounted.overlay.getattr(rp.rel),
+            .view_path => |vp| blk: {
+                if (vp.view.overlay.getattr(vp.rel)) |attr| {
+                    if (vp.view.journal) |*j| {
+                        j.record(.getattr_found, vp.rel, attr.kind, attr.mode, attr.size, attr.sha256, "");
+                    }
+                    break :blk attr;
+                } else |err| {
+                    if (vp.view.journal) |*j| {
+                        j.record(.getattr_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, @errorName(err));
+                    }
+                    return err;
+                }
+            },
         };
     }
 
@@ -406,6 +688,7 @@ pub const Vfs = struct {
         switch (try self.resolve(vpath, true)) {
             .root => {
                 // Non-enumerable globally: list only mounted orgs + `.stores`.
+                // `/v` stays non-enumerable for sibling isolation.
                 var orgs: std.StringHashMapUnmanaged(void) = .{};
                 defer orgs.deinit(allocator);
                 var rit = self.repos.iterator();
@@ -426,6 +709,10 @@ pub const Vfs = struct {
                     filled += 1;
                 }
                 return out;
+            },
+            .views_root => {
+                // Non-enumerable: siblings must address their own view ID explicitly.
+                return try allocator.alloc(DirEntry, 0);
             },
             .stores_root => {
                 const out = try allocator.alloc(DirEntry, 2);
@@ -464,28 +751,82 @@ pub const Vfs = struct {
             },
             .store_path => |sp| return sp.store.overlay.readdir(allocator, sp.rel),
             .repo_path => |rp| return rp.mounted.overlay.readdir(allocator, rp.rel),
+            .view_path => |vp| {
+                const entries = vp.view.overlay.readdir(allocator, vp.rel) catch |err| {
+                    if (vp.view.journal) |*j| {
+                        j.record(.lookup_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, @errorName(err));
+                    }
+                    return err;
+                };
+                if (vp.view.journal) |*j| {
+                    var h = std.crypto.hash.sha2.Sha256.init(.{});
+                    for (entries) |e| {
+                        const kb = [_]u8{@backingInt(e.kind)};
+                        h.update(&kb);
+                        h.update(e.name);
+                        h.update("\x00");
+                    }
+                    var digest: [32]u8 = undefined;
+                    h.final(&digest);
+                    const hex = manifest_mod.sha256ToHex(digest);
+                    j.record(.readdir, vp.rel, .dir, 0o040755, entries.len, digest, &hex);
+                }
+                return entries;
+            },
         }
     }
 
     pub fn readFile(self: *Vfs, allocator: std.mem.Allocator, vpath: []const u8) FsError![]u8 {
         return switch (try self.resolve(vpath, true)) {
-            .root, .stores_root, .org_dir => error.IsDir,
+            .root, .stores_root, .views_root, .org_dir => error.IsDir,
             .store_path => |sp| sp.store.overlay.readFile(allocator, sp.rel),
             .repo_path => |rp| rp.mounted.overlay.readFile(allocator, rp.rel),
+            .view_path => |vp| blk: {
+                const bytes = vp.view.overlay.readFile(allocator, vp.rel) catch |err| {
+                    if (vp.view.journal) |*j| {
+                        j.record(.lookup_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, @errorName(err));
+                    }
+                    return err;
+                };
+                if (vp.view.journal) |*j| {
+                    const attr = vp.view.overlay.getattr(vp.rel) catch null;
+                    const sha = if (attr) |a| a.sha256 else overlay_mod.computeSha256(bytes);
+                    const mode = if (attr) |a| a.mode else 0o100644;
+                    j.record(.read_data, vp.rel, .file, mode, bytes.len, sha, "");
+                }
+                break :blk bytes;
+            },
         };
     }
 
     pub fn readLink(self: *Vfs, allocator: std.mem.Allocator, vpath: []const u8) FsError![]u8 {
         return switch (try self.resolve(vpath, true)) {
-            .root, .stores_root, .org_dir => error.InvalidPath,
+            .root, .stores_root, .views_root, .org_dir => error.InvalidPath,
             .store_path => |sp| sp.store.overlay.readLink(allocator, sp.rel),
             .repo_path => |rp| rp.mounted.overlay.readLink(allocator, rp.rel),
+            .view_path => |vp| blk: {
+                const target = vp.view.overlay.readLink(allocator, vp.rel) catch |err| {
+                    if (vp.view.journal) |*j| {
+                        j.record(.lookup_missing, vp.rel, null, 0, 0, manifest_mod.zero_sha256, @errorName(err));
+                    }
+                    return err;
+                };
+                if (vp.view.journal) |*j| {
+                    j.record(.readlink, vp.rel, .symlink, 0o120777, target.len, manifest_mod.zero_sha256, target);
+                }
+                break :blk target;
+            },
         };
     }
 
     pub fn createFile(self: *Vfs, vpath: []const u8, mode: u32, bytes: []const u8) FsError!void {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| try rp.mounted.overlay.createFile(rp.rel, mode, bytes),
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.createFile(vp.rel, mode, bytes);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -493,6 +834,11 @@ pub const Vfs = struct {
     pub fn writeAt(self: *Vfs, vpath: []const u8, offset: u64, bytes: []const u8) FsError!usize {
         return switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| rp.mounted.overlay.writeAt(rp.rel, offset, bytes),
+            .view_path => |vp| blk: {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                break :blk try vp.view.overlay.writeAt(vp.rel, offset, bytes);
+            },
             else => error.AccessDenied,
         };
     }
@@ -500,6 +846,11 @@ pub const Vfs = struct {
     pub fn truncate(self: *Vfs, vpath: []const u8, size: u64) FsError!void {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| try rp.mounted.overlay.truncate(rp.rel, size),
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.truncate(vp.rel, size);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -507,6 +858,11 @@ pub const Vfs = struct {
     pub fn chmod(self: *Vfs, vpath: []const u8, mode: u32) FsError!void {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| try rp.mounted.overlay.chmod(rp.rel, mode),
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.chmod(vp.rel, mode);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -514,6 +870,11 @@ pub const Vfs = struct {
     pub fn mkdir(self: *Vfs, vpath: []const u8, mode: u32) FsError!void {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| try rp.mounted.overlay.mkdir(rp.rel, mode),
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.mkdir(vp.rel, mode);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -521,6 +882,11 @@ pub const Vfs = struct {
     pub fn symlink(self: *Vfs, vpath: []const u8, target: []const u8) FsError!void {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| try rp.mounted.overlay.symlink(rp.rel, target),
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.symlink(vp.rel, target);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -531,6 +897,12 @@ pub const Vfs = struct {
                 try rp.mounted.overlay.unlink(rp.rel);
                 self.invalidatePathInode(vpath);
             },
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.unlink(vp.rel);
+                self.invalidatePathInode(vpath);
+            },
             else => return error.AccessDenied,
         }
     }
@@ -539,6 +911,12 @@ pub const Vfs = struct {
         switch (try self.resolve(vpath, true)) {
             .repo_path => |rp| {
                 try rp.mounted.overlay.rmdir(rp.rel);
+                self.invalidatePathInode(vpath);
+            },
+            .view_path => |vp| {
+                if (vp.view.sealed) return error.AccessDenied;
+                self.recordViewPreimage(vp.view, vp.rel);
+                try vp.view.overlay.rmdir(vp.rel);
                 self.invalidatePathInode(vpath);
             },
             else => return error.AccessDenied,
@@ -566,7 +944,134 @@ pub const Vfs = struct {
                 },
                 else => return error.CrossDevice,
             },
+            .view_path => |vp_src| switch (dst) {
+                .view_path => |vp_dst| {
+                    if (vp_src.view != vp_dst.view) return error.CrossDevice;
+                    if (vp_src.view.sealed) return error.AccessDenied;
+                    self.recordViewPreimage(vp_src.view, vp_src.rel);
+                    self.recordViewPreimage(vp_dst.view, vp_dst.rel);
+                    try vp_src.view.overlay.renameWithFlags(vp_src.rel, vp_dst.rel, flags);
+                    if ((flags & overlay_mod.RENAME_EXCHANGE) != 0) {
+                        self.invalidatePathInode(old_vpath);
+                        self.invalidatePathInode(new_vpath);
+                    } else {
+                        self.rebindPathInodeOnRename(old_vpath, new_vpath);
+                    }
+                },
+                else => return error.CrossDevice,
+            },
             else => return error.AccessDenied,
         }
     }
 };
+
+test "Vfs isolated CoW views enforce fork non-interference, non-enumerable /v, scratch delta, and shadow journal" {
+    const alloc = std.testing.allocator;
+    const MemBlobs = struct {
+        map: std.AutoHashMapUnmanaged([32]u8, []u8) = .{},
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            var it = self.map.valueIterator();
+            while (it.next()) |v| self.alloc.free(v.*);
+            self.map.deinit(self.alloc);
+        }
+
+        fn putBlob(ctx: *anyopaque, sha: [32]u8, bytes: []const u8) FsError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.map.contains(sha)) return;
+            const copy = try self.alloc.dupe(u8, bytes);
+            errdefer self.alloc.free(copy);
+            try self.map.put(self.alloc, sha, copy);
+        }
+
+        fn readBlob(ctx: *anyopaque, a: std.mem.Allocator, sha: [32]u8) FsError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const data = self.map.get(sha) orelse return error.BlobUnavailable;
+            return try a.dupe(u8, data);
+        }
+    };
+    const EmptyLoader = struct {
+        fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) FsError!LoadedRepo {
+            return .{
+                .manifest = Manifest.initEmpty(a),
+                .base_commit_id = try a.dupe(u8, "c0"),
+                .ref_name = try a.dupe(u8, "main"),
+                .writable = true,
+            };
+        }
+        fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) FsError!Manifest {
+            return Manifest.initEmpty(a);
+        }
+    };
+
+    var blobs = MemBlobs{ .alloc = alloc };
+    defer blobs.deinit();
+    const hello = "hello-v1";
+    const hello_sha = overlay_mod.computeSha256(hello);
+    try MemBlobs.putBlob(&blobs, hello_sha, hello);
+
+    var dummy: u8 = 0;
+    var vfs = try Vfs.init(
+        alloc,
+        .{ .ctx = &blobs, .readFn = MemBlobs.readBlob },
+        .{ .ctx = &dummy, .loadRepoFn = EmptyLoader.loadRepo, .loadStoreFn = EmptyLoader.loadStore },
+    );
+    defer vfs.deinit();
+    vfs.setBlobSink(.{ .ctx = &blobs, .putFn = MemBlobs.putBlob });
+
+    const base_bytes = try manifest_mod.encode(alloc, &[_]manifest_mod.Entry{
+        .{ .kind = .file, .mode = 0o100644, .size = hello.len, .sha256 = hello_sha, .path = "a.txt", .target = "" },
+    });
+    defer alloc.free(base_bytes);
+    const base_digest = overlay_mod.computeSha256(base_bytes);
+    const base_m = try Manifest.decode(alloc, base_bytes);
+
+    _ = try vfs.createView("parent", base_m, base_digest, null, .{ .writable = true, .ephemeral = true, .observed = true });
+    // `/v` is non-enumerable for sibling isolation.
+    const root_views = try vfs.readdir(alloc, ".views");
+    defer alloc.free(root_views);
+    try std.testing.expectEqual(@as(usize, 0), root_views.len);
+
+    // Mutate parent and fork two siblings.
+    try vfs.createFile(".views/parent/dirty.txt", 0o644, "from-parent");
+    try vfs.mkdir(".views/parent/dist", 0o755);
+    try vfs.createFile(".views/parent/dist/out.js", 0o644, "console.log(1)");
+
+    _ = try vfs.forkView("parent", "child-a", true, true, .{ .writable = true, .ephemeral = true, .observed = true });
+    _ = try vfs.forkView("parent", "child-b", true, true, .{ .writable = true, .ephemeral = true, .observed = false });
+
+    // Parent write AFTER fork MUST NOT leak into child-a or child-b.
+    _ = try vfs.writeAt(".views/parent/dirty.txt", 0, "after-fork");
+    const a_dirty = try vfs.readFile(alloc, ".views/child-a/dirty.txt");
+    defer alloc.free(a_dirty);
+    try std.testing.expectEqualStrings("from-parent", a_dirty);
+
+    // Write in child-a MUST NOT leak into child-b; cross-view rename MUST fail with EXDEV.
+    _ = try vfs.writeAt(".views/child-a/a.txt", 0, "child-a-edit");
+    const b_a = try vfs.readFile(alloc, ".views/child-b/a.txt");
+    defer alloc.free(b_a);
+    try std.testing.expectEqualStrings("hello-v1", b_a);
+    try std.testing.expectError(error.CrossDevice, vfs.rename(".views/child-a/a.txt", ".views/child-b/a.txt"));
+
+    // Scratch path in child-a is excluded from exportDirtyDelta (AGENTS invariant 2) but included in exportViewDelta(..., true).
+    try vfs.createFile(".views/child-a/dist/new.js", 0o644, "x");
+    const view_a = vfs.getView("child-a").?;
+    const tracked_only = try view_a.overlay.exportDirtyDelta(alloc);
+    defer RepoOverlay.freeDirtyDelta(alloc, tracked_only);
+    try std.testing.expectEqual(@as(usize, 1), tracked_only.len);
+    const with_scratch = try view_a.overlay.exportViewDelta(alloc, true);
+    defer RepoOverlay.freeDirtyDelta(alloc, with_scratch);
+    try std.testing.expectEqual(@as(usize, 2), with_scratch.len);
+
+    // Shadow journal recorded missing lookup + reads + mutation preimage and seals cleanly.
+    try std.testing.expectError(error.NotFound, vfs.getattr(".views/child-a/absent.cfg"));
+    const seal = (try vfs.sealView("child-a")).?;
+    try std.testing.expect(!seal.incomplete);
+    try std.testing.expect(seal.entry_count >= 4);
+    try std.testing.expectError(error.AccessDenied, vfs.createFile(".views/child-a/post-seal.txt", 0o644, "no"));
+
+    try vfs.discardView("child-a");
+    try vfs.discardView("child-b");
+    try vfs.discardView("parent");
+}

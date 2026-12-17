@@ -357,15 +357,22 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
             const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
             const attr = vfs.getattr(path) catch |e| return try replyBytes(allocator, hdr.unique, fsErrToErrno(e), "");
             if (attr.kind == .dir) return try replyBytes(allocator, hdr.unique, -21, ""); // EISDIR
+            var is_write = false;
             if (payload.len >= 4) {
                 const flags = std.mem.readInt(u32, payload[0..4], .little);
                 const accmode = flags & 3;
                 const O_TRUNC_LINUX: u32 = 0o1000;
-                if ((accmode == 1 or accmode == 2 or (flags & O_TRUNC_LINUX) != 0) and !vfs.isPathWritable(path)) {
+                is_write = accmode == 1 or accmode == 2 or (flags & O_TRUNC_LINUX) != 0;
+                if (is_write and !vfs.isPathWritable(path)) {
                     return try replyBytes(allocator, hdr.unique, -13, ""); // EACCES
                 }
             }
-            const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = 1, .padding = 0 }; // FOPEN_DIRECT_IO
+            vfs.recordOpen(path, is_write);
+            // Views under `/.views/` use cached I/O (`open_flags = 0`, FOPEN_KEEP_CACHE = 0) so MAP_SHARED
+            // mmap and executable mappings work on every Linux kernel while recording open intent above.
+            // Existing `/s/` mounts retain `FOPEN_DIRECT_IO` (`1`).
+            const open_flags: u32 = if (std.mem.startsWith(u8, path, ".views/")) 0 else 1;
+            const out = FuseOpenOut{ .fh = hdr.nodeid, .open_flags = open_flags, .padding = 0 };
             return try replyBytes(allocator, hdr.unique, 0, std.mem.asBytes(&out));
         },
         .opendir => {
@@ -379,11 +386,10 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
         .setxattr, .removexattr => return try replyBytes(allocator, hdr.unique, -95, ""), // ENOTSUP
         .access => {
             const path = vfs.pathForInode(hdr.nodeid) orelse return try replyBytes(allocator, hdr.unique, -2, "");
-            if (payload.len >= 4) {
-                const mask = std.mem.readInt(u32, payload[0..4], .little);
-                if ((mask & 2) != 0 and !vfs.isPathWritable(path)) { // W_OK = 2
-                    return try replyBytes(allocator, hdr.unique, -13, "");
-                }
+            const mask: u32 = if (payload.len >= 4) std.mem.readInt(u32, payload[0..4], .little) else 0;
+            vfs.recordAccess(path, mask);
+            if ((mask & 2) != 0 and !vfs.isPathWritable(path)) { // W_OK = 2
+                return try replyBytes(allocator, hdr.unique, -13, "");
             }
             return try replyBytes(allocator, hdr.unique, 0, "");
         },
@@ -453,7 +459,8 @@ pub fn dispatchFusePacket(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, packe
                 .attr_valid_nsec = 0,
                 .attr = toFuseAttr(child_ino, attr, vfs.mutationClock(child_path)),
             };
-            const open_out = FuseOpenOut{ .fh = child_ino, .open_flags = 1, .padding = 0 };
+            const open_flags: u32 = if (std.mem.startsWith(u8, child_path, ".views/")) 0 else 1;
+            const open_out = FuseOpenOut{ .fh = child_ino, .open_flags = open_flags, .padding = 0 };
             var combined: [@sizeOf(FuseEntryOut) + @sizeOf(FuseOpenOut)]u8 = undefined;
             @memcpy(combined[0..@sizeOf(FuseEntryOut)], std.mem.asBytes(&entry_out));
             @memcpy(combined[@sizeOf(FuseEntryOut)..], std.mem.asBytes(&open_out));

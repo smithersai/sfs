@@ -146,6 +146,11 @@ pub const LruBlobCache = struct {
     corruptions: u64 = 0,
     skips: u64 = 0,
     entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .{},
+    /// In-memory pin refcounts. A pinned blob backs a live local snapshot or frozen fork lower:
+    /// nothing else can re-fetch it, so LRU eviction must never unlink it. Pins die with the
+    /// process, exactly like the snapshots/views that hold them.
+    pins: std.AutoHashMapUnmanaged([32]u8, u32) = .{},
+    pin_refusals: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, dir: []const u8, max_bytes: u64) LruBlobCache {
         mkdirp(allocator, dir);
@@ -160,6 +165,7 @@ pub const LruBlobCache = struct {
 
     pub fn deinit(self: *LruBlobCache) void {
         self.entries.deinit(self.allocator);
+        self.pins.deinit(self.allocator);
     }
 
     /// Reconcile existing cache files on disk across restarts so total cache disk usage
@@ -212,13 +218,20 @@ pub const LruBlobCache = struct {
             var oldest_key: ?[32]u8 = null;
             var oldest_seq: u64 = std.math.maxInt(u64);
             var it = self.entries.iterator();
+            const has_pins = self.pins.count() > 0;
             while (it.next()) |kv| {
-                if (kv.value_ptr.last_used < oldest_seq) {
-                    oldest_seq = kv.value_ptr.last_used;
-                    oldest_key = kv.key_ptr.*;
-                }
+                if (kv.value_ptr.last_used >= oldest_seq) continue;
+                // Pinned blobs are never eviction candidates: an active snapshot depends on them.
+                if (has_pins and self.pins.contains(kv.key_ptr.*)) continue;
+                oldest_seq = kv.value_ptr.last_used;
+                oldest_key = kv.key_ptr.*;
             }
-            const k = oldest_key orelse break;
+            // Only pinned blobs remain: stop. `put` then refuses the incoming blob instead of
+            // silently destroying a live snapshot's backing bytes.
+            const k = oldest_key orelse {
+                if (has_pins) self.pin_refusals += 1;
+                break;
+            };
             var unlinked = false;
             if (self.blobPath(k)) |pz| {
                 const rc = c.unlink(pz.ptr);
@@ -262,6 +275,56 @@ pub const LruBlobCache = struct {
         return bytes;
     }
 
+    /// Returns `true` iff a verified blob for `sha256` already exists in the cache map & on disk.
+    pub fn contains(self: *const LruBlobCache, sha256: [32]u8) bool {
+        if (!self.entries.contains(sha256)) return false;
+        const path_z = self.blobPath(sha256) catch return false;
+        defer self.allocator.free(path_z);
+        return c.access(path_z.ptr, 4) == 0; // R_OK
+    }
+
+    /// Store `bytes` under `sha256` only if not already cached (dedup across local snapshots & forks).
+    pub fn putIfAbsent(self: *LruBlobCache, sha256: [32]u8, bytes: []const u8) bool {
+        if (self.contains(sha256)) return true;
+        return self.put(sha256, bytes);
+    }
+
+    /// Take one pin reference on an already-present blob. Returns `false` (and pins nothing) when
+    /// the blob is absent or the refcount cannot be recorded; callers must treat that as failure.
+    pub fn pin(self: *LruBlobCache, sha256: [32]u8) bool {
+        if (!self.contains(sha256)) return false;
+        const gop = self.pins.getOrPut(self.allocator, sha256) catch return false;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+            return true;
+        }
+        if (gop.value_ptr.* == std.math.maxInt(u32)) return false;
+        gop.value_ptr.* += 1;
+        return true;
+    }
+
+    /// Drop one pin reference taken by `pin`/`putPinned`. The blob becomes evictable again once
+    /// its last reference is released; unpinning an unpinned blob is a no-op.
+    pub fn unpin(self: *LruBlobCache, sha256: [32]u8) void {
+        const count = self.pins.getPtr(sha256) orelse return;
+        if (count.* > 1) {
+            count.* -= 1;
+            return;
+        }
+        _ = self.pins.remove(sha256);
+    }
+
+    pub fn isPinned(self: *const LruBlobCache, sha256: [32]u8) bool {
+        return self.pins.contains(sha256);
+    }
+
+    /// Store (deduplicated) and pin in one step, so a later `put` in the same capture can never
+    /// evict it. Returns `false` with no pin held if the blob could not be stored within capacity.
+    pub fn putPinned(self: *LruBlobCache, sha256: [32]u8, bytes: []const u8) bool {
+        if (!self.putIfAbsent(sha256, bytes)) return false;
+        return self.pin(sha256);
+    }
+
     /// Returns `true` iff the blob was stored into the bounded cache.
     pub fn put(self: *LruBlobCache, sha256: [32]u8, bytes: []const u8) bool {
         if (self.max_bytes > 0 and bytes.len > self.max_bytes) {
@@ -303,6 +366,29 @@ pub const LruBlobCache = struct {
         return true;
     }
 };
+
+pub fn bootEntropyBytes(out: []u8) void {
+    const fd = c.open("/dev/urandom", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd >= 0) {
+        defer _ = c.close(fd);
+        var got: usize = 0;
+        while (got < out.len) {
+            const n = c.read(fd, out.ptr + got, out.len - got);
+            if (n <= 0) break;
+            got += @intCast(n);
+        }
+        if (got == out.len) return;
+    }
+    var off: usize = 0;
+    while (off < out.len) {
+        const v = bootEntropyU64();
+        var tmp: [8]u8 = undefined;
+        std.mem.writeInt(u64, &tmp, v, .little);
+        const take = @min(8, out.len - off);
+        @memcpy(out[off .. off + take], tmp[0..take]);
+        off += take;
+    }
+}
 
 pub fn bootEntropyU64() u64 {
     var buf: [8]u8 = undefined;

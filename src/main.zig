@@ -283,11 +283,79 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(argv);
 
     if (argv.len < 2) {
-        writeStderr("usage: sfs <daemon|status|commit|flush|prefetch|stats|fsmonitor> [options]\n");
+        writeStderr("usage: sfs <daemon|doctor|status|commit|flush|prefetch|stats|fsmonitor> [options]\n");
         return;
     }
 
     const cmd = argv[1];
+
+    if (std.mem.eql(u8, cmd, "doctor")) {
+        // Honest, read-only host capability probe (never modifies host sysctls or sandboxes).
+        const plat: []const u8 = @tagName(builtin.os.tag);
+        const arch: []const u8 = @tagName(builtin.cpu.arch);
+        const dev_fuse_rw = if (builtin.os.tag == .linux) (c.access("/dev/fuse", 6) == 0) else false;
+        const fusermount3 = if (builtin.os.tag == .linux) (c.access("/usr/bin/fusermount3", 1) == 0) else false;
+        var no_new_privs = false;
+        if (builtin.os.tag == .linux) {
+            if (sfs.disk_store.readFilePosix(allocator, "/proc/self/status")) |st_bytes| {
+                defer allocator.free(st_bytes);
+                if (std.mem.indexOf(u8, st_bytes, "NoNewPrivs:\t1") != null or
+                    std.mem.indexOf(u8, st_bytes, "NoNewPrivs: 1") != null)
+                {
+                    no_new_privs = true;
+                }
+            }
+        }
+        const mount_nfs = if (builtin.os.tag == .macos) (c.access("/sbin/mount_nfs", 1) == 0) else false;
+        var mac_usermount: i32 = -1;
+        if (builtin.os.tag == .macos) {
+            var val: c_int = 0;
+            var sz: usize = @sizeOf(c_int);
+            const rc = std.c.sysctlbyname("vfs.generic.usermount", &val, &sz, null, 0);
+            if (rc == 0) mac_usermount = @intCast(val);
+        }
+        const fuse_usable = dev_fuse_rw and (fusermount3 and !no_new_privs or c.getuid() == 0);
+        const nfs_usable = builtin.os.tag == .macos and mount_nfs and (mac_usermount == 1 or c.getuid() == 0);
+        const recommended: []const u8 = if (fuse_usable)
+            "fuse"
+        else if (nfs_usable)
+            "nfs"
+        else
+            "clone-fallback";
+
+        var self_hex: [64]u8 = @splat('0');
+        if (argv.len > 0) {
+            const exe_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{argv[0]}, 0) catch null;
+            if (exe_z) |ez| {
+                defer allocator.free(ez);
+                if (sfs.disk_store.readFilePosix(allocator, ez)) |bin_bytes| {
+                    defer allocator.free(bin_bytes);
+                    self_hex = core.manifest.sha256ToHex(core.overlay.computeSha256(bin_bytes));
+                }
+            }
+        }
+        const doc = try std.fmt.allocPrint(
+            allocator,
+            "{{\"platform\":\"{s}\",\"arch\":\"{s}\",\"uid\":{d},\"binarySha256\":\"{s}\",\"devFuseRw\":{s},\"fusermount3\":{s},\"noNewPrivs\":{s},\"mountNfs\":{s},\"macUsermount\":{d},\"fuseUsable\":{s},\"nfsUsable\":{s},\"recommendedBackend\":\"{s}\",\"shadowEvidenceOnly\":true}}\n",
+            .{
+                plat,
+                arch,
+                c.getuid(),
+                &self_hex,
+                if (dev_fuse_rw) "true" else "false",
+                if (fusermount3) "true" else "false",
+                if (no_new_privs) "true" else "false",
+                if (mount_nfs) "true" else "false",
+                mac_usermount,
+                if (fuse_usable) "true" else "false",
+                if (nfs_usable) "true" else "false",
+                recommended,
+            },
+        );
+        defer allocator.free(doc);
+        writeStdout(doc);
+        return;
+    }
 
     if (std.mem.eql(u8, cmd, "daemon")) {
         var hub_url: []const u8 = "http://127.0.0.1:7780";
@@ -295,6 +363,9 @@ pub fn main(init: std.process.Init) !void {
         var bearer_token: ?[]const u8 = null;
         var ctl_token: ?[]const u8 = null;
         var sandbox_id: []const u8 = "sbx_default";
+        var local_only: bool = false;
+        var initial_snapshot_dir: ?[]const u8 = null;
+        var initial_snapshot_id: ?[]const u8 = null;
         var default_cache_buf: [64]u8 = undefined;
         const default_cache_dir = std.fmt.bufPrint(&default_cache_buf, "/tmp/sfs-cache-{d}", .{c.getuid()}) catch "/tmp/sfs-cache";
         var cache_dir: []const u8 = default_cache_dir;
@@ -343,6 +414,14 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, argv[i], "--ctl-port") and i + 1 < argv.len) {
                 i += 1;
                 ctl_port = try std.fmt.parseInt(u16, argv[i], 10);
+            } else if (std.mem.eql(u8, argv[i], "--local")) {
+                local_only = true;
+            } else if (std.mem.eql(u8, argv[i], "--snapshot") and i + 1 < argv.len) {
+                i += 1;
+                initial_snapshot_dir = argv[i];
+            } else if (std.mem.eql(u8, argv[i], "--snapshot-id") and i + 1 < argv.len) {
+                i += 1;
+                initial_snapshot_id = argv[i];
             }
         }
 
@@ -359,8 +438,16 @@ pub fn main(init: std.process.Init) !void {
         var backend = sfs.http_client.HubBackend.init(allocator, hub_url, actor, bearer_token, cache_dir, cache_max_bytes);
         defer backend.deinit();
 
-        var vfs = try core.vfs.Vfs.init(allocator, backend.blobSource(), backend.repoLoader());
+        var local_backend = sfs.local_snapshot.LocalBlobBackend{ .cache = &backend.cache };
+        defer local_backend.deinit();
+
+        var vfs = try core.vfs.Vfs.init(
+            allocator,
+            if (local_only) local_backend.blobSource() else backend.blobSource(),
+            if (local_only) local_backend.repoLoader() else backend.repoLoader(),
+        );
         defer vfs.deinit();
+        vfs.setBlobSink(local_backend.blobSink());
         vfs.instance_id = sfs.disk_store.bootEntropyU64();
         vfs.expected_uid = @intCast(c.getuid());
 
@@ -372,10 +459,13 @@ pub fn main(init: std.process.Init) !void {
             .allocator = allocator,
             .sandbox_id = try allocator.dupe(u8, sandbox_id),
             .actor = try allocator.dupe(u8, actor),
-            .hub_url = try allocator.dupe(u8, hub_url),
+            .hub_url = try allocator.dupe(u8, if (local_only) "local://" else hub_url),
             .bearer_token = if (bearer_token) |t| try allocator.dupe(u8, t) else null,
             .ctl_token = if (ctl_token) |t| try allocator.dupe(u8, t) else null,
             .backend = &backend,
+            .blob_cache = &backend.cache,
+            .local_blobs = &local_backend,
+            .local_only = local_only,
             .vfs = &vfs,
             .overlay_store = &disk_overlay,
         };
@@ -386,7 +476,17 @@ pub fn main(init: std.process.Init) !void {
         };
         vfs.setWalHook(wal_adapter.asVtable());
 
-        const hydrated = state.hydrateFromHub() catch |err| {
+        const hydrated: usize = if (local_only) blk: {
+            state.hydrated_ok = true;
+            if (initial_snapshot_dir) |sdir| {
+                _ = state.registerLocalSnapshot(initial_snapshot_id, sdir, &.{}) catch |err| {
+                    const msg = std.fmt.allocPrint(allocator, "{{\"stage\":\"initial_snapshot\",\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "initial snapshot failed\n";
+                    writeStderr(msg);
+                    std.process.exit(1);
+                };
+            }
+            break :blk 0;
+        } else state.hydrateFromHub() catch |err| {
             const msg = std.fmt.allocPrint(allocator, "{{\"stage\":\"startup_hydrate\",\"error\":\"{s}\",\"sandboxId\":\"{s}\"}}\n", .{ @errorName(err), sandbox_id }) catch "startup hydration failed\n";
             writeStderr(msg);
             std.process.exit(1);
@@ -459,17 +559,19 @@ pub fn main(init: std.process.Init) !void {
                 ctl_joined = true;
             }
             var shutdown_failed = false;
-            mutex.lock();
-            if (state.flushOverlayToHub()) |_| {} else |err| {
-                const wal_rep = state.persistAllLocalWalsStrict();
-                if (wal_rep.failed > 0) shutdown_failed = true;
-                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
-                if (diag.len > 0) {
-                    writeStderr(diag);
-                    allocator.free(diag);
+            if (!state.local_only) {
+                mutex.lock();
+                if (state.flushOverlayToHub()) |_| {} else |err| {
+                    const wal_rep = state.persistAllLocalWalsStrict();
+                    if (wal_rep.failed > 0) shutdown_failed = true;
+                    const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
+                    if (diag.len > 0) {
+                        writeStderr(diag);
+                        allocator.free(diag);
+                    }
                 }
+                mutex.unlock();
             }
-            mutex.unlock();
             try sfs.fuse.unmountLinuxFuseIdentityChecked(allocator, mp, mounted_fuse.identity);
             mounted = false;
             if (shutdown_failed) return error.ShutdownFlushFailed;
@@ -536,17 +638,19 @@ pub fn main(init: std.process.Init) !void {
         }
 
         var shutdown_failed = false;
-        mutex.lock();
-        if (state.flushOverlayToHub()) |_| {} else |err| {
-            const wal_rep = state.persistAllLocalWalsStrict();
-            if (wal_rep.failed > 0) shutdown_failed = true;
-            const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
-            if (diag.len > 0) {
-                writeStderr(diag);
-                allocator.free(diag);
+        if (!state.local_only) {
+            mutex.lock();
+            if (state.flushOverlayToHub()) |_| {} else |err| {
+                const wal_rep = state.persistAllLocalWalsStrict();
+                if (wal_rep.failed > 0) shutdown_failed = true;
+                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
+                if (diag.len > 0) {
+                    writeStderr(diag);
+                    allocator.free(diag);
+                }
             }
+            mutex.unlock();
         }
-        mutex.unlock();
         if (shutdown_failed) std.process.exit(1);
         return;
     }

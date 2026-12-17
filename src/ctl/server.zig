@@ -15,10 +15,22 @@ const posix = std.posix;
 const core = @import("sfs_core");
 const http_client = @import("../http_client.zig");
 const disk_store = @import("../disk_store.zig");
+const local_snapshot = @import("../local_snapshot.zig");
 
 const vfs_mod = core.vfs;
 const manifest_mod = core.manifest;
 const overlay_mod = core.overlay;
+
+pub const StoredSnapshot = struct {
+    id: []u8,
+    manifest_bytes: []u8,
+    manifest_digest: [32]u8,
+    entry_count: usize,
+    blob_count: usize,
+    bytes_captured: u64,
+    /// Cache pins held for the snapshot's lifetime (see `local_snapshot.SnapshotResult`).
+    pinned_blobs: [][32]u8,
+};
 
 pub const ControlError = error{
     NotFound,
@@ -68,8 +80,13 @@ pub const DaemonState = struct {
     bearer_token: ?[]u8,
     ctl_token: ?[]u8 = null,
     backend: *http_client.HubBackend,
+    blob_cache: ?*disk_store.LruBlobCache = null,
+    /// Fork sink whose pins are released once the last view is discarded.
+    local_blobs: ?*local_snapshot.LocalBlobBackend = null,
+    local_only: bool = false,
     vfs: *vfs_mod.Vfs,
     overlay_store: ?*disk_store.DiskOverlayStore = null,
+    snapshots: std.StringHashMapUnmanaged(StoredSnapshot) = .{},
     hydrated_ok: bool = false,
     scoped_commit_protocol: bool = false,
     scoped_fork_base: ?[]u8 = null,
@@ -82,6 +99,14 @@ pub const DaemonState = struct {
     ambiguous_next_generation: u64 = 0,
 
     pub fn deinit(self: *DaemonState) void {
+        var sit = self.snapshots.iterator();
+        while (sit.next()) |kv| {
+            self.allocator.free(kv.value_ptr.id);
+            self.allocator.free(kv.value_ptr.manifest_bytes);
+            // The cache outlives `DaemonState` (it is deinitialized after it), so hand pins back.
+            local_snapshot.releaseSnapshotPins(self.allocator, self.activeBlobCache(), kv.value_ptr.pinned_blobs);
+        }
+        self.snapshots.deinit(self.allocator);
         if (self.pending_commit) |bytes| self.allocator.free(bytes);
         if (self.scoped_fork_base) |base| self.allocator.free(base);
         self.allocator.free(self.sandbox_id);
@@ -90,6 +115,53 @@ pub const DaemonState = struct {
         self.allocator.free(self.hub_url);
         if (self.bearer_token) |t| self.allocator.free(t);
         if (self.ctl_token) |t| self.allocator.free(t);
+    }
+
+    pub fn activeBlobCache(self: *DaemonState) *disk_store.LruBlobCache {
+        return self.blob_cache orelse &self.backend.cache;
+    }
+
+    pub fn registerLocalSnapshot(
+        self: *DaemonState,
+        requested_id: ?[]const u8,
+        source_dir: []const u8,
+        exclude: []const []const u8,
+    ) local_snapshot.SnapshotError!*const StoredSnapshot {
+        const cache = self.activeBlobCache();
+        var result = try local_snapshot.buildImmutableLocalSnapshot(
+            self.allocator,
+            cache,
+            source_dir,
+            .{ .exclude = exclude },
+        );
+        errdefer result.deinit(self.allocator, cache);
+
+        const digest_hex = manifest_mod.sha256ToHex(result.manifest_digest);
+        const snap_id = if (requested_id) |rid| blk: {
+            if (!manifest_mod.isSafeIdentifier(rid)) return error.InvalidSourceDir;
+            break :blk try self.allocator.dupe(u8, rid);
+        } else try std.fmt.allocPrint(self.allocator, "snap-{s}", .{digest_hex[0..16]});
+        errdefer self.allocator.free(snap_id);
+
+        if (self.snapshots.getPtr(snap_id)) |existing| {
+            // A retry may confirm the same immutable base, never retarget a pending fork.
+            if (!std.mem.eql(u8, &existing.manifest_digest, &result.manifest_digest))
+                return error.InvalidSourceDir;
+            // The stored snapshot already pins the same blobs; drop this capture's extra refs.
+            self.allocator.free(snap_id);
+            result.deinit(self.allocator, cache);
+            return existing;
+        }
+        try self.snapshots.put(self.allocator, snap_id, .{
+            .id = snap_id,
+            .manifest_bytes = result.manifest_bytes,
+            .manifest_digest = result.manifest_digest,
+            .entry_count = result.entry_count,
+            .blob_count = result.blob_count,
+            .bytes_captured = result.bytes_captured,
+            .pinned_blobs = result.pinned_blobs,
+        });
+        return self.snapshots.getPtr(snap_id).?;
     }
 
     pub fn walPrincipal(self: *const DaemonState) ?[]const u8 {
@@ -1275,6 +1347,16 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
     const raw_path = req.path;
     const body = req.body;
 
+    // Keep host directory import exclusive to an explicitly local controller.
+    // A Hub-backed daemon may fork its mounted repositories only.
+    const importing = std.mem.eql(u8, raw_path, "/ctl/snapshots/local");
+    if ((importing and !state.local_only) or
+        ((importing or std.mem.eql(u8, raw_path, "/ctl/views") or std.mem.startsWith(u8, raw_path, "/ctl/views/")) and
+            (state.ctl_token == null or state.ctl_token.?.len == 0)))
+    {
+        return .{ .status = 403, .body = alloc.dupe(u8, "{\"error\":\"controller_required\"}") catch &.{} };
+    }
+
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, raw_path, "/ctl/stats")) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(alloc);
@@ -1284,17 +1366,19 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         http_client.appendJsonString(alloc, &out, state.actor) catch return .{ .status = 500, .body = &.{} };
         const nums = std.fmt.allocPrint(
             alloc,
-            ",\"instanceId\":{d},\"generation\":{d},\"hydratedOk\":{s},\"mountedRepos\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"cacheSkips\":{d},\"fetchErrors\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
+            ",\"instanceId\":{d},\"generation\":{d},\"hydratedOk\":{s},\"localOnly\":{s},\"mountedRepos\":{d},\"activeViews\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"cacheSkips\":{d},\"fetchErrors\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
             .{
                 state.vfs.instance_id,
                 state.sandbox_generation,
                 if (state.hydrated_ok) "true" else "false",
+                if (state.local_only) "true" else "false",
                 state.vfs.repos.count(),
-                state.backend.cache.hits,
-                state.backend.cache.misses,
-                state.backend.cache.evictions,
-                state.backend.cache.corruptions,
-                state.backend.cache.skips,
+                state.vfs.views.count(),
+                state.activeBlobCache().hits,
+                state.activeBlobCache().misses,
+                state.activeBlobCache().evictions,
+                state.activeBlobCache().corruptions,
+                state.activeBlobCache().skips,
                 state.backend.fetch_errors,
                 state.backend.batch_prefetches,
                 state.backend.manifests_loaded,
@@ -1438,6 +1522,234 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         };
         const resp = std.fmt.allocPrint(alloc, "{{\"rebound\":true,\"hydrated\":{d},\"generation\":{d}}}", .{ count, state.sandbox_generation }) catch return .{ .status = 500, .body = &.{} };
         return .{ .status = 200, .body = resp };
+    }
+
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/snapshots/local")) {
+        const SnapJson = struct {
+            sourceDir: []const u8,
+            snapshotId: ?[]const u8 = null,
+            exclude: []const []const u8 = &.{},
+        };
+        const parsed = std.json.parseFromSlice(SnapJson, alloc, body, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
+        };
+        defer parsed.deinit();
+        const snap = state.registerLocalSnapshot(parsed.value.snapshotId, parsed.value.sourceDir, parsed.value.exclude) catch |err| {
+            const st: u16 = switch (err) {
+                error.InvalidSourceDir => 400,
+                error.NotFound => 404,
+                error.TooManyEntries, error.FileTooBig, error.CacheFull => 413,
+                else => 500,
+            };
+            const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"snapshot_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
+            return .{ .status = st, .body = msg };
+        };
+        const hex = manifest_mod.sha256ToHex(snap.manifest_digest);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        out.appendSlice(alloc, "{\"snapshotId\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, snap.id) catch return .{ .status = 500, .body = &.{} };
+        const tail = std.fmt.allocPrint(
+            alloc,
+            ",\"manifestDigest\":\"{s}\",\"entryCount\":{d},\"blobCount\":{d},\"bytesCaptured\":{d}}}",
+            .{ &hex, snap.entry_count, snap.blob_count, snap.bytes_captured },
+        ) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(tail);
+        out.appendSlice(alloc, tail) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 201, .body = out.toOwnedSlice(alloc) catch &.{} };
+    }
+
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/views")) {
+        const ViewReqJson = struct {
+            viewId: []const u8,
+            snapshotId: ?[]const u8 = null,
+            parentViewId: ?[]const u8 = null,
+            repoId: ?[]const u8 = null,
+            includeDirty: bool = true,
+            includeScratch: bool = true,
+            writable: bool = true,
+            ephemeral: bool = true,
+            observed: bool = false,
+        };
+        const parsed = std.json.parseFromSlice(ViewReqJson, alloc, body, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"bad_json\"}") catch &.{} };
+        };
+        defer parsed.deinit();
+        if (!manifest_mod.isSafeIdentifier(parsed.value.viewId)) {
+            return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_view_id\"}") catch &.{} };
+        }
+        var challenge: [16]u8 = undefined;
+        disk_store.bootEntropyBytes(&challenge);
+        const view_opts = vfs_mod.ViewOptions{
+            .writable = parsed.value.writable,
+            .ephemeral = parsed.value.ephemeral,
+            .observed = parsed.value.observed,
+            .challenge = challenge,
+        };
+
+        const view_res: overlay_mod.FsError!*vfs_mod.MountedView = if (parsed.value.parentViewId) |pid|
+            state.vfs.forkView(pid, parsed.value.viewId, parsed.value.includeDirty, parsed.value.includeScratch, view_opts)
+        else if (parsed.value.repoId) |rid| blk: {
+            if (!isValidRepoId(rid)) break :blk error.InvalidPath;
+            const slash = std.mem.indexOfScalar(u8, rid, '/').?;
+            break :blk state.vfs.forkRepoToView(rid[0..slash], rid[slash + 1 ..], parsed.value.viewId, parsed.value.includeDirty, parsed.value.includeScratch, view_opts);
+        } else if (parsed.value.snapshotId) |sid| blk: {
+            const snap = state.snapshots.get(sid) orelse break :blk error.NotFound;
+            const decoded = manifest_mod.Manifest.decode(alloc, snap.manifest_bytes) catch break :blk error.CorruptData;
+            break :blk state.vfs.createView(parsed.value.viewId, decoded, snap.manifest_digest, null, view_opts);
+        } else blk: {
+            const empty_m = manifest_mod.Manifest.initEmpty(alloc);
+            break :blk state.vfs.createView(parsed.value.viewId, empty_m, manifest_mod.zero_sha256, null, view_opts);
+        };
+
+        const view = view_res catch |err| {
+            const st: u16 = switch (err) {
+                error.NotFound => 404,
+                error.AlreadyExists => 409,
+                error.InvalidPath => 400,
+                error.AccessDenied => 403,
+                else => 500,
+            };
+            const msg = std.fmt.allocPrint(alloc, "{{\"error\":\"view_create_failed\",\"reason\":\"{s}\"}}", .{@errorName(err)}) catch return .{ .status = st, .body = &.{} };
+            return .{ .status = st, .body = msg };
+        };
+
+        const base_hex = manifest_mod.sha256ToHex(view.base_digest);
+        const hex_chars = "0123456789abcdef";
+        var chal_hex: [32]u8 = undefined;
+        for (view.challenge, 0..) |b, ci| {
+            chal_hex[ci * 2] = hex_chars[b >> 4];
+            chal_hex[ci * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(alloc);
+        out.appendSlice(alloc, "{\"viewId\":") catch return .{ .status = 500, .body = &.{} };
+        http_client.appendJsonString(alloc, &out, view.view_id) catch return .{ .status = 500, .body = &.{} };
+        out.appendSlice(alloc, ",\"mountSubpath\":") catch return .{ .status = 500, .body = &.{} };
+        const subpath = std.fmt.allocPrint(alloc, ".views/{s}", .{view.view_id}) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(subpath);
+        http_client.appendJsonString(alloc, &out, subpath) catch return .{ .status = 500, .body = &.{} };
+        const tail = std.fmt.allocPrint(
+            alloc,
+            ",\"instanceId\":{d},\"baseDigest\":\"{s}\",\"challenge\":\"{s}\",\"writable\":{s},\"ephemeral\":{s},\"observed\":{s}}}",
+            .{
+                view.instance_id,
+                &base_hex,
+                &chal_hex,
+                if (view.overlay.writable) "true" else "false",
+                if (view.ephemeral) "true" else "false",
+                if (view.observed) "true" else "false",
+            },
+        ) catch return .{ .status = 500, .body = &.{} };
+        defer alloc.free(tail);
+        out.appendSlice(alloc, tail) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 201, .body = out.toOwnedSlice(alloc) catch &.{} };
+    }
+
+    if (std.mem.startsWith(u8, raw_path, "/ctl/views/")) {
+        const rest = raw_path["/ctl/views/".len..];
+        const qmark = std.mem.indexOfScalar(u8, rest, '?');
+        const path_only = if (qmark) |qi| rest[0..qi] else rest;
+        const query = if (qmark) |qi| rest[qi + 1 ..] else "";
+
+        if (std.mem.eql(u8, method, "DELETE") and std.mem.indexOfScalar(u8, path_only, '/') == null) {
+            if (!manifest_mod.isSafeIdentifier(path_only)) {
+                return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_view_id\"}") catch &.{} };
+            }
+            state.vfs.discardView(path_only) catch |err| {
+                const st: u16 = if (err == error.NotFound) 404 else 500;
+                return .{ .status = st, .body = alloc.dupe(u8, "{\"error\":\"view_not_found\"}") catch &.{} };
+            };
+            // Frozen fork lowers are only reachable through views; with none left their cache
+            // pins can be returned so the bounded cache does not fill with dead fork bytes.
+            if (state.vfs.views.count() == 0) {
+                if (state.local_blobs) |lb| lb.releaseSinkPins();
+            }
+            return .{ .status = 200, .body = alloc.dupe(u8, "{\"discarded\":true}") catch &.{} };
+        }
+
+        if (std.mem.indexOfScalar(u8, path_only, '/')) |slash| {
+            const view_id = path_only[0..slash];
+            const action = path_only[slash + 1 ..];
+            if (!manifest_mod.isSafeIdentifier(view_id)) {
+                return .{ .status = 400, .body = alloc.dupe(u8, "{\"error\":\"invalid_view_id\"}") catch &.{} };
+            }
+
+            if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, action, "seal")) {
+                const summary_opt = state.vfs.sealView(view_id) catch |err| {
+                    const st: u16 = if (err == error.NotFound) 404 else 500;
+                    return .{ .status = st, .body = alloc.dupe(u8, "{\"error\":\"view_not_found\"}") catch &.{} };
+                };
+                const view = state.vfs.getView(view_id).?;
+                const base_hex = manifest_mod.sha256ToHex(view.base_digest);
+                if (summary_opt) |sum| {
+                    const rec_hex = manifest_mod.sha256ToHex(sum.receipt_sha256);
+                    var out: std.ArrayListUnmanaged(u8) = .empty;
+                    errdefer out.deinit(alloc);
+                    out.appendSlice(alloc, "{\"viewId\":") catch return .{ .status = 500, .body = &.{} };
+                    http_client.appendJsonString(alloc, &out, view_id) catch return .{ .status = 500, .body = &.{} };
+                    const tail = std.fmt.allocPrint(
+                        alloc,
+                        ",\"sealed\":true,\"authoritative\":false,\"instanceId\":{d},\"baseDigest\":\"{s}\",\"entryCount\":{d},\"incomplete\":{s},\"receiptSha256\":\"{s}\"}}",
+                        .{ view.instance_id, &base_hex, sum.entry_count, if (sum.incomplete) "true" else "false", &rec_hex },
+                    ) catch return .{ .status = 500, .body = &.{} };
+                    defer alloc.free(tail);
+                    out.appendSlice(alloc, tail) catch return .{ .status = 500, .body = &.{} };
+                    return .{ .status = 200, .body = out.toOwnedSlice(alloc) catch &.{} };
+                }
+                const resp = std.fmt.allocPrint(
+                    alloc,
+                    "{{\"viewId\":\"{s}\",\"sealed\":true,\"authoritative\":false,\"instanceId\":{d},\"baseDigest\":\"{s}\"}}",
+                    .{ view_id, view.instance_id, &base_hex },
+                ) catch return .{ .status = 500, .body = &.{} };
+                return .{ .status = 200, .body = resp };
+            }
+
+            if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, action, "journal")) {
+                const view = state.vfs.getView(view_id) orelse {
+                    return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"view_not_found\"}") catch &.{} };
+                };
+                const j = view.journal orelse {
+                    return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"view_not_observed\"}") catch &.{} };
+                };
+                const json = j.toJson(alloc, view.view_id, view.instance_id, view.base_digest) catch return .{ .status = 500, .body = &.{} };
+                return .{ .status = 200, .body = json };
+            }
+
+            if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, action, "delta")) {
+                const view = state.vfs.getView(view_id) orelse {
+                    return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"view_not_found\"}") catch &.{} };
+                };
+                const include_scratch = std.mem.indexOf(u8, query, "includeScratch=1") != null or
+                    std.mem.indexOf(u8, query, "includeScratch=true") != null;
+                const delta = view.overlay.exportViewDelta(alloc, include_scratch) catch return .{ .status = 500, .body = &.{} };
+                defer overlay_mod.RepoOverlay.freeDirtyDelta(alloc, delta);
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer out.deinit(alloc);
+                out.appendSlice(alloc, "{\"viewId\":") catch return .{ .status = 500, .body = &.{} };
+                http_client.appendJsonString(alloc, &out, view.view_id) catch return .{ .status = 500, .body = &.{} };
+                out.appendSlice(alloc, if (include_scratch) ",\"includeScratch\":true,\"entries\":[" else ",\"includeScratch\":false,\"entries\":[") catch return .{ .status = 500, .body = &.{} };
+                for (delta, 0..) |d, idx| {
+                    if (idx > 0) out.append(alloc, ',') catch return .{ .status = 500, .body = &.{} };
+                    const op_str: []const u8 = switch (d.op) {
+                        .put => "put",
+                        .mkdir => "mkdir",
+                        .symlink => "symlink",
+                        .tombstone => "tombstone",
+                    };
+                    const hex = manifest_mod.sha256ToHex(d.sha256);
+                    out.appendSlice(alloc, "{\"path\":") catch return .{ .status = 500, .body = &.{} };
+                    http_client.appendJsonString(alloc, &out, d.path) catch return .{ .status = 500, .body = &.{} };
+                    const meta = std.fmt.allocPrint(alloc, ",\"op\":\"{s}\",\"mode\":{d},\"size\":{d},\"sha256\":\"{s}\",\"target\":", .{ op_str, d.mode, d.size, &hex }) catch return .{ .status = 500, .body = &.{} };
+                    defer alloc.free(meta);
+                    out.appendSlice(alloc, meta) catch return .{ .status = 500, .body = &.{} };
+                    http_client.appendJsonString(alloc, &out, d.target) catch return .{ .status = 500, .body = &.{} };
+                    out.append(alloc, '}') catch return .{ .status = 500, .body = &.{} };
+                }
+                out.appendSlice(alloc, "]}") catch return .{ .status = 500, .body = &.{} };
+                return .{ .status = 200, .body = out.toOwnedSlice(alloc) catch &.{} };
+            }
+        }
     }
 
     return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"not_found\"}") catch &.{} };
@@ -1751,4 +2063,122 @@ test "scoped commit refuses unresolved flush before snapshot or publication" {
     state.scoped_commit_protocol = true;
     state.ambiguous_next_generation = 2;
     try std.testing.expectError(error.FlushOutcomeUnknown, state.commitRepoExpected("acme/demo", "subject", null));
+}
+
+test "control plane local snapshot -> view -> fork -> seal -> journal -> delta -> delete lifecycle" {
+    const alloc = std.testing.allocator;
+    const pid = c.getpid();
+    const src_dir = try std.fmt.allocPrint(alloc, "/tmp/sfs-ctl-view-src-{d}", .{pid});
+    defer alloc.free(src_dir);
+    const cache_dir = try std.fmt.allocPrint(alloc, "/tmp/sfs-ctl-view-cache-{d}", .{pid});
+    defer alloc.free(cache_dir);
+    disk_store.mkdirp(alloc, src_dir);
+    const f1 = try std.fmt.allocPrintSentinel(alloc, "{s}/app.txt", .{src_dir}, 0);
+    defer alloc.free(f1);
+    try std.testing.expect(disk_store.writeFileAtomic(alloc, f1, "v1"));
+
+    var backend = http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, cache_dir, 4 * 1024 * 1024);
+    defer backend.deinit();
+    var local = local_snapshot.LocalBlobBackend{ .cache = &backend.cache };
+    defer local.deinit();
+    var vfs = try vfs_mod.Vfs.init(alloc, local.blobSource(), local.repoLoader());
+    defer vfs.deinit();
+    vfs.setBlobSink(local.blobSink());
+
+    var state = DaemonState{
+        .allocator = alloc,
+        .sandbox_id = try alloc.dupe(u8, "local"),
+        .actor = try alloc.dupe(u8, "will"),
+        .hub_url = try alloc.dupe(u8, "local://"),
+        .bearer_token = null,
+        .backend = &backend,
+        .blob_cache = &backend.cache,
+        .local_blobs = &local,
+        .local_only = true,
+        .vfs = &vfs,
+        .hydrated_ok = true,
+    };
+    defer state.deinit();
+
+    // 1. POST /ctl/snapshots/local
+    const snap_body = try std.fmt.allocPrint(alloc, "{{\"sourceDir\":\"{s}\",\"snapshotId\":\"base1\"}}", .{src_dir});
+    defer alloc.free(snap_body);
+    const snap_req = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .auth_bearer = "local-controller", .method = "POST", .path = "/ctl/snapshots/local", .body = snap_body };
+    const disabled = dispatchControlRequest(&state, &snap_req);
+    defer alloc.free(disabled.body);
+    try std.testing.expectEqual(@as(u16, 403), disabled.status);
+    state.ctl_token = try alloc.dupe(u8, "local-controller");
+    state.local_only = false;
+    const hosted = dispatchControlRequest(&state, &snap_req);
+    defer alloc.free(hosted.body);
+    try std.testing.expectEqual(@as(u16, 403), hosted.status);
+    state.local_only = true;
+    const snap_resp = dispatchControlRequest(&state, &snap_req);
+    defer alloc.free(snap_resp.body);
+    try std.testing.expectEqual(@as(u16, 201), snap_resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, snap_resp.body, "\"snapshotId\":\"base1\"") != null);
+
+    _ = try state.registerLocalSnapshot("base1", src_dir, &.{});
+    try std.testing.expect(disk_store.writeFileAtomic(alloc, f1, "v2"));
+    try std.testing.expectError(error.InvalidSourceDir, state.registerLocalSnapshot("base1", src_dir, &.{}));
+    // The stored snapshot keeps its blob pinned against eviction; the confirmed retry added no
+    // lasting extra reference and the refused retarget left no pin behind.
+    try std.testing.expectEqual(@as(?u32, 1), backend.cache.pins.get(overlay_mod.computeSha256("v1")));
+    try std.testing.expect(!backend.cache.isPinned(overlay_mod.computeSha256("v2")));
+
+    // 2. POST /ctl/views (observed view)
+    const view_req = ParsedControlRequest{
+        .allocator = alloc,
+        .raw = &.{},
+        .auth_bearer = "local-controller",
+        .method = "POST",
+        .path = "/ctl/views",
+        .body = "{\"viewId\":\"job-1\",\"snapshotId\":\"base1\",\"observed\":true,\"ephemeral\":true}",
+    };
+    const view_resp = dispatchControlRequest(&state, &view_req);
+    defer alloc.free(view_resp.body);
+    try std.testing.expectEqual(@as(u16, 201), view_resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, view_resp.body, "\"mountSubpath\":\".views/job-1\"") != null);
+
+    const duplicate = dispatchControlRequest(&state, &view_req);
+    defer alloc.free(duplicate.body);
+    try std.testing.expectEqual(@as(u16, 409), duplicate.status);
+
+    // Exercise view reads + scratch write
+    const bytes = try vfs.readFile(alloc, ".views/job-1/app.txt");
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("v1", bytes);
+    try vfs.mkdir(".views/job-1/dist", 0o755);
+    try vfs.createFile(".views/job-1/dist/bundle.js", 0o644, "ok");
+
+    // 3. GET /ctl/views/job-1/delta?includeScratch=1
+    const delta_req = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .auth_bearer = "local-controller", .method = "GET", .path = "/ctl/views/job-1/delta?includeScratch=1", .body = "" };
+    const delta_resp = dispatchControlRequest(&state, &delta_req);
+    defer alloc.free(delta_resp.body);
+    try std.testing.expectEqual(@as(u16, 200), delta_resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, delta_resp.body, "dist/bundle.js") != null);
+
+    // 4. POST /ctl/views/job-1/seal & GET /ctl/views/job-1/journal
+    const seal_req = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .auth_bearer = "local-controller", .method = "POST", .path = "/ctl/views/job-1/seal", .body = "{}" };
+    const seal_resp = dispatchControlRequest(&state, &seal_req);
+    defer alloc.free(seal_resp.body);
+    try std.testing.expectEqual(@as(u16, 200), seal_resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, seal_resp.body, "\"authoritative\":false") != null);
+
+    const j_req = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .auth_bearer = "local-controller", .method = "GET", .path = "/ctl/views/job-1/journal", .body = "" };
+    const j_resp = dispatchControlRequest(&state, &j_req);
+    defer alloc.free(j_resp.body);
+    try std.testing.expectEqual(@as(u16, 200), j_resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, j_resp.body, "\"read_data\"") != null);
+
+    // 5. DELETE /ctl/views/job-1
+    const del_req = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .auth_bearer = "local-controller", .method = "DELETE", .path = "/ctl/views/job-1", .body = "" };
+    const del_resp = dispatchControlRequest(&state, &del_req);
+    defer alloc.free(del_resp.body);
+    try std.testing.expectEqual(@as(u16, 200), del_resp.status);
+
+    _ = c.unlink(f1.ptr);
+    const src_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{src_dir}, 0);
+    defer alloc.free(src_z);
+    _ = c.rmdir(src_z.ptr);
 }

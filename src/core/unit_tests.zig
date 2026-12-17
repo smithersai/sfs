@@ -152,6 +152,27 @@ test "Overlay handles disk spill lifecycle, symlinks, rename cycles, dir-replace
     try std.testing.expectEqualStrings("ok", nm);
 }
 
+test "manifest-listed file whose blob source reports NotFound fails as BlobUnavailable, never as an absent path" {
+    const alloc = std.testing.allocator;
+    const GoneBlob = struct {
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+            return error.NotFound; // e.g. Hub 404 for a blob that only ever lived in an evicted cache
+        }
+    };
+    var ctx: u8 = 0;
+    const entries = [_]manifest_mod.Entry{
+        .{ .kind = .file, .mode = 0o100644, .size = 5, .sha256 = overlay_mod.computeSha256("input"), .path = "input.txt", .target = "" },
+    };
+    const enc = try manifest_mod.encode(alloc, &entries);
+    defer alloc.free(enc);
+    var ov = overlay_mod.RepoOverlay.init(alloc, try manifest_mod.Manifest.decode(alloc, enc), true, .{ .ctx = &ctx, .readFn = GoneBlob.read });
+    defer ov.deinit();
+
+    try std.testing.expectError(error.BlobUnavailable, ov.readFile(alloc, "input.txt"));
+    // A path the manifest does not name is still genuinely absent.
+    try std.testing.expectError(error.NotFound, ov.readFile(alloc, "missing.txt"));
+}
+
 test "Atomic rename preserves dst on Hub outage, RENAME_NOREPLACE/EXCHANGE, zero-byte write, spill corruption, and WAL2 atomicity" {
     const alloc = std.testing.allocator;
 

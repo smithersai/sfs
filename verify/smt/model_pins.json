@@ -1,8 +1,8 @@
 {
   "src/core/manifest.zig": "43fbcd0fb487ccaf9f5acd3f6021f861b7545e1f948e64a9bc387e35524ef63f",
-  "src/core/overlay.zig": "1e85e53bbeb530555eb4e8e7af6e9fc17fac6d1bb010b1cb064c9537aaae6f1d",
-  "src/ctl/server.zig": "8e83acceaebe0a29f7c915ba008068bec5792bbc3cf01d23444491dcbd4f7d8b",
-  "src/fuse/linux.zig": "1dbe4486d48cde69c5e825f6bde99bb8d27cb228db39e5bfda541c2c3c4fafd3",
+  "src/core/overlay.zig": "36a7eddef4b2569e8b8b264407003e539571d6cd510f2b21eb59d35394207900",
+  "src/ctl/server.zig": "b3fbdbdb91fcaea12c61f861edcd582d93eb9fee0ec0357fbf9076e2ae51cf61",
+  "src/fuse/linux.zig": "53b1b2e587529aa8fa5790521ad84024605fd75b4961e49236c62c3844822d5c",
   "verify/smt/proofs/fuse.smt2": "8cac2466c96c53cba0aca97eee24f5f55a077be7c3afc1f82bd2d7162d489f59",
   "verify/smt/proofs/http.smt2": "d408d8b7f69b9329dd57a3a99b326d748d9ca6c4c582e16f7e317d2b5ff08192",
   "verify/smt/proofs/tree.smt2": "c791b7d8136939c95ee8d4ba553be4c44cecdf3d0f74bbe0cef4985d0c10eecc",

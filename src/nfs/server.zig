@@ -285,17 +285,36 @@ fn handleMount3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *
     switch (proc) {
         0 => {}, // MOUNTPROC3_NULL
         1 => {
-            // MOUNTPROC3_MNT — validate export path strictly ("/s" or "/")
+            // MOUNTPROC3_MNT — validate export path strictly ("/s", "/", or "/.views/<viewId>")
             const dirpath = try r.readOpaque();
-            if (!std.mem.eql(u8, dirpath, "/s") and !std.mem.eql(u8, dirpath, "/")) {
-                try w.writeU32(NFS3ERR_NOENT);
+            if (std.mem.eql(u8, dirpath, "/s") or std.mem.eql(u8, dirpath, "/")) {
+                const root_ino = vfs.internInode("") catch 1;
+                try w.writeU32(0); // MNT3_OK
+                try w.writeFhInoFor(vfs.instance_id, root_ino);
+                try w.writeU32(2); // 2 auth flavors: AUTH_SYS + AUTH_NONE
+                try w.writeU32(1); // AUTH_SYS
+                try w.writeU32(0); // AUTH_NONE
                 return;
             }
-            const root_ino = vfs.internInode("") catch 1;
-            try w.writeU32(0); // MNT3_OK
-            try w.writeFhInoFor(vfs.instance_id, root_ino);
-            try w.writeU32(1); // 1 auth flavor
-            try w.writeU32(0); // AUTH_NONE
+            if (std.mem.startsWith(u8, dirpath, "/.views/")) {
+                const view_id = dirpath["/.views/".len..];
+                if (!manifest_mod.isSafeIdentifier(view_id) or vfs.getView(view_id) == null) {
+                    try w.writeU32(NFS3ERR_NOENT);
+                    return;
+                }
+                const vpath = dirpath[1..]; // ".views/<viewId>"
+                const view_ino = vfs.internInode(vpath) catch {
+                    try w.writeU32(NFS3ERR_IO);
+                    return;
+                };
+                try w.writeU32(0); // MNT3_OK
+                try w.writeFhInoFor(vfs.instance_id, view_ino);
+                try w.writeU32(2); // 2 auth flavors: AUTH_SYS + AUTH_NONE
+                try w.writeU32(1); // AUTH_SYS
+                try w.writeU32(0); // AUTH_NONE
+                return;
+            }
+            try w.writeU32(NFS3ERR_NOENT);
         },
         3, 4 => {}, // UMNT / UMNTALL
         5 => {
@@ -459,6 +478,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                 try w.writePostOpAttr(ino, null);
                 return;
             };
+            vfs.recordAccess(path, req_access);
             try w.writeU32(NFS3_OK);
             try w.writePostOpAttrClock(ino, attr, vfs.mutationClock(path));
             // ACCESS3_MODIFY(0x04) | ACCESS3_EXTEND(0x08) | ACCESS3_DELETE(0x10) only if writable!

@@ -71,6 +71,30 @@ pub const BlobSource = struct {
     }
 };
 
+/// Optional content-addressed blob sink used when freezing/forking dirty views into immutable lowers.
+pub const BlobSink = struct {
+    ctx: *anyopaque,
+    putFn: *const fn (ctx: *anyopaque, sha256: [32]u8, bytes: []const u8) FsError!void,
+
+    pub fn put(self: BlobSink, sha256: [32]u8, bytes: []const u8) FsError!void {
+        return self.putFn(self.ctx, sha256, bytes);
+    }
+};
+
+pub const Preimage = struct {
+    exists: bool,
+    kind: EntryKind = .file,
+    mode: u32 = 0,
+    size: u64 = 0,
+    sha256: [32]u8 = manifest_mod.zero_sha256,
+    target: ?[]u8 = null,
+
+    pub fn deinit(self: *Preimage, allocator: std.mem.Allocator) void {
+        if (self.target) |t| allocator.free(t);
+        self.target = null;
+    }
+};
+
 /// Optional local-disk spill store for Layer 3 dirty file contents (so large dirty
 /// files live as real local files on disk instead of staying pinned in RAM).
 pub const SpillStore = struct {
@@ -443,7 +467,12 @@ pub const RepoOverlay = struct {
         const lower = self.base.lookup(path) orelse return error.NotFound;
         if (lower.kind == .dir) return error.IsDir;
         if (lower.kind != .file) return error.NotFound;
-        return self.blob_source.read(allocator, lower.sha256);
+        // The manifest names this file, so a source that cannot produce its blob is a missing
+        // input (EIO), never an absent path (ENOENT) that a build could mistake for "no file".
+        return self.blob_source.read(allocator, lower.sha256) catch |err| switch (err) {
+            error.NotFound => error.BlobUnavailable,
+            else => err,
+        };
     }
 
     pub fn readLink(self: *const RepoOverlay, allocator: std.mem.Allocator, path: []const u8) FsError![]u8 {
@@ -1120,13 +1149,19 @@ pub const RepoOverlay = struct {
     }
 
     /// Metadata-only dirty summary (does NOT read spilled payloads from local disk).
+    /// Always excludes scratch paths (AGENTS invariant 2).
     pub fn exportDirtySummary(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]DirtySummary {
+        return self.exportViewSummary(allocator, false);
+    }
+
+    /// Metadata-only view summary with explicit scratch inclusion control for CI/subagent views.
+    pub fn exportViewSummary(self: *const RepoOverlay, allocator: std.mem.Allocator, include_scratch: bool) FsError![]DirtySummary {
         var list: std.ArrayListUnmanaged(DirtySummary) = .empty;
         errdefer list.deinit(allocator);
         var it = self.upper.iterator();
         while (it.next()) |kv| {
             const u = kv.value_ptr.*;
-            if (u.is_scratch) continue;
+            if (!include_scratch and u.is_scratch) continue;
             try list.append(allocator, .{
                 .path = kv.key_ptr.*,
                 .op = u.op,
@@ -1144,7 +1179,14 @@ pub const RepoOverlay = struct {
 
     /// O(dirty) export of tracked (non-scratch) overlay mutations for `status`, `diff`, `commit`,
     /// `flush`, and `fsmonitor`. Caller must call `freeDirtyDelta` on the returned slice.
+    /// Always excludes scratch paths (AGENTS invariant 2).
     pub fn exportDirtyDelta(self: *const RepoOverlay, allocator: std.mem.Allocator) FsError![]DirtyDelta {
+        return self.exportViewDelta(allocator, false);
+    }
+
+    /// Separate view delta export allowing CI/subagent views to export scratch paths
+    /// (`node_modules`, `dist`, `target`, etc.) without affecting Hub/WAL2 scratch exclusion.
+    pub fn exportViewDelta(self: *const RepoOverlay, allocator: std.mem.Allocator, include_scratch: bool) FsError![]DirtyDelta {
         var list: std.ArrayListUnmanaged(DirtyDelta) = .empty;
         errdefer {
             for (list.items) |d| {
@@ -1156,7 +1198,7 @@ pub const RepoOverlay = struct {
         var it = self.upper.iterator();
         while (it.next()) |kv| {
             const u = kv.value_ptr.*;
-            if (u.is_scratch) continue;
+            if (!include_scratch and u.is_scratch) continue;
             const owned_bytes: []const u8 = if (u.op == .put) try self.readUpperBytes(allocator, u) else &[_]u8{};
             errdefer if (owned_bytes.len > 0) allocator.free(owned_bytes);
             try list.append(allocator, .{
@@ -1177,6 +1219,109 @@ pub const RepoOverlay = struct {
             }
         }.lessThan);
         return out;
+    }
+
+    /// Capture pre-mutation state of `path` (for shadow observation journaling).
+    pub fn preimageOf(self: *const RepoOverlay, allocator: std.mem.Allocator, path: []const u8) Preimage {
+        const attr = self.getattr(path) catch return .{ .exists = false };
+        if (attr.kind == .symlink) {
+            const target: ?[]u8 = self.readLink(allocator, path) catch null;
+            return .{
+                .exists = true,
+                .kind = .symlink,
+                .mode = attr.mode,
+                .size = if (target) |t| t.len else 0,
+                .sha256 = manifest_mod.zero_sha256,
+                .target = target,
+            };
+        }
+        return .{
+            .exists = true,
+            .kind = attr.kind,
+            .mode = attr.mode,
+            .size = attr.size,
+            .sha256 = attr.sha256,
+            .target = null,
+        };
+    }
+
+    /// Freeze this overlay (base + optional dirty upper) into a canonical immutable `SFS1` manifest.
+    /// Any dirty regular file bytes are persisted to `blob_sink` by SHA-256 so forked child views
+    /// read an immutable lower completely isolated from subsequent parent writes.
+    pub fn snapshotManifestBytes(
+        self: *const RepoOverlay,
+        allocator: std.mem.Allocator,
+        include_dirty: bool,
+        include_scratch: bool,
+        blob_sink: ?BlobSink,
+    ) FsError![]u8 {
+        var entries: std.ArrayListUnmanaged(manifest_mod.Entry) = .empty;
+        defer entries.deinit(allocator);
+
+        // 1. Keep every non-shadowed base entry not replaced/tombstoned by upper (when include_dirty).
+        for (self.base.entries) |e| {
+            if (include_dirty) {
+                if (self.upper.contains(e.path)) continue;
+                if (self.isLowerShadowed(e.path)) continue;
+            }
+            try entries.append(allocator, e);
+        }
+
+        // 2. Materialize live upper entries into the immutable snapshot manifest.
+        if (include_dirty) {
+            var it = self.upper.iterator();
+            while (it.next()) |kv| {
+                const u = kv.value_ptr.*;
+                if (u.op == .tombstone) continue;
+                if (!include_scratch and u.is_scratch) continue;
+                switch (u.op) {
+                    .put => {
+                        if (blob_sink) |sink| {
+                            const bytes = try self.readUpperBytes(allocator, u);
+                            defer allocator.free(bytes);
+                            try sink.put(u.sha256, bytes);
+                        }
+                        try entries.append(allocator, .{
+                            .kind = .file,
+                            .mode = u.mode,
+                            .size = u.size,
+                            .sha256 = u.sha256,
+                            .path = kv.key_ptr.*,
+                            .target = "",
+                        });
+                    },
+                    .mkdir => {
+                        try entries.append(allocator, .{
+                            .kind = .dir,
+                            .mode = u.mode,
+                            .size = 0,
+                            .sha256 = manifest_mod.zero_sha256,
+                            .path = kv.key_ptr.*,
+                            .target = "",
+                        });
+                    },
+                    .symlink => {
+                        try entries.append(allocator, .{
+                            .kind = .symlink,
+                            .mode = u.mode,
+                            .size = u.data.len,
+                            .sha256 = manifest_mod.zero_sha256,
+                            .path = kv.key_ptr.*,
+                            .target = u.data,
+                        });
+                    },
+                    .tombstone => unreachable,
+                }
+            }
+        }
+
+        std.mem.sort(manifest_mod.Entry, entries.items, {}, struct {
+            fn lessThan(_: void, a: manifest_mod.Entry, b: manifest_mod.Entry) bool {
+                return std.mem.order(u8, a.path, b.path) == .lt;
+            }
+        }.lessThan);
+
+        return manifest_mod.encode(allocator, entries.items) catch return error.OutOfMemory;
     }
 
     pub fn freeDirtyDelta(allocator: std.mem.Allocator, delta: []DirtyDelta) void {
