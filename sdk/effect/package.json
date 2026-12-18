@@ -1,5 +1,10 @@
 {
   "name": "@smithers/sfs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smithersai/sfs.git",
+    "directory": "sdk/effect"
+  },
   "version": "0.1.0",
   "description": "Idiomatic Effect v4 & VibeLang SDK for sfs/sfsd (virtual monorepo daemon, NFSv3/FUSE3 control plane, and browser WASM core)",
   "license": "MIT",
@@ -46,11 +51,11 @@
   },
   "devDependencies": {
     "@effect/vitest": "4.0.5",
-    "@types/node": "26.4.1",
+    "@types/node": "26.6.12",
     "effect": "4.0.5",
-    "typescript": "5.9.3",
+    "typescript": "6.0.3",
     "vibelang": "0.0.3",
     "vibelang-vite": "0.0.3",
-    "vitest": "5.0.0"
+    "vitest": "5.1.2"
   }
 }
