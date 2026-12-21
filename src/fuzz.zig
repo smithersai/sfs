@@ -374,10 +374,11 @@ pub fn main(init: std.process.Init) !void {
         // and removed folders, 40,000 damaged NFS requests, 5,000 listings and 20,000 undo logs.
         for (0..60) |i| try sfs.ws.fs_test.fuzzModel(alloc, 5000 + i, 200);
         for (0..8) |i| try sfs.ws.fs_test.fuzzServer(alloc, 100 + i, 5000);
+        for (0..10) |i| try sfs.ws.fs_test.hostileClient(alloc, 700 + i, 10_000);
         var ws_prng = std.Random.DefaultPrng.init(0x5f5);
         _ = try sfs.ws.tree.fuzzDecoder(alloc, ws_prng.random(), 5000);
         try sfs.ws.undo.fuzzParse(alloc, ws_prng.random(), 20_000);
-        writeStdout("{\"workspaceFuzz\":\"pass\",\"modelOps\":12000,\"nfsRequests\":40000,\"listings\":5000,\"undoLogs\":20000}\n");
+        writeStdout("{\"workspaceFuzz\":\"pass\",\"modelOps\":12000,\"nfsRequests\":40000,\"socketRequests\":100000,\"listings\":5000,\"undoLogs\":20000}\n");
     }
 
     const dir_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{spill_dir}, 0);

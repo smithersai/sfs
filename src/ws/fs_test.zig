@@ -869,3 +869,112 @@ test "over a socket: garbage is answered, a write lands, and stopping does not w
     server.stop();
     try std.testing.expect(sys.monoMs() - t0 < 2000);
 }
+
+test "every call, whole, cut at each byte, reordered and damaged, is answered on one connection" {
+    try hostileClient(std.testing.allocator, 1, 3000);
+}
+
+/// One connection carries everything. Each request must get exactly one well-formed reply, and a
+/// good request must still work at the end.
+pub fn hostileClient(gpa: std.mem.Allocator, seed: u64, rounds: usize) !void {
+    const nfs = @import("nfs.zig");
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "hostile");
+    defer rig.stop();
+    try rig.write("a", "contents");
+    const ln = try rig.go(Fs.symlink, .{ rig.fs, rig.branch.node, "ln", "a" });
+    const calls = nfs.Calls{ .fs = rig.fs, .dir = rig.branch.node.id, .file = (try rig.walk("a")).id, .link = ln.id };
+    var sb: [100]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&sb, "{s}/n.sock", .{std.mem.sliceTo(&rig.path, 0)}, 0);
+    var server = nfs.Server{ .gpa = gpa, .fs = rig.fs, .uid = c.getuid(), .gid = c.getgid(), .listener = try sys.listenUnix(path) };
+    try server.start();
+    defer server.stop();
+    var client = nfs.TestClient{ .gpa = gpa, .fd = try sys.connectUnix(path) };
+    defer sys.close(client.fd);
+    const buf = try gpa.alloc(u8, 2 << 20);
+    defer gpa.free(buf);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var xid: u32 = 1000;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+
+    for (std.enums.values(nfs.Proc), 0..) |proc, i| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const p: u32 = @backingInt(proc);
+        const fields = try calls.args(a, proc, i);
+        const send = struct {
+            fn go(cl: *nfs.TestClient, rec: []const u8, x: u32, pr: u32, out: []u8) !?u32 {
+                return nfs.Calls.check(try cl.raw(rec, out), x, pr);
+            }
+        }.go;
+        // Whole: these exist or are new, so only the calls that need a missing name may fail.
+        xid += 1;
+        const st = try send(&client, try nfs.Calls.call(a, xid, p, fields), xid, p, buf);
+        const want: ?u32 = switch (proc) {
+            .null => null,
+            .remove, .rmdir, .rename => 2, // no such name
+            .mknod => 10004,
+            else => 0,
+        };
+        try std.testing.expectEqual(want, st);
+        // Cut after every byte, the header included.
+        const full = try nfs.Calls.call(a, xid, p, try calls.args(a, proc, i + 100));
+        for (4..full.len) |n| {
+            xid += 1;
+            std.mem.writeInt(u32, full[0..4], xid, .big);
+            _ = try send(&client, full[0..n], xid, p, buf);
+        }
+        // Every order of up to five fields.
+        const order = try a.dupe([]const u8, fields);
+        const counters = try a.alloc(usize, fields.len);
+        @memset(counters, 0);
+        var k: usize = 0;
+        while (k < order.len) if (counters[k] < k) {
+            std.mem.swap([]const u8, &order[if (k % 2 == 0) 0 else counters[k]], &order[k]);
+            xid += 1;
+            _ = try send(&client, try nfs.Calls.call(a, xid, p, order), xid, p, buf);
+            counters[k] += 1;
+            k = 0;
+        } else {
+            counters[k] = 0;
+            k += 1;
+        };
+    }
+    for (0..rounds) |i| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const proc = rand.enumValue(nfs.Proc);
+        const p: u32 = @backingInt(proc);
+        xid += 1;
+        const rec = try nfs.Calls.call(a, xid, p, try calls.args(a, proc, i % 40));
+        for (0..rand.intRangeAtMost(usize, 1, 3)) |_| {
+            const at = rand.uintLessThan(usize, (rec.len - 56) / 4 + 1) * 4 + 56;
+            if (at + 4 <= rec.len) std.mem.writeInt(u32, rec[at..][0..4], switch (rand.uintLessThan(u8, 4)) {
+                0 => 0,
+                1 => 0xffff_ffff,
+                2 => rand.uintLessThan(u32, 64),
+                else => rand.int(u32),
+            }, .big);
+        }
+        const reply = try client.raw(rec, buf);
+        _ = nfs.Calls.check(reply, xid, p) catch |e| {
+            std.debug.print("seed {d} round {d} {t}: {x}\n", .{ seed, i, proc, rec });
+            return e;
+        };
+    }
+    // Longer than any request may be.
+    const huge = try gpa.alloc(u8, 5 << 20);
+    defer gpa.free(huge);
+    @memset(huge, 0x5a);
+    const said = try client.raw(huge, buf);
+    try std.testing.expectEqual(@as(?u32, null), try nfs.Calls.check(said, 0x5a5a5a5a, 0));
+    const ok = try client.write(rig.fs, calls.file, 0, "still here", buf);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ok[24..28], .big));
+}

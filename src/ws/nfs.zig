@@ -148,12 +148,29 @@ pub const Server = struct {
             const gpa = k.server.gpa;
             var rec: std.ArrayListUnmanaged(u8) = .empty;
             defer rec.deinit(gpa);
+            var too_long = false;
             while (true) {
                 var mark: [4]u8 = undefined;
                 if (!k.in.read(&mark)) return null;
                 const m = std.mem.readInt(u32, &mark, .big);
                 const n = m & 0x7fff_ffff;
-                if (rec.items.len + n > max_record) return null;
+                if (too_long or rec.items.len + n > max_record) {
+                    // Keep the start, which names the request, and pass over the rest.
+                    too_long = true;
+                    var left: usize = n;
+                    while (left > 0) {
+                        var sink: [4096]u8 = undefined;
+                        const part = sink[0..@min(left, sink.len)];
+                        if (!k.in.read(part)) return null;
+                        if (rec.items.len < 4) rec.appendSlice(gpa, part[0..@min(part.len, 4 - rec.items.len)]) catch return null;
+                        left -= part.len;
+                    }
+                    if (m & 0x8000_0000 != 0) {
+                        rec.items.len = @min(rec.items.len, 4);
+                        break;
+                    }
+                    continue;
+                }
                 if (rec.items.len == 0) rec.ensureTotalCapacityPrecise(gpa, n) catch return null;
                 if (!k.in.read(rec.addManyAsSlice(gpa, n) catch return null)) return null;
                 if (m & 0x8000_0000 != 0) break;
@@ -1041,6 +1058,171 @@ pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random,
         server.free(r);
     }
 }
+
+/// A well-formed request for every call, and the exact shape each reply must have.
+pub const Calls = struct {
+    fs: *Fs,
+    /// A folder, a file and a symlink that exist.
+    dir: u64,
+    file: u64,
+    link: u64,
+
+    /// Arguments as separate fields, so that a test can drop, cut or reorder them.
+    pub fn args(self: Calls, a: std.mem.Allocator, proc: Proc, n: usize) ![][]const u8 {
+        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        const name = try std.fmt.allocPrint(a, "n{d}", .{n});
+        const d = try self.handle(a, self.dir);
+        const f = try self.handle(a, self.file);
+        const none = try words(a, &.{ 0, 0, 0, 0, 0, 0 });
+        switch (proc) {
+            .null => {},
+            .getattr, .fsstat, .fsinfo, .pathconf => try out.append(a, f),
+            .setattr => try out.appendSlice(a, &.{ f, try words(a, &.{ 1, 0o600, 0, 0, 0, 0, 0 }), try words(a, &.{0}) }),
+            .lookup => try out.appendSlice(a, &.{ d, try str(a, "a") }),
+            .access => try out.appendSlice(a, &.{ f, try words(a, &.{0x3f}) }),
+            .readlink => try out.append(a, try self.handle(a, self.link)),
+            .read => try out.appendSlice(a, &.{ f, try words(a, &.{ 0, 0 }), try words(a, &.{100}) }),
+            .write => try out.appendSlice(a, &.{ f, try words(a, &.{ 0, 3 }), try words(a, &.{4}), try words(a, &.{0}), try str(a, "data") }),
+            .create => try out.appendSlice(a, &.{ d, try str(a, name), try words(a, &.{1}), none }),
+            .mkdir => try out.appendSlice(a, &.{ d, try str(a, name), none }),
+            .symlink => try out.appendSlice(a, &.{ d, try str(a, name), none, try str(a, "target") }),
+            .mknod => try out.appendSlice(a, &.{ d, try str(a, name), try words(a, &.{7}), none }),
+            .remove, .rmdir => try out.appendSlice(a, &.{ d, try str(a, name) }),
+            .rename => try out.appendSlice(a, &.{ d, try str(a, name), d, try str(a, "renamed") }),
+            .link => try out.appendSlice(a, &.{ f, d, try str(a, name) }),
+            .readdir => try out.appendSlice(a, &.{ d, try words(a, &.{ 0, 0 }), try words(a, &.{ 0, 0 }), try words(a, &.{4096}) }),
+            .readdirplus => try out.appendSlice(a, &.{ d, try words(a, &.{ 0, 0 }), try words(a, &.{ 0, 0 }), try words(a, &.{4096}), try words(a, &.{65536}) }),
+            .commit => try out.appendSlice(a, &.{ f, try words(a, &.{ 0, 0 }), try words(a, &.{0}) }),
+        }
+        return out.items;
+    }
+
+    pub fn call(a: std.mem.Allocator, xid: u32, proc: u32, fields: []const []const u8) ![]u8 {
+        var w = Writer{ .list = .empty, .gpa = a };
+        for ([_]u32{ xid, 0, 2, program, 3, proc, 1, 20, 0, 0, c.getuid(), 20, 0, 0, 0 }) |v| try w.int(v);
+        for (fields) |f| try w.list.appendSlice(a, f);
+        return w.list.items;
+    }
+
+    fn handle(self: Calls, a: std.mem.Allocator, id: u64) ![]const u8 {
+        var h: [16]u8 = undefined;
+        std.mem.writeInt(u64, h[0..8], self.fs.session, .little);
+        std.mem.writeInt(u64, h[8..16], id, .little);
+        return str(a, &h);
+    }
+    fn str(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+        var w = Writer{ .list = .empty, .gpa = a };
+        try w.bytes(s);
+        return w.list.items;
+    }
+    fn words(a: std.mem.Allocator, v: []const u32) ![]const u8 {
+        var w = Writer{ .list = .empty, .gpa = a };
+        for (v) |x| try w.int(x);
+        return w.list.items;
+    }
+
+    /// Read a reply to its last byte, as a strict client would. Returns its NFS status, or null
+    /// when the call was refused before it reached a procedure.
+    pub fn check(reply: []const u8, xid: u32, procn: u32) !?u32 {
+        var r = Reader{ .b = reply };
+        if (try r.int() != xid) return error.WrongRequest;
+        if (try r.int() != 1 or try r.int() != 0) return error.NotAnAcceptedReply;
+        _ = try r.int();
+        if ((try r.bytes(400)).len != 0) return error.Verifier;
+        if (try r.int() != 0) return if (r.at == reply.len) null else error.TrailingBytes;
+        const proc: Proc = @fromBackingInt(procn);
+        if (proc == .null) return if (r.at == reply.len) null else error.TrailingBytes;
+        const st = try r.int();
+        const ok = st == 0;
+        switch (proc) {
+            .null => unreachable,
+            .getattr => if (ok) try skip(&r, 84),
+            .setattr, .remove, .rmdir => try wccData(&r),
+            .lookup => {
+                if (ok) {
+                    _ = try r.bytes(64);
+                    try postAttr(&r);
+                }
+                try postAttr(&r);
+            },
+            .access => {
+                try postAttr(&r);
+                if (ok) _ = try r.int();
+            },
+            .readlink => {
+                try postAttr(&r);
+                if (ok) _ = try r.bytes(1024);
+            },
+            .read => {
+                try postAttr(&r);
+                if (ok) {
+                    const n = try r.int();
+                    _ = try r.int();
+                    if ((try r.bytes(max_io)).len != n) return error.CountMismatch;
+                }
+            },
+            .write, .commit => {
+                try wccData(&r);
+                if (ok) try skip(&r, if (proc == .write) 16 else 8);
+            },
+            .create, .mkdir, .symlink, .mknod => {
+                if (ok) {
+                    if (try r.int() != 0) _ = try r.bytes(64);
+                    try postAttr(&r);
+                }
+                try wccData(&r);
+            },
+            .rename => {
+                try wccData(&r);
+                try wccData(&r);
+            },
+            .link => {
+                try postAttr(&r);
+                try wccData(&r);
+            },
+            .readdir, .readdirplus => {
+                try postAttr(&r);
+                if (ok) {
+                    _ = try r.long();
+                    while (try r.int() != 0) {
+                        _ = try r.long();
+                        _ = try r.bytes(255);
+                        _ = try r.long();
+                        if (proc == .readdirplus) {
+                            try postAttr(&r);
+                            if (try r.int() != 0) _ = try r.bytes(64);
+                        }
+                    }
+                    _ = try r.int();
+                }
+            },
+            .fsstat => {
+                try postAttr(&r);
+                if (ok) try skip(&r, 52);
+            },
+            .fsinfo => {
+                try postAttr(&r);
+                if (ok) try skip(&r, 48);
+            },
+            .pathconf => {
+                try postAttr(&r);
+                if (ok) try skip(&r, 24);
+            },
+        }
+        if (r.at != reply.len) return error.TrailingBytes;
+        return st;
+    }
+    fn skip(r: *Reader, n: usize) !void {
+        for (0..n / 4) |_| _ = try r.int();
+    }
+    fn postAttr(r: *Reader) !void {
+        if (try r.int() != 0) try skip(r, 84);
+    }
+    fn wccData(r: *Reader) !void {
+        if (try r.int() != 0) try skip(r, 24);
+        try postAttr(r);
+    }
+};
 
 /// Speaks to a running server over its socket, as the kernel does.
 pub const TestClient = struct {
