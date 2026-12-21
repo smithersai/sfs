@@ -187,7 +187,7 @@ pub fn httpRequest(
     return out;
 }
 
-const ResponseHeader = struct {
+pub const ResponseHeader = struct {
     status: u16,
     body_start: usize,
     chunked: bool,
@@ -195,7 +195,7 @@ const ResponseHeader = struct {
 };
 
 // One header interpretation for the incremental transport and strict decoder.
-fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHeader {
+pub fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHeader {
     const header_part = raw[0..header_end];
     const first_line_end = std.mem.indexOf(u8, header_part, "\r\n") orelse header_part.len;
     const status_line = header_part[0..first_line_end];
@@ -245,17 +245,17 @@ fn parseResponseHeader(raw: []const u8, header_end: usize) HttpError!ResponseHea
     return .{ .status = status, .body_start = header_end + 4, .chunked = is_chunked, .content_length = content_length };
 }
 
-const ChunkSink = struct { allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8) };
+pub const ChunkSink = struct { allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8) };
 
 // Offsets survive response-buffer reallocations. Partial lines search only new
 // bytes plus the delimiter overlap; payload bytes are skipped, never rescanned.
-const ChunkFraming = struct {
+pub const ChunkFraming = struct {
     state: enum { size, data, trailers, done } = .size,
     pos: usize = 0,
     search_from: usize = 0,
     data_end: usize = 0,
 
-    fn advance(self: *ChunkFraming, raw: []const u8, sink: ?ChunkSink) HttpError!bool {
+    pub fn advance(self: *ChunkFraming, raw: []const u8, sink: ?ChunkSink) HttpError!bool {
         while (true) switch (self.state) {
             .size => {
                 const crlf = std.mem.indexOfPos(u8, raw, self.search_from, "\r\n") orelse {
@@ -307,12 +307,12 @@ const ChunkFraming = struct {
     }
 };
 
-const ResponseCompletion = struct {
+pub const ResponseCompletion = struct {
     header: ?ResponseHeader = null,
     search_from: usize = 0,
     chunks: ChunkFraming = .{},
 
-    fn complete(self: *ResponseCompletion, raw: []const u8) HttpError!bool {
+    pub fn complete(self: *ResponseCompletion, raw: []const u8) HttpError!bool {
         if (self.header == null) {
             const end = std.mem.indexOfPos(u8, raw, self.search_from, "\r\n\r\n") orelse {
                 self.search_from = raw.len -| 3;
