@@ -47,6 +47,7 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 
 - `src/core/manifest.zig` — `SFS1` binary tree manifest codec
 - `src/core/overlay.zig` — Layer 3 CitC Copy-on-Write overlay, shadowing, scratch paths, `WAL2`, `advanceBase`
+- `src/core/ignore.zig` — `.gitignore` matcher; after a change run `node scripts/test-ignore-against-git.mjs`
 - `src/core/vfs.zig` — Non-enumerable `/s/` VFS, lazy automount, inode table
 - `src/disk_store.zig` — Bounded SHA-256 `LruBlobCache` & `DiskOverlayStore`
 - `src/fuse/linux.zig` + `src/fuse/mount_helper.zig` — Pure Zig `/dev/fuse` v7.23+ ABI & non-root `fusermount3` helper

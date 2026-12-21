@@ -136,6 +136,22 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step("fuzz", "Run 45,000-case state-machine, SFS1, WAL2, NFSv3, FUSE, and HTTP fuzzer");
     fuzz_step.dependOn(&b.addRunArtifact(fuzz_exe).step);
 
+    // `.gitignore` verdicts for scripts/test-ignore-against-git.mjs (cases on stdin)
+    const ignore_oracle = b.addExecutable(.{
+        .name = "ignore-oracle",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ignore_oracle.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "sfs_core", .module = core_mod }},
+        }),
+    });
+    const ignore_oracle_run = b.addRunArtifact(ignore_oracle);
+    ignore_oracle_run.stdio = .inherit;
+    const ignore_oracle_step = b.step("ignore-oracle", "Print .gitignore verdicts for the cases on stdin");
+    ignore_oracle_step.dependOn(&ignore_oracle_run.step);
+
     // Reproducible benchmark runner (`zig build bench`, BOTH harness and core compiled ReleaseFast!)
     const bench_core_mod = b.createModule(.{
         .root_source_file = b.path("src/core/mod.zig"),
