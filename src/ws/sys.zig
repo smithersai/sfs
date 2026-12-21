@@ -1,0 +1,587 @@
+//! Operating-system edge of the workspace engine: locks, clocks, whole-file helpers, directory
+//! iteration, APFS clones and child processes. Everything takes explicit directory descriptors, so
+//! no caller depends on the working directory.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+const posix = std.posix;
+
+pub const Fd = posix.fd_t;
+pub const Stat = c.Stat;
+
+extern "c" fn pthread_mutex_lock(m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_unlock(m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_wait(cv: *c.pthread_cond_t, m: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_timedwait(cv: *c.pthread_cond_t, m: *c.pthread_mutex_t, ts: *const c.timespec) c_int;
+extern "c" fn pthread_cond_signal(cv: *c.pthread_cond_t) c_int;
+extern "c" fn pthread_cond_broadcast(cv: *c.pthread_cond_t) c_int;
+extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn clonefileat(src_dir: c_int, src: [*:0]const u8, dst_dir: c_int, dst: [*:0]const u8, flags: u32) c_int;
+extern "c" fn getpeereid(fd: c_int, uid: *c.uid_t, gid: *c.gid_t) c_int;
+extern "c" fn posix_spawnp(pid: *c.pid_t, path: [*:0]const u8, actions: ?*const c.posix_spawn_file_actions_t, attr: ?*const c.posix_spawnattr_t, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
+pub extern "c" fn umount2(path: [*:0]const u8, flags: c_int) c_int;
+extern "c" var environ: [*:null]?[*:0]u8;
+
+pub const Mutex = struct {
+    raw: c.pthread_mutex_t = .{},
+    pub fn lock(self: *Mutex) void {
+        _ = pthread_mutex_lock(&self.raw);
+    }
+    pub fn unlock(self: *Mutex) void {
+        _ = pthread_mutex_unlock(&self.raw);
+    }
+};
+
+pub const Cond = struct {
+    raw: c.pthread_cond_t = .{},
+    pub fn wait(self: *Cond, m: *Mutex) void {
+        _ = pthread_cond_wait(&self.raw, &m.raw);
+    }
+    pub fn timedWait(self: *Cond, m: *Mutex, ms: u64) void {
+        const at = nowNs() + @as(i64, @intCast(ms)) * std.time.ns_per_ms;
+        const ts = nsToSpec(at);
+        _ = pthread_cond_timedwait(&self.raw, &m.raw, &ts);
+    }
+    pub fn signal(self: *Cond) void {
+        _ = pthread_cond_signal(&self.raw);
+    }
+    pub fn broadcast(self: *Cond) void {
+        _ = pthread_cond_broadcast(&self.raw);
+    }
+};
+
+pub fn nsToSpec(ns: i64) c.timespec {
+    return .{ .sec = @intCast(@divFloor(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
+}
+
+pub fn specToNs(ts: c.timespec) i64 {
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
+pub fn nowNs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+    return specToNs(ts);
+}
+
+pub fn monoMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    return @divFloor(specToNs(ts), std.time.ns_per_ms);
+}
+
+pub fn sleepMs(ms: u32) void {
+    var fds: [1]c.pollfd = undefined;
+    _ = c.poll(&fds, 0, @intCast(ms));
+}
+
+pub fn randomU64() u64 {
+    var v: u64 = 0;
+    c.arc4random_buf(@ptrCast(&v), 8);
+    return v;
+}
+
+pub const Error = error{ NotFound, Exists, NotDir, IsDir, NotEmpty, Access, CrossDevice, NoSpace, NameTooLong, Invalid, TooManyLinks, Io };
+
+pub fn errnoError(e: posix.E) Error {
+    return switch (e) {
+        .NOENT => error.NotFound,
+        .EXIST => error.Exists,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .NOTEMPTY => error.NotEmpty,
+        .ACCES, .PERM => error.Access,
+        .XDEV => error.CrossDevice,
+        .NOSPC, .DQUOT => error.NoSpace,
+        .NAMETOOLONG => error.NameTooLong,
+        .MLINK => error.TooManyLinks,
+        .INVAL, .ILSEQ, .LOOP => error.Invalid,
+        else => error.Io,
+    };
+}
+
+/// Tests only: the number of changes to the disk this thread may still make before every further
+/// one fails, which leaves the disk as a crash at that point would.
+pub threadlocal var steps_left: ?u32 = null;
+
+fn step() Error!void {
+    if (!builtin.is_test) return;
+    const n = steps_left orelse return;
+    if (n == 0) return error.Io;
+    steps_left = n - 1;
+}
+
+fn check(rc: anytype) Error!void {
+    if (rc == 0) return;
+    return errnoError(posix.errno(rc));
+}
+
+pub fn stat(dir: Fd, path: [:0]const u8) Error!Stat {
+    var st: Stat = undefined;
+    const rc = c.fstatat(dir, path.ptr, &st, c.AT.SYMLINK_NOFOLLOW);
+    try check(rc);
+    return st;
+}
+
+pub fn fstat(fd: Fd) Error!Stat {
+    var st: Stat = undefined;
+    const rc = c.fstat(fd, &st);
+    try check(rc);
+    return st;
+}
+
+pub fn exists(dir: Fd, path: [:0]const u8) bool {
+    _ = stat(dir, path) catch return false;
+    return true;
+}
+
+pub fn open(dir: Fd, path: [:0]const u8, flags: c.O, mode: c.mode_t) Error!Fd {
+    if (flags.CREAT) try step();
+    var f = flags;
+    f.CLOEXEC = true;
+    while (true) {
+        const fd = c.openat(dir, path.ptr, f, @as(c_uint, mode));
+        if (fd >= 0) return fd;
+        const e = posix.errno(fd);
+        if (e == .INTR) continue;
+        return errnoError(e);
+    }
+}
+
+pub fn openDir(dir: Fd, path: [:0]const u8) Error!Fd {
+    return open(dir, path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true }, 0);
+}
+
+pub fn close(fd: Fd) void {
+    _ = c.close(fd);
+}
+pub fn mkdir(dir: Fd, path: [:0]const u8, mode: c.mode_t) Error!void {
+    try step();
+    return check(c.mkdirat(dir, path.ptr, mode));
+}
+pub fn unlink(dir: Fd, path: [:0]const u8) Error!void {
+    try step();
+    return check(c.unlinkat(dir, path.ptr, 0));
+}
+pub fn rmdir(dir: Fd, path: [:0]const u8) Error!void {
+    try step();
+    return check(c.unlinkat(dir, path.ptr, c.AT.REMOVEDIR));
+}
+pub fn rename(old_dir: Fd, old: [:0]const u8, new_dir: Fd, new: [:0]const u8) Error!void {
+    try step();
+    return check(c.renameat(old_dir, old.ptr, new_dir, new.ptr));
+}
+pub fn link(old_dir: Fd, old: [:0]const u8, new_dir: Fd, new: [:0]const u8) Error!void {
+    try step();
+    return check(c.linkat(old_dir, old.ptr, new_dir, new.ptr, 0));
+}
+pub fn symlink(target: [:0]const u8, dir: Fd, path: [:0]const u8) Error!void {
+    try step();
+    return check(c.symlinkat(target.ptr, dir, path.ptr));
+}
+pub fn chmod(dir: Fd, path: [:0]const u8, mode: c.mode_t) Error!void {
+    try step();
+    return check(c.fchmodat(dir, path.ptr, mode, c.AT.SYMLINK_NOFOLLOW));
+}
+pub fn setMtime(dir: Fd, path: [:0]const u8, mtime_ns: i64) Error!void {
+    try step();
+    const t = nsToSpec(mtime_ns);
+    const times = [2]c.timespec{ t, t };
+    return check(c.utimensat(dir, path.ptr, &times, c.AT.SYMLINK_NOFOLLOW));
+}
+pub fn sync(fd: Fd) Error!void {
+    return check(fsync(fd));
+}
+
+pub fn readlink(dir: Fd, path: [:0]const u8, buf: []u8) Error![]u8 {
+    const n = c.readlinkat(dir, path.ptr, buf.ptr, buf.len);
+    if (n < 0) return errnoError(posix.errno(n));
+    return buf[0..@intCast(n)];
+}
+
+/// Copy a file so that both share blocks where the volume supports it. Never overwrites.
+pub fn clone(src_dir: Fd, src: [:0]const u8, dst_dir: Fd, dst: [:0]const u8) Error!void {
+    try step();
+    const rc = clonefileat(src_dir, src.ptr, dst_dir, dst.ptr, 1); // CLONE_NOFOLLOW
+    if (rc == 0) return;
+    const e = posix.errno(rc);
+    if (e != .OPNOTSUPP and e != .XDEV) return errnoError(e);
+    const in = try open(src_dir, src, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer close(in);
+    const out = try open(dst_dir, dst, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    defer close(out);
+    errdefer unlink(dst_dir, dst) catch {};
+    var buf: [128 * 1024]u8 = undefined;
+    while (true) {
+        const n = c.read(in, &buf, buf.len);
+        if (n < 0) return errnoError(posix.errno(n));
+        if (n == 0) return;
+        try writeAll(out, buf[0..@intCast(n)]);
+    }
+}
+
+pub fn writeAll(fd: Fd, bytes: []const u8) Error!void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = c.write(fd, bytes.ptr + off, bytes.len - off);
+        if (n < 0) {
+            const e = posix.errno(n);
+            if (e == .INTR) continue;
+            return errnoError(e);
+        }
+        off += @intCast(n);
+    }
+}
+
+/// Fill `buf` from `off`, stopping only at end of file.
+pub fn preadAll(fd: Fd, buf: []u8, off: u64) Error!usize {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = c.pread(fd, buf.ptr + got, buf.len - got, @intCast(off + got));
+        if (n < 0) {
+            const e = posix.errno(n);
+            if (e == .INTR) continue;
+            return errnoError(e);
+        }
+        if (n == 0) break;
+        got += @intCast(n);
+    }
+    return got;
+}
+
+pub fn pwriteAll(fd: Fd, bytes: []const u8, off: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = c.pwrite(fd, bytes.ptr + done, bytes.len - done, @intCast(off + done));
+        if (n < 0) {
+            const e = posix.errno(n);
+            if (e == .INTR) continue;
+            return errnoError(e);
+        }
+        done += @intCast(n);
+    }
+}
+
+pub fn readFile(gpa: std.mem.Allocator, dir: Fd, path: [:0]const u8, max: usize) (Error || error{ OutOfMemory, TooBig })![]u8 {
+    const fd = try open(dir, path, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const st = try fstat(fd);
+    if (st.size > max) return error.TooBig;
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer list.deinit(gpa);
+    try list.ensureTotalCapacityPrecise(gpa, @as(usize, @intCast(st.size)) + 1);
+    while (true) {
+        try list.ensureUnusedCapacity(gpa, 1);
+        const room = list.unusedCapacitySlice();
+        const n = c.read(fd, room.ptr, room.len);
+        if (n < 0) {
+            const e = posix.errno(n);
+            if (e == .INTR) continue;
+            return errnoError(e);
+        }
+        if (n == 0) break;
+        list.items.len += @intCast(n);
+        if (list.items.len > max) return error.TooBig;
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+var tmp_seq = std.atomic.Value(u64).init(0);
+
+pub fn tmpName(buf: *[64]u8) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, ".sfs-t.{d}.{d}", .{ c.getpid(), tmp_seq.fetchAdd(1, .monotonic) }, 0) catch unreachable;
+}
+
+/// Replace `dir/name` with `bytes`: readers see the old contents or the new, never a mixture.
+pub fn writeFileAtomic(dir: Fd, name: [:0]const u8, bytes: []const u8, mode: c.mode_t, durable: bool) Error!void {
+    var path_buf: [c.PATH_MAX]u8 = undefined;
+    var tmp_buf: [64]u8 = undefined;
+    const base = std.fs.path.dirnamePosix(name) orelse "";
+    const tmp = std.fmt.bufPrintSentinel(&path_buf, "{s}{s}{s}", .{ base, if (base.len > 0) "/" else "", tmpName(&tmp_buf) }, 0) catch return error.NameTooLong;
+    const fd = try open(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, mode);
+    {
+        defer close(fd);
+        errdefer unlink(dir, tmp) catch {};
+        try writeAll(fd, bytes);
+        if (durable) try sync(fd);
+    }
+    errdefer unlink(dir, tmp) catch {};
+    try rename(dir, tmp, dir, name);
+    if (durable) try syncDir(dir, base);
+}
+
+pub fn syncDir(dir: Fd, base: []const u8) Error!void {
+    var buf: [c.PATH_MAX]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&buf, "{s}", .{if (base.len == 0) "." else base}, 0) catch return error.NameTooLong;
+    const fd = try openDir(dir, p);
+    defer close(fd);
+    try sync(fd);
+}
+
+pub fn mkdirp(dir: Fd, path: []const u8, mode: c.mode_t) Error!void {
+    var buf: [c.PATH_MAX]u8 = undefined;
+    if (path.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..path.len], path);
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i != path.len and path[i] != '/') continue;
+        buf[i] = 0;
+        mkdir(dir, buf[0..i :0], mode) catch |e| if (e != error.Exists) return e;
+        if (i != path.len) buf[i] = '/';
+    }
+}
+
+pub const DirIter = struct {
+    dp: *c.DIR,
+    pub const Item = struct { name: [:0]const u8, kind: u8, ino: u64 };
+
+    pub fn init(dir: Fd, path: [:0]const u8) Error!DirIter {
+        const fd = try openDir(dir, path);
+        const dp = c.fdopendir(fd) orelse {
+            close(fd);
+            return error.Io;
+        };
+        return .{ .dp = dp };
+    }
+    /// The returned name is valid until the next call.
+    pub fn next(self: *DirIter) ?Item {
+        while (c.readdir(self.dp)) |d| {
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&d.name)), 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return .{ .name = name, .kind = d.type, .ino = d.ino };
+        }
+        return null;
+    }
+    pub fn deinit(self: *DirIter) void {
+        _ = c.closedir(self.dp);
+    }
+};
+
+/// Delete a directory tree that this process owns. Refuses to leave the volume of `path`.
+pub fn removeTree(dir: Fd, path: [:0]const u8) Error!void {
+    const st = stat(dir, path) catch |e| return if (e == error.NotFound) {} else e;
+    try removeTreeOn(dir, path, st.dev, 0);
+}
+
+fn removeTreeOn(dir: Fd, path: [:0]const u8, dev: @TypeOf(@as(Stat, undefined).dev), depth: usize) Error!void {
+    const st = stat(dir, path) catch |e| return if (e == error.NotFound) {} else e;
+    if (st.dev != dev) return error.CrossDevice;
+    if (st.mode & c.S.IFMT != c.S.IFDIR) return unlink(dir, path);
+    if (depth > 512) return error.NameTooLong;
+    if (st.mode & 0o700 != 0o700) chmod(dir, path, 0o700) catch {};
+    const fd = try openDir(dir, path);
+    defer close(fd);
+    while (true) {
+        var it = try DirIter.init(fd, ".");
+        defer it.deinit();
+        var any = false;
+        while (it.next()) |e| {
+            any = true;
+            try removeTreeOn(fd, e.name, dev, depth + 1);
+        }
+        if (!any) break;
+    }
+    try rmdir(dir, path);
+}
+
+pub fn peerUid(fd: Fd) ?u32 {
+    var uid: c.uid_t = 0;
+    var gid: c.gid_t = 0;
+    if (getpeereid(fd, &uid, &gid) != 0) return null;
+    return uid;
+}
+
+pub fn listenUnix(path: [:0]const u8) !Fd {
+    var addr: c.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.SocketPathTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    _ = c.unlink(path.ptr);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer close(fd);
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return error.BindFailed;
+    _ = c.chmod(path.ptr, 0o600);
+    if (c.listen(fd, 64) != 0) return error.ListenFailed;
+    return fd;
+}
+
+pub fn connectUnix(path: []const u8) !Fd {
+    var addr: c.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.SocketPathTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer close(fd);
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    noSigPipe(fd);
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return error.ConnectFailed;
+    return fd;
+}
+
+pub fn noSigPipe(fd: Fd) void {
+    if (builtin.os.tag == .macos) {
+        const one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+}
+
+/// Wait until `fd` is readable. False on timeout; hangup counts as readable so reads see EOF.
+pub fn waitReadable(fd: Fd, ms: i32) bool {
+    var p = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&p, 1, ms) > 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child processes
+
+pub const Child = struct {
+    pid: c.pid_t,
+    stdin: Fd = -1,
+    stdout: Fd = -1,
+
+    pub fn closeStdin(self: *Child) void {
+        if (self.stdin >= 0) close(self.stdin);
+        self.stdin = -1;
+    }
+    /// Close both pipes, then wait. Returns the exit status, or 128 + signal.
+    pub fn wait(self: *Child) u32 {
+        self.closeStdin();
+        if (self.stdout >= 0) close(self.stdout);
+        self.stdout = -1;
+        var status: c_int = 0;
+        while (c.waitpid(self.pid, &status, 0) < 0) {
+            if (posix.errno(@as(c_int, -1)) != .INTR) return 255;
+        }
+        const s: u32 = @bitCast(status);
+        return if (s & 0x7f == 0) (s >> 8) & 0xff else 128 + (s & 0x7f);
+    }
+    pub fn kill(self: *Child) void {
+        _ = c.kill(self.pid, c.SIG.KILL);
+    }
+};
+
+pub const SpawnOptions = struct {
+    /// Added to a minimal environment: PATH, HOME, TMPDIR and nothing else of ours.
+    env: []const [2][]const u8 = &.{},
+    stdin: bool = false,
+    stdout: bool = true,
+};
+
+pub fn spawn(gpa: std.mem.Allocator, argv: []const []const u8, opts: SpawnOptions) !Child {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const args = try a.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |s, i| args[i] = (try a.dupeSentinel(u8, s, 0)).ptr;
+    var envs: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
+    for ([_][]const u8{ "PATH", "HOME", "TMPDIR" }) |k| {
+        const kz = try a.dupeSentinel(u8, k, 0);
+        if (c.getenv(kz.ptr)) |v| try envs.append(a, (try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ k, std.mem.sliceTo(v, 0) }, 0)).ptr);
+    }
+    for (opts.env) |kv| try envs.append(a, (try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ kv[0], kv[1] }, 0)).ptr);
+    const envp = try a.allocSentinel(?[*:0]const u8, envs.items.len, null);
+    @memcpy(envp, envs.items);
+
+    var in: [2]Fd = .{ -1, -1 };
+    var out: [2]Fd = .{ -1, -1 };
+    errdefer for ([_]Fd{ in[0], in[1], out[0], out[1] }) |fd| if (fd >= 0) close(fd);
+    if (opts.stdin and c.pipe(&in) != 0) return error.SpawnFailed;
+    if (opts.stdout and c.pipe(&out) != 0) return error.SpawnFailed;
+    for ([_]Fd{ in[0], in[1], out[0], out[1] }) |fd| if (fd >= 0) {
+        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    };
+    if (opts.stdin) noSigPipeFd(in[1]);
+
+    var acts: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&acts) != 0) return error.SpawnFailed;
+    defer _ = c.posix_spawn_file_actions_destroy(&acts);
+    const null_dev = "/dev/null";
+    if (opts.stdin) {
+        _ = c.posix_spawn_file_actions_adddup2(&acts, in[0], 0);
+    } else _ = c.posix_spawn_file_actions_addopen(&acts, 0, null_dev, 0, 0);
+    if (opts.stdout) {
+        _ = c.posix_spawn_file_actions_adddup2(&acts, out[1], 1);
+    } else _ = c.posix_spawn_file_actions_addopen(&acts, 1, null_dev, 1, 0);
+    _ = c.posix_spawn_file_actions_addopen(&acts, 2, null_dev, 1, 0);
+
+    var pid: c.pid_t = 0;
+    if (posix_spawnp(&pid, args[0].?, &acts, null, args.ptr, envp.ptr) != 0) return error.SpawnFailed;
+    if (in[0] >= 0) close(in[0]);
+    if (out[1] >= 0) close(out[1]);
+    return .{ .pid = pid, .stdin = in[1], .stdout = out[0] };
+}
+
+fn noSigPipeFd(fd: Fd) void {
+    if (builtin.os.tag == .macos) _ = c.fcntl(fd, 73, @as(c_int, 1)); // F_SETNOSIGPIPE
+}
+
+pub const RunResult = struct { code: u32, stdout: []u8 };
+
+/// Run a command to completion with `input` on stdin, collecting at most `max` bytes of output.
+pub fn run(gpa: std.mem.Allocator, argv: []const []const u8, input: []const u8, max: usize, opts: SpawnOptions) !RunResult {
+    var o = opts;
+    o.stdin = input.len > 0;
+    o.stdout = true;
+    var child = try spawn(gpa, argv, o);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer {
+        child.kill();
+        _ = child.wait();
+        out.deinit(gpa);
+    }
+    // Feed and drain together so neither side can block on a full pipe.
+    var sent: usize = 0;
+    if (input.len > 0) _ = c.fcntl(child.stdin, c.F.SETFL, @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+    while (true) {
+        var p = [2]c.pollfd{ .{ .fd = child.stdout, .events = c.POLL.IN, .revents = 0 }, .{ .fd = child.stdin, .events = c.POLL.OUT, .revents = 0 } };
+        const n: c.nfds_t = if (child.stdin >= 0) 2 else 1;
+        if (c.poll(&p, n, -1) < 0) continue;
+        if (n == 2 and p[1].revents != 0) {
+            const w = c.write(child.stdin, input.ptr + sent, input.len - sent);
+            if (w > 0) sent += @intCast(w);
+            if (sent == input.len or (w < 0 and posix.errno(w) != .AGAIN and posix.errno(w) != .INTR)) child.closeStdin();
+        }
+        if (p[0].revents != 0) {
+            try out.ensureUnusedCapacity(gpa, 64 * 1024);
+            const room = out.unusedCapacitySlice();
+            const r = c.read(child.stdout, room.ptr, room.len);
+            if (r < 0 and posix.errno(r) == .INTR) continue;
+            if (r <= 0) break;
+            out.items.len += @intCast(r);
+            if (out.items.len > max) return error.OutputTooLarge;
+        }
+    }
+    const code = child.wait();
+    return .{ .code = code, .stdout = try out.toOwnedSlice(gpa) };
+}
+
+test "atomic replace, clone, recursive removal and child processes" {
+    const gpa = std.testing.allocator;
+    var buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&buf, "/tmp/sfs-sys-{d}", .{c.getpid()}, 0);
+    try mkdir(c.AT.FDCWD, root, 0o700);
+    const dir = try openDir(c.AT.FDCWD, root);
+    defer close(dir);
+    defer removeTree(c.AT.FDCWD, root) catch {};
+    try mkdirp(dir, "a/b/c", 0o755);
+    try writeFileAtomic(dir, "a/b/f", "one", 0o644, true);
+    try writeFileAtomic(dir, "a/b/f", "two", 0o644, false);
+    try clone(dir, "a/b/f", dir, "g");
+    try std.testing.expectError(error.Exists, clone(dir, "a/b/f", dir, "g"));
+    const g = try readFile(gpa, dir, "g", 100);
+    defer gpa.free(g);
+    try std.testing.expectEqualStrings("two", g);
+    try std.testing.expectError(error.TooBig, readFile(gpa, dir, "g", 2));
+    const big = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    const r = try run(gpa, &.{"cat"}, big, 2 << 20, .{});
+    defer gpa.free(r.stdout);
+    try std.testing.expectEqual(@as(u32, 0), r.code);
+    try std.testing.expectEqualSlices(u8, big, r.stdout);
+    const f = try run(gpa, &.{ "sh", "-c", "exit 3" }, "", 10, .{});
+    defer gpa.free(f.stdout);
+    try std.testing.expectEqual(@as(u32, 3), f.code);
+}
