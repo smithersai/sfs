@@ -1,0 +1,1013 @@
+//! NFSv3 over a Unix socket, for the macOS kernel's client.
+//!
+//! The socket sits in a directory only its owner can enter and the kernel is handed the root file
+//! handle directly, so there is no TCP port, no MOUNT program and nothing secret to print. Each
+//! request still names a user; only the owner's are served.
+//!
+//! One thread per connection reads requests, a few workers answer them. An operation that needs
+//! something not on this machine gives its worker back and is queued again when it has arrived.
+
+const std = @import("std");
+const c = std.c;
+const sys = @import("sys.zig");
+const tree = @import("tree.zig");
+const fetch = @import("fetch.zig");
+const fs_mod = @import("fs.zig");
+const Fs = fs_mod.Fs;
+const Node = fs_mod.Node;
+
+pub const max_io = 1 << 20;
+const max_record = max_io + 4096;
+const program = 100003;
+
+pub const Proc = enum(u32) { null, getattr, setattr, lookup, access, readlink, read, write, create, mkdir, symlink, mknod, remove, rmdir, rename, link, readdir, readdirplus, fsstat, fsinfo, pathconf, commit };
+const proc_count = @typeInfo(Proc).@"enum".field_names.len;
+
+const Status = enum(u32) { ok = 0, perm = 1, noent = 2, io = 5, acces = 13, exist = 17, xdev = 18, notdir = 20, isdir = 21, inval = 22, nospc = 28, mlink = 31, nametoolong = 63, notempty = 66, stale = 70, badhandle = 10001, notsupp = 10004, jukebox = 10008 };
+
+fn statusOf(e: fs_mod.Error) Status {
+    return switch (e) {
+        error.NotFound => .noent,
+        error.Exists => .exist,
+        error.NotDir => .notdir,
+        error.IsDir => .isdir,
+        error.NotEmpty => .notempty,
+        error.Access, error.Reserved => .acces,
+        error.CrossDevice => .xdev,
+        error.NoSpace => .nospc,
+        error.NameTooLong => .nametoolong,
+        error.Invalid => .inval,
+        error.TooManyLinks => .mlink,
+        error.Stale => .stale,
+        error.Io, error.OutOfMemory, error.Pending => .io,
+    };
+}
+
+/// Bounds-checked reader over one request.
+pub const Reader = struct {
+    b: []const u8,
+    at: usize = 0,
+
+    pub const Bad = error{BadRequest};
+
+    pub fn int(self: *Reader) Bad!u32 {
+        if (self.b.len - self.at < 4) return error.BadRequest;
+        defer self.at += 4;
+        return std.mem.readInt(u32, self.b[self.at..][0..4], .big);
+    }
+    pub fn long(self: *Reader) Bad!u64 {
+        const hi = try self.int();
+        return @as(u64, hi) << 32 | try self.int();
+    }
+    pub fn bytes(self: *Reader, max: usize) Bad![]const u8 {
+        const n = try self.int();
+        if (n > max or n > self.b.len - self.at) return error.BadRequest;
+        const out = self.b[self.at..][0..n];
+        self.at += n;
+        self.at = @min(self.b.len, std.mem.alignForward(usize, self.at, 4));
+        return out;
+    }
+};
+
+const Writer = struct {
+    list: std.ArrayListUnmanaged(u8),
+    gpa: std.mem.Allocator,
+
+    fn int(self: *Writer, v: u32) error{OutOfMemory}!void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .big);
+        try self.list.appendSlice(self.gpa, &b);
+    }
+    fn long(self: *Writer, v: u64) error{OutOfMemory}!void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, v, .big);
+        try self.list.appendSlice(self.gpa, &b);
+    }
+    fn bytes(self: *Writer, v: []const u8) error{OutOfMemory}!void {
+        try self.int(@intCast(v.len));
+        try self.list.appendSlice(self.gpa, v);
+        try self.list.appendNTimes(self.gpa, 0, (4 - v.len % 4) % 4);
+    }
+    fn patch(self: *Writer, at: usize, v: u32) void {
+        std.mem.writeInt(u32, self.list.items[at..][0..4], v, .big);
+    }
+    fn time(self: *Writer, ns: i64) error{OutOfMemory}!void {
+        const s = @divFloor(ns, std.time.ns_per_s);
+        try self.int(@truncate(@as(u64, @bitCast(s))));
+        try self.int(@intCast(@mod(ns, std.time.ns_per_s)));
+    }
+};
+
+pub const Server = struct {
+    gpa: std.mem.Allocator,
+    fs: *Fs,
+    uid: u32,
+    gid: u32,
+    listener: sys.Fd,
+
+    mu: sys.Mutex = .{},
+    cv: sys.Cond = .{},
+    ready: ?*Request = null,
+    ready_tail: ?*Request = null,
+    stopping: bool = false,
+    conns: std.ArrayListUnmanaged(*Conn) = .empty,
+    workers: [worker_count]std.Thread = undefined,
+    started: usize = 0,
+    acceptor: ?std.Thread = null,
+    /// Two writers of one file must not interleave their before and after attributes.
+    write_locks: [64]sys.Mutex = @splat(.{}),
+    replies: Replies = .{},
+    counts: [proc_count]std.atomic.Value(u64) = @splat(.init(0)),
+    micros: [proc_count]std.atomic.Value(u64) = @splat(.init(0)),
+    parked: std.atomic.Value(u32) = .init(0),
+    refused: std.atomic.Value(u64) = .init(0),
+    /// Milliseconds since something other than an attribute was asked for.
+    last_use_ms: std.atomic.Value(i64) = .init(0),
+
+    const worker_count = 8;
+
+    const Conn = struct {
+        server: *Server,
+        fd: sys.Fd,
+        in: Buffered,
+        /// One worker at a time reads requests from a connection.
+        reading: bool = false,
+        write_mu: sys.Lock = .{},
+        refs: std.atomic.Value(u32) = .init(1),
+
+        fn release(self: *Conn) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            sys.close(self.fd);
+            self.server.gpa.free(self.in.room);
+            self.server.gpa.destroy(self);
+        }
+
+        /// The next request, or null when the connection is over.
+        fn next(k: *Conn) ?*Request {
+            const gpa = k.server.gpa;
+            var rec: std.ArrayListUnmanaged(u8) = .empty;
+            defer rec.deinit(gpa);
+            while (true) {
+                var mark: [4]u8 = undefined;
+                if (!k.in.read(&mark)) return null;
+                const m = std.mem.readInt(u32, &mark, .big);
+                const n = m & 0x7fff_ffff;
+                if (rec.items.len + n > max_record) return null;
+                if (rec.items.len == 0) rec.ensureTotalCapacityPrecise(gpa, n) catch return null;
+                if (!k.in.read(rec.addManyAsSlice(gpa, n) catch return null)) return null;
+                if (m & 0x8000_0000 != 0) break;
+            }
+            const r = gpa.create(Request) catch return null;
+            r.* = .{ .conn = k, .buf = rec.toOwnedSlice(gpa) catch {
+                gpa.destroy(r);
+                return null;
+            } };
+            _ = k.refs.fetchAdd(1, .monotonic);
+            return r;
+        }
+    };
+
+    const Request = struct {
+        conn: *Conn,
+        buf: []u8,
+        next: ?*Request = null,
+        failed: ?fetch.Error = null,
+        parked: bool = false,
+
+        fn wake(ctx: *anyopaque, err: ?fetch.Error) void {
+            const self: *Request = @ptrCast(@alignCast(ctx));
+            self.failed = err;
+            _ = self.conn.server.parked.fetchSub(1, .monotonic);
+            self.conn.server.push(self);
+        }
+    };
+
+    /// Answers to changes, kept for a while: after a reconnect the kernel repeats requests, and a
+    /// repeated remove or rename must not be judged against the state it already produced.
+    const Replies = struct {
+        mu: sys.Mutex = .{},
+        slots: [256]Slot = @splat(.{}),
+        next: usize = 0,
+        const Slot = struct { xid: u32 = 0, proc: u32 = 0, sum: u64 = 0, len: usize = 0, bytes: [512]u8 = undefined };
+
+        fn find(self: *Replies, xid: u32, proc: u32, sum: u64, out: *[512]u8) ?[]const u8 {
+            self.mu.lock();
+            defer self.mu.unlock();
+            for (&self.slots) |*s| if (s.len > 0 and s.xid == xid and s.proc == proc and s.sum == sum) {
+                @memcpy(out[0..s.len], s.bytes[0..s.len]);
+                return out[0..s.len];
+            };
+            return null;
+        }
+        fn keep(self: *Replies, xid: u32, proc: u32, sum: u64, bytes: []const u8) void {
+            if (bytes.len > 512) return;
+            self.mu.lock();
+            defer self.mu.unlock();
+            const s = &self.slots[self.next % self.slots.len];
+            self.next += 1;
+            s.xid = xid;
+            s.proc = proc;
+            s.sum = sum;
+            s.len = bytes.len;
+            @memcpy(s.bytes[0..bytes.len], bytes);
+        }
+    };
+
+    pub fn start(self: *Server) !void {
+        for (0..worker_count) |i| {
+            self.workers[i] = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, work, .{self});
+            self.started = i + 1;
+        }
+        self.acceptor = try std.Thread.spawn(.{ .stack_size = 256 << 10 }, accept, .{self});
+    }
+
+    /// Stop answering. The fetcher must already be stopped, so that no request is still parked.
+    pub fn stop(self: *Server) void {
+        self.mu.lock();
+        self.stopping = true;
+        self.cv.broadcast();
+        // A worker may be waiting for the kernel's next request.
+        for (self.conns.items) |k| _ = c.shutdown(k.fd, c.SHUT.RD);
+        self.mu.unlock();
+        if (self.acceptor) |t| t.join();
+        for (self.workers[0..self.started]) |t| t.join();
+        for (self.conns.items) |k| k.release();
+        self.conns.deinit(self.gpa);
+        while (self.ready) |r| {
+            self.ready = r.next;
+            self.free(r);
+        }
+        sys.close(self.listener);
+    }
+
+    fn accept(self: *Server) void {
+        while (true) {
+            self.mu.lock();
+            const stopping = self.stopping;
+            self.mu.unlock();
+            if (stopping) return;
+            if (!sys.waitReadable(self.listener, 100)) continue;
+            const fd = c.accept(self.listener, null, null);
+            if (fd < 0) continue;
+            const peer = sys.peerUid(fd);
+            if (peer == null or (peer.? != 0 and peer.? != self.uid)) {
+                sys.close(fd);
+                continue;
+            }
+            sys.noSigPipe(fd);
+            const size: c_int = 4 << 20;
+            _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDBUF, &size, @sizeOf(c_int));
+            _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVBUF, &size, @sizeOf(c_int));
+            const room = self.gpa.alloc(u8, 256 << 10) catch {
+                sys.close(fd);
+                continue;
+            };
+            const k = self.gpa.create(Conn) catch {
+                self.gpa.free(room);
+                sys.close(fd);
+                continue;
+            };
+            k.* = .{ .server = self, .fd = fd, .in = .{ .fd = fd, .room = room } };
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.conns.append(self.gpa, k) catch {
+                k.release();
+                continue;
+            };
+            self.cv.signal();
+        }
+    }
+
+    const Buffered = struct {
+        fd: sys.Fd,
+        room: []u8,
+        at: usize = 0,
+        end: usize = 0,
+        fn read(self: *Buffered, out: []u8) bool {
+            var n: usize = 0;
+            while (n < out.len) {
+                if (self.at < self.end) {
+                    const k = @min(out.len - n, self.end - self.at);
+                    @memcpy(out[n..][0..k], self.room[self.at..][0..k]);
+                    n += k;
+                    self.at += k;
+                    continue;
+                }
+                const direct = out.len - n >= self.room.len;
+                const dst = if (direct) out[n..] else self.room;
+                const got = c.read(self.fd, dst.ptr, dst.len);
+                if (got < 0 and std.posix.errno(got) == .INTR) continue;
+                if (got <= 0) return false;
+                if (direct) n += @intCast(got) else {
+                    self.at = 0;
+                    self.end = @intCast(got);
+                }
+            }
+            return true;
+        }
+    };
+
+    fn push(self: *Server, r: *Request) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        r.next = null;
+        if (self.ready_tail) |t| t.next = r else self.ready = r;
+        self.ready_tail = r;
+        self.cv.signal();
+    }
+
+    fn free(self: *Server, r: *Request) void {
+        r.conn.release();
+        self.gpa.free(r.buf);
+        self.gpa.destroy(r);
+    }
+
+    fn work(self: *Server) void {
+        var w = Writer{ .list = .empty, .gpa = self.gpa };
+        defer w.list.deinit(self.gpa);
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (true) {
+            if (self.ready) |r| {
+                self.ready = r.next;
+                if (r.next == null) self.ready_tail = null;
+                self.mu.unlock();
+                self.serve(r, &w);
+                self.mu.lock();
+            } else if (self.stopping) {
+                return;
+            } else if (for (self.conns.items) |k| {
+                if (!k.reading) break k;
+            } else null) |k| {
+                k.reading = true;
+                self.mu.unlock();
+                self.lead(k, &w);
+                self.mu.lock();
+            } else self.cv.wait(&self.mu);
+        }
+    }
+
+    /// Read requests and answer the quick ones on the spot: handing one to another thread costs more
+    /// than answering it. Before slow work, let another worker take over the reading.
+    fn lead(self: *Server, k: *Conn, w: *Writer) void {
+        while (true) {
+            const r = k.next() orelse {
+                self.mu.lock();
+                for (self.conns.items, 0..) |x, i| if (x == k) {
+                    _ = self.conns.swapRemove(i);
+                    break;
+                };
+                self.mu.unlock();
+                k.release();
+                return;
+            };
+            const quick = r.buf.len >= 24 and switch (std.mem.readInt(u32, r.buf[20..24], .big)) {
+                1, 3, 4 => true, // getattr, lookup, access
+                else => false,
+            };
+            if (!quick) {
+                self.mu.lock();
+                k.reading = false;
+                self.cv.signal();
+                self.mu.unlock();
+                self.serve(r, w);
+                return;
+            }
+            self.serve(r, w);
+        }
+    }
+
+    fn serve(self: *Server, r: *Request, w: *Writer) void {
+        const t0 = sys.nowNs();
+        w.list.clearRetainingCapacity();
+        const outcome = self.answer(r, w) catch |e| switch (e) {
+            // Unreadable or unanswerable: drop the connection's request, not the daemon.
+            error.BadRequest, error.OutOfMemory => null,
+        };
+        if (outcome) |o| switch (o) {
+            .parked => return,
+            .reply => |p| {
+                std.mem.writeInt(u32, w.list.items[0..4], 0x8000_0000 | @as(u32, @intCast(w.list.items.len - 4)), .big);
+                r.conn.write_mu.lock();
+                sys.writeAll(r.conn.fd, w.list.items) catch {};
+                r.conn.write_mu.unlock();
+                if (p) |proc| {
+                    _ = self.counts[@backingInt(proc)].fetchAdd(1, .monotonic);
+                    _ = self.micros[@backingInt(proc)].fetchAdd(@intCast(@max(0, @divFloor(sys.nowNs() - t0, 1000))), .monotonic);
+                }
+            },
+        } else _ = c.shutdown(r.conn.fd, c.SHUT.RDWR);
+        self.free(r);
+        if (w.list.capacity > 2 * max_record) w.list.clearAndFree(self.gpa);
+    }
+
+    const Outcome = union(enum) { parked, reply: ?Proc };
+
+    fn answer(self: *Server, r: *Request, w: *Writer) error{ BadRequest, OutOfMemory }!Outcome {
+        var in = Reader{ .b = r.buf };
+        const xid = try in.int();
+        if (try in.int() != 0) return error.BadRequest;
+        const rpc = try in.int();
+        const prog = try in.int();
+        const vers = try in.int();
+        const procn = try in.int();
+        try w.int(0);
+        try w.int(xid);
+        try w.int(1);
+        if (rpc != 2) {
+            for ([_]u32{ 1, 0, 2, 2 }) |v| try w.int(v);
+            return .{ .reply = null };
+        }
+        const flavor = try in.int();
+        const cred = try in.bytes(400);
+        _ = try in.int();
+        _ = try in.bytes(400);
+        for ([_]u32{ 0, 0, 0 }) |v| try w.int(v); // accepted, no verifier
+        if (prog != program) {
+            try w.int(1);
+            return .{ .reply = null };
+        }
+        if (vers != 3) {
+            for ([_]u32{ 2, 3, 3 }) |v| try w.int(v);
+            return .{ .reply = null };
+        }
+        if (procn >= proc_count) {
+            try w.int(3);
+            return .{ .reply = null };
+        }
+        const proc: Proc = @fromBackingInt(procn);
+        try w.int(0);
+        if (proc == .null) return .{ .reply = proc };
+
+        var uid: ?u32 = null;
+        if (flavor == 1) {
+            var cr = Reader{ .b = cred };
+            _ = try cr.int();
+            _ = try cr.bytes(255);
+            uid = try cr.int();
+        }
+        const own = uid != null and uid.? == self.uid;
+        // The kernel and root may ask about the mount itself, which unmounting and `df` need.
+        const about = switch (proc) {
+            .getattr, .fsstat, .fsinfo, .pathconf, .access => true,
+            else => false,
+        };
+        const body = w.list.items.len;
+        if (!own and !(uid != null and uid.? == 0 and about)) {
+            _ = self.refused.fetchAdd(1, .monotonic);
+            try fail(w, proc, .acces);
+            return .{ .reply = proc };
+        }
+
+        const changes = switch (proc) {
+            .setattr, .create, .mkdir, .symlink, .remove, .rmdir, .rename, .link => true,
+            else => false,
+        };
+        const sum = if (changes) std.hash.Wyhash.hash(0, r.buf) else 0;
+        if (changes) {
+            var kept: [512]u8 = undefined;
+            if (self.replies.find(xid, procn, sum, &kept)) |b| {
+                try w.list.appendSlice(self.gpa, b);
+                return .{ .reply = proc };
+            }
+        }
+        if (own and proc != .getattr and proc != .access and proc != .fsstat) self.last_use_ms.store(sys.monoMs(), .monotonic);
+
+        var x = Op{ .s = self, .in = &in, .w = w, .proc = proc, .own = own };
+        x.run() catch |e| switch (e) {
+            error.BadRequest, error.OutOfMemory => |k| return k,
+            error.Pending => if (r.failed) |f| {
+                w.list.items.len = body;
+                try fail(w, proc, if (f == error.Denied) .acces else .io);
+            } else {
+                _ = self.parked.fetchAdd(1, .monotonic);
+                self.fs.fetcher.request(x.need, .{ .ctx = r, .wake = Request.wake }) catch {
+                    _ = self.parked.fetchSub(1, .monotonic);
+                    w.list.items.len = body;
+                    try fail(w, proc, .io);
+                    return .{ .reply = proc };
+                };
+                return .parked;
+            },
+            else => |k| {
+                w.list.items.len = body;
+                try fail(w, proc, statusOf(@errorCast(k)));
+            },
+        };
+        if (changes) self.replies.keep(xid, procn, sum, w.list.items[body..]);
+        return .{ .reply = proc };
+    }
+
+    /// Every failure body in NFSv3 is a status followed by absent optional attributes.
+    fn fail(w: *Writer, proc: Proc, st: Status) error{OutOfMemory}!void {
+        try w.int(@backingInt(st));
+        const absent: usize = switch (proc) {
+            .null, .getattr => 0,
+            .lookup, .access, .readlink, .read, .readdir, .readdirplus, .fsstat, .fsinfo, .pathconf => 1,
+            .setattr, .write, .create, .mkdir, .symlink, .mknod, .remove, .rmdir, .commit => 2,
+            .link => 3,
+            .rename => 4,
+        };
+        for (0..absent) |_| try w.int(0);
+    }
+
+    const Op = struct {
+        s: *Server,
+        in: *Reader,
+        w: *Writer,
+        proc: Proc,
+        own: bool,
+        need: fetch.Need = undefined,
+
+        const E = fs_mod.Error || Reader.Bad;
+        const Pre = ?fs_mod.Attr;
+
+        /// Release the engine, first taking note of what it was missing.
+        fn unlock(x: *Op) void {
+            x.need = x.s.fs.need;
+            x.s.fs.mu.unlock();
+        }
+
+        fn node(x: *Op) E!*Node {
+            const h = try x.in.bytes(64);
+            if (h.len != 16) return error.Stale;
+            if (std.mem.readInt(u64, h[0..8], .little) != x.s.fs.session) return error.Stale;
+            return x.s.fs.node(std.mem.readInt(u64, h[8..16], .little));
+        }
+        fn name(x: *Op) E![]const u8 {
+            const n = try x.in.bytes(1024);
+            if (n.len == 0 or std.mem.indexOfAny(u8, n, "/\x00") != null) return error.Invalid;
+            return n;
+        }
+        fn handle(x: *Op, n: *const Node) E!void {
+            var h: [16]u8 = undefined;
+            std.mem.writeInt(u64, h[0..8], x.s.fs.session, .little);
+            std.mem.writeInt(u64, h[8..16], n.id, .little);
+            try x.w.bytes(&h);
+        }
+        fn fattr(x: *Op, a: fs_mod.Attr) E!void {
+            const w = x.w;
+            try w.int(switch (a.kind) {
+                .file => 1,
+                .dir, .submodule => 2,
+                .symlink => 5,
+            });
+            try w.int(a.mode & 0o777);
+            try w.int(a.nlink);
+            try w.int(x.s.uid);
+            try w.int(x.s.gid);
+            try w.long(a.size);
+            try w.long(a.used);
+            try w.long(0);
+            try w.long(0x534653);
+            try w.long(a.fileid);
+            try w.time(a.mtime_ns);
+            try w.time(a.mtime_ns);
+            try w.time(a.ctime_ns);
+        }
+        /// Attributes after an operation that already succeeded are optional; never fail for them.
+        fn post(x: *Op, n: *Node) E!void {
+            const a = x.s.fs.attr(n) catch return x.w.int(0);
+            try x.w.int(1);
+            try x.fattr(a);
+        }
+        fn pre(x: *Op, n: *Node) Pre {
+            return x.s.fs.attr(n) catch null;
+        }
+        fn wcc(x: *Op, before: Pre, n: *Node) E!void {
+            if (before) |a| {
+                try x.w.int(1);
+                try x.w.long(a.size);
+                try x.w.time(a.mtime_ns);
+                try x.w.time(a.ctime_ns);
+            } else try x.w.int(0);
+            try x.post(n);
+        }
+
+        fn run(x: *Op) E!void {
+            const fs = x.s.fs;
+            switch (x.proc) {
+                .read => return x.read(),
+                .write => return x.write(),
+                .commit => return x.commit(),
+                else => {},
+            }
+            fs.mu.lock();
+            defer x.unlock();
+            const w = x.w;
+            const n = try x.node();
+            switch (x.proc) {
+                .null, .read, .write, .commit => unreachable,
+                .getattr => {
+                    const a = try fs.attr(n);
+                    try w.int(0);
+                    try x.fattr(a);
+                },
+                .setattr => {
+                    const set = try x.sattr();
+                    const before = x.pre(n);
+                    try fs.setattr(n, set);
+                    try w.int(0);
+                    try x.wcc(before, n);
+                },
+                .lookup => {
+                    const nm = try x.in.bytes(1024);
+                    const k = try fs.lookup(n, nm);
+                    const a = try fs.attr(k);
+                    try w.int(0);
+                    try x.handle(k);
+                    try w.int(1);
+                    try x.fattr(a);
+                    try x.post(n);
+                },
+                .access => {
+                    const want = try x.in.int();
+                    const a = try fs.attr(n);
+                    try w.int(0);
+                    try w.int(1);
+                    try x.fattr(a);
+                    var can: u32 = 0;
+                    if (x.own) {
+                        if (a.mode & 0o400 != 0) can |= 1;
+                        if (a.mode & 0o200 != 0) can |= 4 | 8;
+                        if (a.kind == .dir) {
+                            can |= 1 | 2 | 0x10;
+                        } else if (a.mode & 0o100 != 0) can |= 0x20;
+                    }
+                    try w.int(want & can);
+                },
+                .readlink => {
+                    var b: [4096]u8 = undefined;
+                    const t = try fs.readLink(n, &b);
+                    try w.int(0);
+                    try x.post(n);
+                    try w.bytes(t);
+                },
+                .create => {
+                    const nm = try x.name();
+                    const how = try x.in.int();
+                    var set = Fs.Set{};
+                    if (how == 2) _ = try x.in.long() else set = try x.sattr();
+                    const before = x.pre(n);
+                    const k = try fs.create(n, nm, set.mode orelse 0o644, how != 0);
+                    if (set.size != null or set.mtime_ns != null) try fs.setattr(k, .{ .size = set.size, .mtime_ns = set.mtime_ns });
+                    try x.made(k, n, before);
+                },
+                .mkdir => {
+                    const nm = try x.name();
+                    const set = try x.sattr();
+                    const before = x.pre(n);
+                    try x.made(try fs.mkdir(n, nm, set.mode orelse 0o755), n, before);
+                },
+                .symlink => {
+                    const nm = try x.name();
+                    _ = try x.sattr();
+                    const target = try x.in.bytes(1023);
+                    const before = x.pre(n);
+                    try x.made(try fs.symlink(n, nm, target), n, before);
+                },
+                // Sockets, pipes and devices need a local file system.
+                .mknod => try fail(w, .mknod, .notsupp),
+                .remove, .rmdir => {
+                    const nm = try x.name();
+                    const before = x.pre(n);
+                    if (x.proc == .remove) try fs.unlink(n, nm) else try fs.rmdir(n, nm);
+                    try w.int(0);
+                    try x.wcc(before, n);
+                },
+                .rename => {
+                    const n1 = try x.name();
+                    const d2 = try x.node();
+                    const n2 = try x.name();
+                    const b1 = x.pre(n);
+                    const b2 = x.pre(d2);
+                    try fs.rename(n, n1, d2, n2);
+                    try w.int(0);
+                    try x.wcc(b1, n);
+                    try x.wcc(b2, d2);
+                },
+                .link => {
+                    const d = try x.node();
+                    const nm = try x.name();
+                    const before = x.pre(d);
+                    try fs.link(n, d, nm);
+                    try w.int(0);
+                    try x.post(n);
+                    try x.wcc(before, d);
+                },
+                .readdir, .readdirplus => try x.readdir(n),
+                .fsstat => {
+                    _ = try fs.attr(n);
+                    const v = sys.volume(fs.cache.dir) orelse return error.Io;
+                    try w.int(0);
+                    try x.post(n);
+                    for ([_]u64{ v.total, v.free, v.available, v.files, v.files_free, v.files_free }) |q| try w.long(q);
+                    try w.int(0);
+                },
+                .fsinfo => {
+                    _ = try fs.attr(n);
+                    try w.int(0);
+                    try x.post(n);
+                    for ([_]u32{ max_io, max_io, 4096, max_io, max_io, 4096, 65536 }) |q| try w.int(q);
+                    try w.long(1 << 60);
+                    try w.int(0);
+                    try w.int(1);
+                    try w.int(0x1 | 0x2 | 0x8 | 0x10);
+                },
+                .pathconf => {
+                    _ = try fs.attr(n);
+                    try w.int(0);
+                    try x.post(n);
+                    for ([_]u32{ 32767, fs_mod.max_name, 1, 1, @intFromBool(fs.fold_case), 1 }) |q| try w.int(q);
+                },
+            }
+        }
+
+        fn made(x: *Op, k: *Node, dir: *Node, before: Pre) E!void {
+            try x.w.int(0);
+            try x.w.int(1);
+            try x.handle(k);
+            try x.post(k);
+            try x.wcc(before, dir);
+        }
+
+        fn sattr(x: *Op) E!Fs.Set {
+            const in = x.in;
+            var out = Fs.Set{};
+            if (try in.int() != 0) out.mode = try in.int();
+            if (try in.int() != 0) _ = try in.int(); // every file belongs to the mount's owner
+            if (try in.int() != 0) _ = try in.int();
+            if (try in.int() != 0) out.size = try in.long();
+            if (try in.int() == 2) _ = try in.long();
+            switch (try in.int()) {
+                0 => {},
+                1 => out.mtime_ns = sys.nowNs(),
+                2 => {
+                    const s = try in.int();
+                    const ns = try in.int();
+                    if (ns >= std.time.ns_per_s) return error.Invalid;
+                    out.mtime_ns = @as(i64, s) * std.time.ns_per_s + ns;
+                },
+                else => return error.BadRequest,
+            }
+            return out;
+        }
+
+        fn readdir(x: *Op, n: *Node) E!void {
+            const fs = x.s.fs;
+            const w = x.w;
+            const cookie = try x.in.long();
+            _ = try x.in.long();
+            const plus = x.proc == .readdirplus;
+            const dircount = try x.in.int();
+            const max: usize = @min(if (plus) try x.in.int() else dircount, max_io);
+            const items = try fs.list(n);
+            const begin = w.list.items.len;
+            try w.int(0);
+            try x.post(n);
+            try w.long(0);
+            var full = false;
+            for ([_]struct { u64, []const u8, *Node }{ .{ 1, ".", n }, .{ 2, "..", n.parent orelse n } }) |d| {
+                if (cookie >= d[0]) continue;
+                try x.entry(d[0], d[1], d[2], plus);
+            }
+            var i = std.sort.lowerBound(fs_mod.Item, items, cookie, struct {
+                fn cmp(k: u64, it: fs_mod.Item) std.math.Order {
+                    return if (it.cookie <= k) .gt else .lt;
+                }
+            }.cmp);
+            while (i < items.len) : (i += 1) {
+                const mark = w.list.items.len;
+                const k = fs.childForListing(n, items[i].name) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => continue, // gone since it was listed
+                };
+                try x.entry(items[i].cookie, items[i].name, k, plus);
+                if (w.list.items.len - begin + 8 > max) {
+                    w.list.items.len = mark;
+                    full = true;
+                    if (mark == begin) return error.Invalid;
+                    break;
+                }
+            }
+            try w.int(0);
+            try w.int(@intFromBool(!full));
+        }
+
+        fn entry(x: *Op, cookie: u64, nm: []const u8, k: *Node, plus: bool) E!void {
+            const a = x.s.fs.attr(k) catch null;
+            try x.w.int(1);
+            try x.w.long(if (a) |v| v.fileid else k.id);
+            try x.w.bytes(nm);
+            try x.w.long(cookie);
+            if (!plus) return;
+            if (a) |v| {
+                try x.w.int(1);
+                try x.fattr(v);
+            } else try x.w.int(0);
+            try x.w.int(1);
+            try x.handle(k);
+        }
+
+        fn read(x: *Op) E!void {
+            const fs = x.s.fs;
+            fs.mu.lock();
+            const data, const a = blk: {
+                defer x.unlock();
+                const n = try x.node();
+                const a = try fs.attr(n);
+                const data = try fs.openRead(n);
+                if (data == .memory) return x.readMemory(data.memory, a);
+                break :blk .{ data, a };
+            };
+            const fd: ?sys.Fd = switch (data) {
+                .fd => |f| f,
+                .empty, .memory => null,
+            };
+            defer if (fd) |f| sys.close(f);
+            const off = try x.in.long();
+            const count: usize = @min(try x.in.int(), max_io);
+            const w = x.w;
+            try w.int(0);
+            try w.int(1);
+            try x.fattr(a);
+            const at = w.list.items.len;
+            try w.int(0);
+            try w.int(0);
+            try w.int(0);
+            const dst = try w.list.addManyAsSlice(w.gpa, std.mem.alignForward(usize, count, 4));
+            const got = if (fd != null and off < std.math.maxInt(i64) - max_io) try sys.preadAll(fd.?, dst[0..count], off) else 0;
+            const padded = std.mem.alignForward(usize, got, 4);
+            @memset(dst[got..padded], 0);
+            w.list.items.len = at + 12 + padded;
+            w.patch(at, @intCast(got));
+            w.patch(at + 4, @intFromBool(got < count or off + got >= a.size));
+            w.patch(at + 8, @intCast(got));
+        }
+
+        /// Runs with the engine locked: the bytes belong to it.
+        fn readMemory(x: *Op, bytes: []const u8, a: fs_mod.Attr) E!void {
+            const w = x.w;
+            const off = try x.in.long();
+            const count = try x.in.int();
+            const end = @min(off +| count, a.size);
+            const n: usize = if (end > off) @intCast(end - off) else 0;
+            if (n > max_io) return error.Invalid;
+            try w.int(0);
+            try w.int(1);
+            try x.fattr(a);
+            try w.int(@intCast(n));
+            try w.int(@intFromBool(off +| n >= a.size));
+            try w.int(@intCast(n));
+            const have = if (off < bytes.len) bytes[@intCast(off)..][0..@min(n, bytes.len - @as(usize, @intCast(off)))] else "";
+            try w.list.appendSlice(w.gpa, have);
+            try w.list.appendNTimes(w.gpa, 0, std.mem.alignForward(usize, n, 4) - have.len);
+        }
+
+        fn write(x: *Op) E!void {
+            const fs = x.s.fs;
+            const saved = x.in.at;
+            const id = blk: {
+                const h = try x.in.bytes(64);
+                if (h.len != 16) return error.Stale;
+                break :blk std.mem.readInt(u64, h[8..16], .little);
+            };
+            x.in.at = saved;
+            const lock = &x.s.write_locks[id % x.s.write_locks.len];
+            lock.lock();
+            defer lock.unlock();
+            fs.mu.lock();
+            const n, const fd, const before = blk: {
+                defer x.unlock();
+                const n = try x.node();
+                const before = x.pre(n);
+                if (n.ghost != null) return x.writeMemory(n, before);
+                break :blk .{ n, try fs.openWrite(n), before };
+            };
+            defer sys.close(fd);
+            const off = try x.in.long();
+            const count = try x.in.int();
+            const stable = try x.in.int();
+            const data = try x.in.bytes(max_io);
+            if (data.len != count) return error.BadRequest;
+            if (off > std.math.maxInt(i64) - max_io) return error.Invalid;
+            try sys.pwriteAll(fd, data, off);
+            if (stable != 0) try sys.sync(fd);
+            fs.mu.lock();
+            defer fs.mu.unlock();
+            fs.wrote(n);
+            // Regenerated files are never flushed, so spare the kernel a request to flush them.
+            const done = stable != 0 or Fs.isRegenerated(n);
+            const w = x.w;
+            try w.int(0);
+            try x.wcc(before, n);
+            try w.int(count);
+            try w.int(if (done) 2 else 0);
+            try w.long(fs.session);
+        }
+
+        fn writeMemory(x: *Op, n: *Node, before: Pre) E!void {
+            const off = try x.in.long();
+            const count = try x.in.int();
+            _ = try x.in.int();
+            const data = try x.in.bytes(max_io);
+            if (data.len != count) return error.BadRequest;
+            if (off > std.math.maxInt(i64) - max_io) return error.Invalid;
+            _ = try x.s.fs.writeGhost(n, off, data);
+            try x.w.int(0);
+            try x.wcc(before, n);
+            try x.w.int(count);
+            try x.w.int(2);
+            try x.w.long(x.s.fs.session);
+        }
+
+        fn commit(x: *Op) E!void {
+            const fs = x.s.fs;
+            fs.mu.lock();
+            const n, const fd = blk: {
+                defer x.unlock();
+                const n = try x.node();
+                break :blk .{ n, try fs.openForSync(n) };
+            };
+            if (fd) |f| {
+                defer sys.close(f);
+                try sys.sync(f);
+            }
+            fs.mu.lock();
+            defer fs.mu.unlock();
+            try x.w.int(0);
+            try x.w.int(0);
+            try x.post(n);
+            try x.w.long(fs.session);
+        }
+    };
+};
+
+/// Valid, damaged and random requests against a live engine. Every one must get a well-formed reply
+/// or be refused as unreadable, and none may touch memory it should not.
+pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random, rounds: usize) !void {
+    var server = Server{ .gpa = gpa, .fs = fs, .uid = uid, .gid = 20, .listener = -1 };
+    const conn = try gpa.create(Server.Conn);
+    conn.* = .{ .server = &server, .fd = -1, .in = .{ .fd = -1, .room = try gpa.alloc(u8, 16) } };
+    defer conn.release();
+    var out = Writer{ .list = .empty, .gpa = gpa };
+    defer out.list.deinit(gpa);
+    const names = [_][]const u8{ "a", "b", "d", "e", "node_modules", "._a", ".sfs-w.a", "..", ".", "", "x/y", &@as([300]u8, @splat('n')) };
+    for (0..rounds) |round| {
+        const proc = rand.uintLessThan(u32, proc_count + 1);
+        var w = Writer{ .list = .empty, .gpa = gpa };
+        defer w.list.deinit(gpa);
+        for ([_]u32{ @intCast(round), 0, 2, if (rand.uintLessThan(u8, 50) == 0) 100005 else program, 3, proc }) |v| try w.int(v);
+        const who: u32 = if (rand.uintLessThan(u8, 10) == 0) 0 else if (rand.uintLessThan(u8, 10) == 0) uid + 1 else uid;
+        try w.int(1);
+        try w.int(5 * 4);
+        for ([_]u32{ 0, 0, who, 20, 0, 0, 0 }) |v| try w.int(v);
+        const args = w.list.items.len;
+        for (0..rand.uintLessThan(usize, 8)) |_| switch (rand.uintLessThan(u8, 5)) {
+            0, 1 => {
+                var h: [16]u8 = undefined;
+                std.mem.writeInt(u64, h[0..8], if (rand.uintLessThan(u8, 20) == 0) 7 else fs.session, .little);
+                std.mem.writeInt(u64, h[8..16], rand.uintLessThan(u64, fs.nodes.items.len + 4), .little);
+                try w.bytes(&h);
+            },
+            2 => try w.bytes(names[rand.uintLessThan(usize, names.len)]),
+            3 => try w.int(rand.uintLessThan(u32, 5)),
+            else => try w.long(if (rand.boolean()) rand.uintLessThan(u64, 9000) else rand.int(u64)),
+        };
+        if (rand.uintLessThan(u8, 4) == 0 and w.list.items.len > args) w.list.items[args + rand.uintLessThan(usize, w.list.items.len - args)] = rand.int(u8);
+        if (rand.uintLessThan(u8, 8) == 0) w.list.items.len = rand.uintLessThan(usize, w.list.items.len);
+        const r = try gpa.create(Server.Request);
+        r.* = .{ .conn = conn, .buf = try gpa.dupe(u8, w.list.items) };
+        _ = conn.refs.fetchAdd(1, .monotonic);
+        while (true) {
+            out.list.clearRetainingCapacity();
+            const outcome = server.answer(r, &out) catch |e| switch (e) {
+                error.BadRequest => break,
+                else => return e,
+            };
+            if (outcome == .parked) {
+                while (true) {
+                    server.mu.lock();
+                    const back = server.ready;
+                    if (back) |b| {
+                        server.ready = b.next;
+                        server.ready_tail = null;
+                    }
+                    server.mu.unlock();
+                    if (back != null) break;
+                    sys.sleepMs(1);
+                }
+                continue;
+            }
+            const reply = out.list.items;
+            if (reply.len < 28 or reply.len % 4 != 0) return error.MalformedReply;
+            if (std.mem.readInt(u32, reply[4..8], .big) != @as(u32, @intCast(round))) return error.WrongRequest;
+            // A stranger never learns anything but the refusal.
+            if (who == uid + 1 and proc > 0 and proc < proc_count and reply.len >= 32 and std.mem.readInt(u32, reply[24..28], .big) == 0) {
+                if (std.mem.readInt(u32, reply[28..32], .big) != @backingInt(Status.acces)) return error.ServedAStranger;
+            }
+            break;
+        }
+        server.free(r);
+    }
+}

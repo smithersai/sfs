@@ -101,7 +101,7 @@ pub const LocalGit = struct {
         var i: usize = 0;
         while (i < wants.len) {
             // Requests stay far below a pipe's capacity, so writing cannot block on unread replies.
-            const n = @min(wants.len - i, 128);
+            const n: usize = @min(wants.len - i, 128);
             var req: [128 * 41 + 8]u8 = undefined;
             for (wants[i..][0..n], 0..) |w, k| {
                 req[k * 41 ..][0..40].* = tree.oidHex(w.oid);
@@ -128,7 +128,6 @@ pub const LocalGit = struct {
                 }
                 cache.put(w.oid, bytes.items[0..size]) catch |e| switch (e) {
                     error.Corrupt => bad = true,
-                    error.OutOfMemory => return error.OutOfMemory,
                     else => return error.Io,
                 };
             }
@@ -159,3 +158,66 @@ pub const LocalGit = struct {
         return true;
     }
 };
+
+test "lists trees and streams contents from a real repository" {
+    const gpa = std.testing.allocator;
+    var nb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&nb, "/tmp/sfs-localgit-{d}", .{c.getpid()}, 0);
+    try sys.removeTree(c.AT.FDCWD, root);
+    try sys.mkdir(c.AT.FDCWD, root, 0o700);
+    defer sys.removeTree(c.AT.FDCWD, root) catch {};
+    const dir = try sys.openDir(c.AT.FDCWD, root);
+    defer sys.close(dir);
+    try sys.mkdirp(dir, "w/d/e", 0o755);
+    try sys.mkdir(dir, "cache", 0o700);
+    for (0..300) |i| {
+        var pb: [64]u8 = undefined;
+        var cb: [64]u8 = undefined;
+        try sys.writeFileAtomic(dir, try std.fmt.bufPrintSentinel(&pb, "w/d/e/f{d}", .{i}, 0), try std.fmt.bufPrint(&cb, "contents {d}\n", .{i}), 0o644, false);
+    }
+    const git = struct {
+        fn run(a: std.mem.Allocator, r: []const u8, args: []const []const u8) ![]u8 {
+            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer argv.deinit(a);
+            const w = try std.fmt.allocPrint(a, "{s}/w", .{r});
+            defer a.free(w);
+            try argv.appendSlice(a, &.{ "git", "-C", w, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main" });
+            try argv.appendSlice(a, args);
+            const out = try sys.run(a, argv.items, "", 1 << 20, .{});
+            if (out.code != 0) return error.GitFailed;
+            return out.stdout;
+        }
+    }.run;
+    for ([_][]const []const u8{ &.{ "init", "-q" }, &.{ "add", "." }, &.{ "commit", "-qm", "x" } }) |a| gpa.free(try git(gpa, root, a));
+    const hex = try git(gpa, root, &.{ "rev-parse", "HEAD^{tree}" });
+    defer gpa.free(hex);
+
+    const Seen = struct {
+        gpa: std.mem.Allocator,
+        trees: usize = 0,
+        wants: std.ArrayListUnmanaged(fetch.Want) = .empty,
+        fn take(ctx: *anyopaque, _: Oid, entries: []const tree.Entry, _: []const u8) error{OutOfMemory}!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.trees += 1;
+            for (entries) |e| if (e.kind == .file) try self.wants.append(self.gpa, .{ .oid = e.oid, .size = e.size });
+        }
+    };
+    var seen = Seen{ .gpa = gpa };
+    defer seen.wants.deinit(gpa);
+    const gd = try std.fmt.allocPrint(gpa, "{s}/w/.git", .{root});
+    defer gpa.free(gd);
+    var lg = LocalGit{ .gpa = gpa, .git_dir = gd };
+    defer lg.deinit();
+    const p = lg.provider();
+    try p.vt.list(p.ctx, tree.parseOid(hex[0..40]).?, true, .{ .ctx = &seen, .treeFn = Seen.take });
+    try std.testing.expectEqual(@as(usize, 3), seen.trees);
+    try std.testing.expectEqual(@as(usize, 300), seen.wants.items.len);
+    var cache = cache_mod.BlobCache.init(gpa, try sys.openDir(dir, "cache"), 0);
+    defer cache.deinit();
+    try p.vt.blobs(p.ctx, seen.wants.items, &cache);
+    for (seen.wants.items) |w| try std.testing.expect(cache.has(w.oid));
+    // An absent object is reported, and the process stays usable for the next request.
+    try std.testing.expectError(error.NotFound, p.vt.blobs(p.ctx, &.{.{ .oid = tree.hashObject("blob", "absent"), .size = 6 }}, &cache));
+    try p.vt.blobs(p.ctx, seen.wants.items[0..1], &cache);
+    try std.testing.expectEqual(@as(usize, 1), lg.idle.items.len);
+}

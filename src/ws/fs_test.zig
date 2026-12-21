@@ -56,9 +56,10 @@ const Mem = struct {
     }
 };
 
-fn noMake(_: *anyopaque, _: *fs_mod.Project, _: []const u8) fetch.Error!void {
-    return error.Denied;
+fn noMake(_: *anyopaque, _: *fs_mod.Project, _: []const u8, _: bool) fs_mod.Error!void {
+    return error.Access;
 }
+fn noMiss(_: *anyopaque, _: *fs_mod.Project, _: []const u8) void {}
 fn noAway(_: *anyopaque, _: *fs_mod.Branch) fs_mod.Error!void {}
 fn noGit(_: *anyopaque, _: *fs_mod.Branch) fs_mod.Error!void {}
 fn noKeep(_: *anyopaque, _: *fs_mod.Project, _: tree.Oid) void {}
@@ -95,7 +96,7 @@ pub const Rig = struct {
         self.fetcher = try self.gpa.create(fetch.Fetcher);
         self.fetcher.* = .{ .gpa = self.gpa, .cache = self.cache };
         try self.fetcher.start();
-        self.fs = try Fs.init(self.gpa, self.cache, self.fetcher, .{ .ctx = self.mem, .make_branch = noMake, .put_away = noAway, .git_wanted = noGit, .keep_original = noKeep }, true);
+        self.fs = try Fs.init(self.gpa, self.cache, self.fetcher, .{ .ctx = self.mem, .make_branch = noMake, .unknown_branch = noMiss, .put_away = noAway, .git_wanted = noGit, .keep_original = noKeep }, true);
         self.fs.mu.lock();
         defer self.fs.mu.unlock();
         const p = try self.fs.addProject("app", self.mem.provider());
@@ -145,6 +146,10 @@ pub const Rig = struct {
     pub fn read(self: *Rig, path: []const u8, buf: []u8) ![]u8 {
         switch (try self.go(Fs.openRead, .{ self.fs, try self.walk(path) })) {
             .empty => return buf[0..0],
+            .memory => |m| {
+                @memcpy(buf[0..m.len], m);
+                return buf[0..m.len];
+            },
             .fd => |fd| {
                 defer sys.close(fd);
                 return buf[0..try sys.preadAll(fd, buf, 0)];
@@ -155,6 +160,7 @@ pub const Rig = struct {
         const d, const name = try self.split(path);
         const n = try self.go(Fs.create, .{ self.fs, d, name, 0o644, false });
         try self.go(Fs.setattr, .{ self.fs, n, Fs.Set{ .size = 0 } });
+        if (try self.go(Fs.writeGhost, .{ self.fs, n, 0, bytes })) return;
         const fd = try self.go(Fs.openWrite, .{ self.fs, n });
         defer sys.close(fd);
         try sys.pwriteAll(fd, bytes, 0);
@@ -616,4 +622,127 @@ test "metadata changes and directory renames of unopened files download nothing"
     try std.testing.expectEqualStrings("lower a!", try rig.read("moved/a2", &buf));
     // Our own names are not available to anyone else.
     try std.testing.expectError(error.Reserved, rig.write(".sfs-w.x", "no"));
+}
+
+pub fn fuzzServer(gpa: std.mem.Allocator, seed: u64, rounds: usize) !void {
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "nfs");
+    defer rig.stop();
+    for ([_][]const u8{ "a", "d/a", "d/e/y", "e/a" }) |p| _ = try rig.walk(p);
+    try rig.mkdir("node_modules");
+    try rig.write("node_modules/._a", "attributes");
+    var prng = std.Random.DefaultPrng.init(seed);
+    try @import("nfs.zig").fuzzRequests(gpa, rig.fs, 501, prng.random(), rounds);
+}
+
+test "server answers or refuses anything it is sent" {
+    for (0..6) |i| try fuzzServer(std.testing.allocator, i, 4000);
+}
+
+test "attribute files beside regenerated files live in memory" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "ghost");
+    defer rig.stop();
+    try rig.mkdir("node_modules");
+    const nm = try rig.walk("node_modules");
+    const g = try rig.go(Fs.create, .{ rig.fs, nm, "._x", 0o644, true });
+    try std.testing.expect(try rig.go(Fs.writeGhost, .{ rig.fs, g, 0, "ab\x00\x00" }));
+    try std.testing.expectEqual(@as(u64, 4), (try rig.go(Fs.attr, .{ rig.fs, g })).size);
+    try std.testing.expectEqualStrings("ab", (try rig.go(Fs.openRead, .{ rig.fs, g })).memory);
+    // Following its file to a new name, invisible to a listing, and no obstacle to rmdir.
+    try rig.rename("node_modules/._x", "node_modules/._y");
+    try std.testing.expectError(error.NotFound, rig.walk("node_modules/._x"));
+    try std.testing.expectEqual(g, try rig.walk("node_modules/._y"));
+    try std.testing.expectEqual(@as(usize, 0), (try rig.go(Fs.list, .{ rig.fs, nm })).len);
+    try rig.rmdir("node_modules");
+    // Everywhere else they are ordinary files.
+    try rig.write("d/._a", "kept");
+    try rig.restart();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("kept", try rig.read("d/._a", &buf));
+}
+
+/// Opens and creates empty branches, slowly, counting how often it was asked.
+const Maker = struct {
+    rig: *Rig,
+    calls: std.atomic.Value(u32) = .init(0),
+    misses: u32 = 0,
+    fn make(ctx: *anyopaque, p: *fs_mod.Project, folder: []const u8, create: bool) fs_mod.Error!void {
+        const self: *Maker = @ptrCast(@alignCast(ctx));
+        _ = self.calls.fetchAdd(1, .monotonic);
+        sys.sleepMs(20);
+        if (std.mem.eql(u8, folder, "refused")) return error.NoSpace;
+        const fs = self.rig.fs;
+        fs.mu.lock();
+        defer fs.mu.unlock();
+        if (!create and !p.elsewhere.contains(folder)) return error.NotFound;
+        var nb: [64]u8 = undefined;
+        const d = std.fmt.bufPrintSentinel(&nb, "br-{s}", .{folder}, 0) catch unreachable;
+        sys.mkdir(self.rig.root, d, 0o700) catch |e| if (e != error.Exists) return e;
+        _ = try fs.addBranch(p, folder, try sys.openDir(self.rig.root, d), .{ .base = self.rig.base, .base_time_ns = 0 });
+    }
+    fn miss(ctx: *anyopaque, _: *fs_mod.Project, _: []const u8) void {
+        const self: *Maker = @ptrCast(@alignCast(ctx));
+        self.misses += 1;
+    }
+};
+
+test "mkdir only creates, naming a cloud branch is free, using it opens it once" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "make");
+    defer rig.stop();
+    var maker = Maker{ .rig = &rig };
+    rig.fs.hooks.ctx = &maker;
+    rig.fs.hooks.make_branch = Maker.make;
+    rig.fs.hooks.unknown_branch = Maker.miss;
+    const p = rig.branch.project;
+    try p.elsewhere.put(gpa, try gpa.dupe(u8, "cloud"), true);
+    try p.elsewhere.put(gpa, try gpa.dupe(u8, "origin-only"), false);
+
+    // A listing shows branches of the cloud, not those of origin, and opens nothing.
+    var seen: usize = 0;
+    for (try rig.go(Fs.list, .{ rig.fs, p.node })) |i| {
+        try std.testing.expect(!std.mem.eql(u8, i.name, "origin-only"));
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+    const cloud = try rig.go(Fs.lookup, .{ rig.fs, p.node, "cloud" });
+    _ = try rig.go(Fs.attr, .{ rig.fs, cloud });
+    try std.testing.expectEqual(@as(u32, 0), maker.calls.load(.monotonic));
+    // Using it opens it, and its handle stays good.
+    const a = try rig.go(Fs.lookup, .{ rig.fs, cloud, "a" });
+    try std.testing.expectEqual(@as(u32, 1), maker.calls.load(.monotonic));
+    try std.testing.expectEqual(cloud, a.parent.?);
+    _ = try rig.go(Fs.lookup, .{ rig.fs, try rig.go(Fs.lookup, .{ rig.fs, p.node, "origin-only" }), "a" });
+
+    // mkdir refuses what exists anywhere, and tells a real failure from that.
+    for ([_][]const u8{ "main", "cloud", "origin-only" }) |n| try std.testing.expectError(error.Exists, rig.go(Fs.mkdir, .{ rig.fs, p.node, n, 0o755 }));
+    try std.testing.expectError(error.NoSpace, rig.go(Fs.mkdir, .{ rig.fs, p.node, "refused", 0o755 }));
+    const made = try rig.go(Fs.mkdir, .{ rig.fs, p.node, "new", 0o755 });
+    try std.testing.expectEqual(made, try rig.go(Fs.lookup, .{ rig.fs, p.node, "new" }));
+    try std.testing.expectError(error.Exists, rig.go(Fs.mkdir, .{ rig.fs, p.node, "new", 0o755 }));
+
+    // Probes ask nobody; an unknown name is reported once and does not exist.
+    maker.misses = 0;
+    for ([_][]const u8{ ".git", ".DS_Store", "._x", "node_modules", "target" }) |n| try std.testing.expectError(error.NotFound, rig.go(Fs.lookup, .{ rig.fs, p.node, n }));
+    try std.testing.expectEqual(@as(u32, 0), maker.misses);
+    try std.testing.expectError(error.NotFound, rig.go(Fs.lookup, .{ rig.fs, p.node, "nowhere" }));
+    try std.testing.expectEqual(@as(u32, 1), maker.misses);
 }

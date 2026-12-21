@@ -23,8 +23,29 @@ extern "c" fn posix_spawnp(pid: *c.pid_t, path: [*:0]const u8, actions: ?*const 
 pub extern "c" fn umount2(path: [*:0]const u8, flags: c_int) c_int;
 extern "c" var environ: [*:null]?[*:0]u8;
 
+/// For short critical sections on hot paths. macOS hands a contended pthread mutex to the longest
+/// waiter, which costs two context switches per operation once a queue forms; this one goes to
+/// whoever is running, and waits briefly before it sleeps.
+pub const Lock = struct {
+    raw: u32 = 0,
+    extern "c" fn os_unfair_lock_lock(l: *u32) void;
+    extern "c" fn os_unfair_lock_trylock(l: *u32) bool;
+    extern "c" fn os_unfair_lock_unlock(l: *u32) void;
+    pub fn lock(self: *Lock) void {
+        for (0..200) |_| {
+            if (@atomicLoad(u32, &self.raw, .monotonic) == 0 and os_unfair_lock_trylock(&self.raw)) return;
+            std.atomic.spinLoopHint();
+        }
+        os_unfair_lock_lock(&self.raw);
+    }
+    pub fn unlock(self: *Lock) void {
+        os_unfair_lock_unlock(&self.raw);
+    }
+};
+
 pub const Mutex = struct {
-    raw: c.pthread_mutex_t = .{},
+    /// First-fit policy on macOS, for the reason given at `Lock`.
+    raw: c.pthread_mutex_t = if (builtin.os.tag == .macos) .{ .sig = 0x32AAABA3 } else .{},
     pub fn lock(self: *Mutex) void {
         _ = pthread_mutex_lock(&self.raw);
     }
@@ -506,8 +527,14 @@ pub fn spawn(gpa: std.mem.Allocator, argv: []const []const u8, opts: SpawnOption
     } else _ = c.posix_spawn_file_actions_addopen(&acts, 1, null_dev, 1, 0);
     _ = c.posix_spawn_file_actions_addopen(&acts, 2, null_dev, 1, 0);
 
+    // Another thread may be between creating a pipe and marking it private, so inherit nothing.
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    if (builtin.os.tag == .macos) _ = c.posix_spawnattr_setflags(&attr, @bitCast(@as(c_short, 0x4000))); // POSIX_SPAWN_CLOEXEC_DEFAULT
+
     var pid: c.pid_t = 0;
-    if (posix_spawnp(&pid, args[0].?, &acts, null, args.ptr, envp.ptr) != 0) return error.SpawnFailed;
+    if (posix_spawnp(&pid, args[0].?, &acts, &attr, args.ptr, envp.ptr) != 0) return error.SpawnFailed;
     if (in[0] >= 0) close(in[0]);
     if (out[1] >= 0) close(out[1]);
     return .{ .pid = pid, .stdin = in[1], .stdout = out[0] };
@@ -584,4 +611,34 @@ test "atomic replace, clone, recursive removal and child processes" {
     const f = try run(gpa, &.{ "sh", "-c", "exit 3" }, "", 10, .{});
     defer gpa.free(f.stdout);
     try std.testing.expectEqual(@as(u32, 3), f.code);
+}
+
+pub const Statfs = extern struct {
+    bsize: u32,
+    iosize: i32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
+    owner: u32,
+    type: u32,
+    flags: u32,
+    subtype: u32,
+    type_name: [16]u8,
+    mounted_on: [1024]u8,
+    mounted_from: [1024]u8,
+    flags_ext: u32,
+    reserved: [7]u32,
+};
+const inode64 = if (builtin.cpu.arch == .x86_64) "$INODE64" else "";
+pub const getmntinfo = @extern(*const fn (*[*]Statfs, c_int) callconv(.c) c_int, .{ .name = "getmntinfo_r_np" ++ inode64 });
+const fstatfs = @extern(*const fn (c_int, *Statfs) callconv(.c) c_int, .{ .name = "fstatfs" ++ inode64 });
+
+pub const Volume = struct { total: u64, free: u64, available: u64, files: u64, files_free: u64 };
+pub fn volume(fd: Fd) ?Volume {
+    var s: Statfs = undefined;
+    if (fstatfs(fd, &s) != 0) return null;
+    return .{ .total = s.blocks * s.bsize, .free = s.bfree * s.bsize, .available = s.bavail * s.bsize, .files = s.files, .files_free = s.ffree };
 }

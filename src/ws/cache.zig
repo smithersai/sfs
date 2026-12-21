@@ -13,7 +13,7 @@ pub const BlobCache = struct {
     gpa: std.mem.Allocator,
     dir: sys.Fd,
     max_bytes: u64,
-    mu: sys.Mutex = .{},
+    mu: sys.Lock = .{},
     map: std.AutoHashMapUnmanaged(Oid, Ent) = .{},
     total: u64 = 0,
     tick: u64 = 0,

@@ -51,7 +51,11 @@ pub const Project = struct {
     node: *Node = undefined,
     fs: *Fs,
     trees: std.AutoHashMapUnmanaged(Oid, *tree.Tree) = .{},
+    /// Branches whose folder has been opened on this machine.
     branches: std.StringHashMapUnmanaged(*Branch) = .{},
+    /// Folder names of branches that exist elsewhere. Naming one is free; using what is inside it
+    /// opens it. The value says whether a listing shows it.
+    elsewhere: std.StringHashMapUnmanaged(bool) = .{},
     /// Owned by the layer above.
     owner: ?*anyopaque = null,
 
@@ -128,8 +132,23 @@ pub const Node = struct {
     ds: ?*DirState = null,
     dead: bool = false,
     noted: u64 = 0,
-    /// Created by `makeBranch` on behalf of a mkdir that has not been answered yet.
-    fresh: bool = false,
+    ghost: ?*Ghost = null,
+    /// What `stat` last said about the local entry. Only this daemon changes local entries, so it
+    /// holds until one of the methods below changes the entry. Never kept for files with several
+    /// names, whose attributes also change through the others.
+    st: ?sys.Stat = null,
+};
+
+/// An extended-attribute file (`._name`) beside a regenerated file. macOS writes one for every file
+/// any program creates, so these live in memory: the attributes work, and end with the daemon.
+const Ghost = struct {
+    size: u64 = 0,
+    mode: u32 = 0o644,
+    time_ns: i64,
+    /// Contents without trailing zeros.
+    data: std.ArrayListUnmanaged(u8) = .empty,
+
+    const max = 64 << 10;
 };
 
 const KidKey = struct { parent: u64, name: []const u8 };
@@ -144,12 +163,14 @@ const KidContext = struct {
 
 pub const Hooks = struct {
     ctx: *anyopaque,
-    /// Slow work that puts a branch folder in place. Runs on a fetch thread; `arg` is a request id
-    /// whose names are read with `pendingBranch`.
-    make_branch: *const fn (ctx: *anyopaque, project: *Project, folder: []const u8) fetch.Error!void,
+    /// Put a branch folder in place with `addBranch`. Runs on a fetch thread without the lock and may
+    /// be slow. With `create` the branch must not exist anywhere yet; without, it must.
+    make_branch: *const fn (ctx: *anyopaque, project: *Project, folder: []const u8, create: bool) Error!void,
+    /// Someone named a branch nobody knows. Called under the lock; must be quick.
+    unknown_branch: *const fn (ctx: *anyopaque, project: *Project, folder: []const u8) void,
     /// The branch folder is empty and being removed. Called under the lock; must be quick.
     put_away: *const fn (ctx: *anyopaque, branch: *Branch) Error!void,
-    /// Called under the lock when `.git` is looked up; may return Pending through `Fs.need`.
+    /// Called under the lock before `.git` is read; may return Pending through `Fs.need`.
     git_wanted: *const fn (ctx: *anyopaque, branch: *Branch) Error!void,
     /// Contents about to be edited: keep the original where Git can find it.
     keep_original: *const fn (ctx: *anyopaque, project: *Project, oid: Oid) void,
@@ -164,11 +185,13 @@ const Child = struct {
     in_tree: bool = false,
     white: bool = false,
     ref: bool = false,
+    ghost: ?*Ghost = null,
 
     fn visible(self: *const Child) bool {
-        return self.up != null or self.low != null;
+        return self.up != null or self.low != null or self.ghost != null;
     }
     fn kind(self: *const Child) tree.Kind {
+        if (self.ghost != null) return .file;
         if (self.up) |st| return kindOf(st);
         return if (self.low.?.kind == .submodule) .dir else self.low.?.kind;
     }
@@ -202,7 +225,7 @@ const PathBuf = [c.PATH_MAX]u8;
 
 pub const Fs = struct {
     gpa: std.mem.Allocator,
-    mu: sys.Mutex = .{},
+    mu: sys.Lock = .{},
     cache: *cache_mod.BlobCache,
     fetcher: *fetch.Fetcher,
     hooks: Hooks,
@@ -217,6 +240,27 @@ pub const Fs = struct {
     linked: std.AutoHashMapUnmanaged(u64, u64) = .{},
     projects: std.StringHashMapUnmanaged(*Project) = .{},
     virtual_ns: i64,
+    making: std.StringHashMapUnmanaged(*Making) = .{},
+
+    /// One request to put a branch folder in place, shared by everyone waiting for it.
+    const Making = struct {
+        fs: *Fs,
+        project: *Project,
+        folder: []const u8,
+        create: bool,
+        /// Guarded by `mu`.
+        done: bool = false,
+        failure: ?Error = null,
+
+        fn run(ctx: *anyopaque, _: usize) fetch.Error!void {
+            const m: *Making = @ptrCast(@alignCast(ctx));
+            const failure: ?Error = if (m.fs.hooks.make_branch(m.fs.hooks.ctx, m.project, m.folder, m.create)) null else |e| e;
+            m.fs.mu.lock();
+            defer m.fs.mu.unlock();
+            m.failure = failure;
+            m.done = true;
+        }
+    };
 
     pub fn init(gpa: std.mem.Allocator, cache: *cache_mod.BlobCache, fetcher: *fetch.Fetcher, hooks: Hooks, fold_case: bool) !*Fs {
         const self = try gpa.create(Fs);
@@ -227,19 +271,31 @@ pub const Fs = struct {
     }
 
     pub fn deinit(self: *Fs) void {
-        for (self.nodes.items) |n| self.dropDir(n);
+        for (self.nodes.items) |n| {
+            self.dropDir(n);
+            self.freeGhost(n);
+        }
         var it = self.projects.valueIterator();
         while (it.next()) |pp| {
             const p = pp.*;
             var bt = p.branches.valueIterator();
             while (bt.next()) |b| self.freeBranch(b.*);
             p.branches.deinit(self.gpa);
+            var ei = p.elsewhere.keyIterator();
+            while (ei.next()) |k| self.gpa.free(k.*);
+            p.elsewhere.deinit(self.gpa);
             var tt = p.trees.valueIterator();
             while (tt.next()) |t| t.*.deinit(self.gpa);
             p.trees.deinit(self.gpa);
             self.gpa.destroy(p);
         }
         self.projects.deinit(self.gpa);
+        var mk = self.making.iterator();
+        while (mk.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            self.gpa.destroy(kv.value_ptr.*);
+        }
+        self.making.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
         self.kids.deinit(self.gpa);
         self.linked.deinit(self.gpa);
@@ -291,7 +347,17 @@ pub const Fs = struct {
     }
 
     fn forget(self: *Fs, parent: *Node, name: []const u8) void {
-        if (self.kids.fetchRemove(.{ .parent = parent.id, .name = name })) |kv| kv.value.dead = true;
+        if (self.kids.fetchRemove(.{ .parent = parent.id, .name = name })) |kv| {
+            kv.value.dead = true;
+            self.freeGhost(kv.value);
+        }
+    }
+
+    fn freeGhost(self: *Fs, n: *Node) void {
+        const g = n.ghost orelse return;
+        g.data.deinit(self.gpa);
+        self.gpa.destroy(g);
+        n.ghost = null;
     }
 
     fn dropDir(self: *Fs, n: *Node) void {
@@ -334,6 +400,13 @@ pub const Fs = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}{s}", .{ d, if (d.len > 0) "/" else "", prefix, name }, 0) catch error.NameTooLong;
     }
 
+    /// Nothing here needs to survive a power failure, and nothing here is worth an attribute file.
+    pub fn isRegenerated(n: *const Node) bool {
+        var p = n;
+        while (p.kind == .inner) : (p = p.parent.?) if (isScratchName(p.name)) return true;
+        return false;
+    }
+
     /// True below a directory of regenerated files, and for noise files.
     fn isScratch(dir: *const Node, name: []const u8) bool {
         if (isScratchName(name) or isNoiseName(name)) return true;
@@ -358,7 +431,7 @@ pub const Fs = struct {
 
     fn dirState(self: *Fs, n: *Node) Error!*DirState {
         if (n.ds) |ds| return ds;
-        const b = n.branch.?;
+        const b = try self.inside(n);
         var lower: ?*tree.Tree = null;
         var native = true;
         if (n.kind == .branch) {
@@ -434,7 +507,11 @@ pub const Fs = struct {
     fn resolve(self: *Fs, dir: *Node, name: []const u8) Error!Child {
         var out = Child{ .name = name };
         if (isControlName(name) or name.len > max_name) return out;
-        const b = dir.branch.?;
+        const b = try self.inside(dir);
+        if (std.mem.startsWith(u8, name, "._")) if (self.kids.get(.{ .parent = dir.id, .name = name })) |k| if (k.ghost) |g| {
+            out.ghost = g;
+            return out;
+        };
         const ds = try self.dirState(dir);
         var kb: [256]u8 = undefined;
         const ctl: DirState.Ctl = if (ds.ctl.count() == 0) .{} else ds.ctl.get(self.foldKey(&kb, name)) orelse .{};
@@ -457,20 +534,31 @@ pub const Fs = struct {
             out.low = r;
         }
         if (ds.native) {
-            var pb: PathBuf = undefined;
-            const path = try childPath(dir, "", name, &pb);
-            if (sys.stat(b.upper, path)) |st| {
-                out.up = st;
-                if (kindOf(st) != .dir or (out.low != null and out.low.?.kind != .dir)) out.low = null;
-            } else |e| switch (e) {
-                error.NotFound, error.NotDir => {},
-                else => return e,
+            const known = self.kids.get(.{ .parent = dir.id, .name = name });
+            out.up = if (known) |k| k.st else null;
+            if (out.up == null) {
+                var pb: PathBuf = undefined;
+                if (sys.stat(b.upper, try childPath(dir, "", name, &pb))) |st| {
+                    out.up = st;
+                    if (known) |k| remember(k, st);
+                } else |e| switch (e) {
+                    error.NotFound, error.NotDir => {},
+                    else => return e,
+                }
             }
+            if (out.up) |st| if (kindOf(st) != .dir or (out.low != null and out.low.?.kind != .dir)) {
+                out.low = null;
+            };
         }
         return out;
     }
 
+    fn remember(n: *Node, st: sys.Stat) void {
+        n.st = if (kindOf(st) == .file and st.nlink > 1) null else st;
+    }
+
     fn attrOf(self: *Fs, n: *Node, ch: *const Child) Attr {
+        if (ch.ghost) |g| return .{ .kind = .file, .mode = g.mode, .size = g.size, .used = 0, .fileid = n.id, .mtime_ns = g.time_ns, .ctime_ns = g.time_ns };
         if (ch.up) |st| {
             const kind = kindOf(st);
             var id = n.id;
@@ -508,8 +596,10 @@ pub const Fs = struct {
         switch (n.kind) {
             .root, .project => return .{ .kind = .dir, .mode = 0o700, .size = 128, .used = 0, .fileid = n.id, .mtime_ns = self.virtual_ns, .ctime_ns = self.virtual_ns },
             .branch => {
-                const st = try sys.fstat(n.branch.?.upper);
-                return self.attrOf(n, &.{ .name = "", .up = st });
+                // Known, not opened: `ls -l`, Finder and `find` may ask about every branch there is.
+                if (n.branch == null) return .{ .kind = .dir, .mode = 0o755, .size = 128, .used = 0, .fileid = n.id, .mtime_ns = self.start_ns, .ctime_ns = self.start_ns };
+                if (n.st == null) n.st = try sys.fstat(n.branch.?.upper);
+                return self.attrOf(n, &.{ .name = "", .up = n.st });
             },
             .inner => {
                 const ch = try self.resolve(n.parent.?, n.name);
@@ -540,9 +630,13 @@ pub const Fs = struct {
         if (std.mem.eql(u8, name, ".")) return dir;
         if (std.mem.eql(u8, name, "..")) return dir.parent orelse dir;
         if (name.len > max_name) return error.NameTooLong;
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\x00") != null) return error.Invalid;
         switch (dir.kind) {
             .root, .project => {
                 if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| return n;
+                if (dir.kind == .project) {
+                    if (dir.project.?.elsewhere.getKey(name)) |k| return self.newNode(dir, k, .branch);
+                }
                 if (self.fold_case) {
                     if (dir.kind == .root) {
                         var it = self.projects.iterator();
@@ -550,21 +644,27 @@ pub const Fs = struct {
                     } else {
                         var it = dir.project.?.branches.iterator();
                         while (it.next()) |kv| if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, name)) return kv.value_ptr.*.node;
+                        var et = dir.project.?.elsewhere.keyIterator();
+                        while (et.next()) |k| if (std.ascii.eqlIgnoreCase(k.*, name)) return self.lookup(dir, k.*);
                     }
                 }
+                if (dir.kind == .project and !isProbe(name)) self.hooks.unknown_branch(self.hooks.ctx, dir.project.?, name);
                 return error.NotFound;
             },
             .branch, .inner => {
-                if (dir.kind == .branch and std.mem.eql(u8, name, ".git")) try self.hooks.git_wanted(self.hooks.ctx, dir.branch.?);
                 const ch = try self.resolve(dir, name);
                 if (!ch.visible()) return error.NotFound;
                 if (self.kids.get(.{ .parent = dir.id, .name = ch.name })) |n| return n;
                 if (ch.up != null and self.fold_case) {
                     var pb: PathBuf = undefined;
                     var nb: [1024]u8 = undefined;
-                    return self.intern(dir, self.storedName(dir.branch.?, try childPath(dir, "", name, &pb), ch.name, &nb));
+                    const n = try self.intern(dir, self.storedName(dir.branch.?, try childPath(dir, "", name, &pb), ch.name, &nb));
+                    remember(n, ch.up.?);
+                    return n;
                 }
-                return self.intern(dir, ch.name);
+                const n = try self.intern(dir, ch.name);
+                if (ch.up) |st| remember(n, st);
+                return n;
             },
         }
     }
@@ -590,6 +690,8 @@ pub const Fs = struct {
             } else {
                 var it = dir.project.?.branches.keyIterator();
                 while (it.next()) |k| try self.addItem(&out, k.*);
+                var et = dir.project.?.elsewhere.iterator();
+                while (et.next()) |kv| if (kv.value_ptr.* and !dir.project.?.branches.contains(kv.key_ptr.*)) try self.addItem(&out, kv.key_ptr.*);
             }
             return self.sealListing(ds, &out);
         }
@@ -650,6 +752,12 @@ pub const Fs = struct {
         return self.sealListing(ds, &out);
     }
 
+    /// The node behind a listed name. Listed names are already spelled as stored.
+    pub fn childForListing(self: *Fs, dir: *Node, name: []const u8) Error!*Node {
+        if (dir.kind == .root or dir.kind == .project) return self.lookup(dir, name);
+        return self.intern(dir, name);
+    }
+
     fn addItem(self: *Fs, out: *std.ArrayListUnmanaged(Item), name: []const u8) Error!void {
         const n = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(n);
@@ -674,15 +782,17 @@ pub const Fs = struct {
     // -----------------------------------------------------------------------------------------
     // Reading
 
-    pub const Data = union(enum) { fd: sys.Fd, empty };
+    pub const Data = union(enum) { fd: sys.Fd, empty, memory: []const u8 };
 
     /// A descriptor on the current contents. The caller closes it and may use it without the lock.
     pub fn openRead(self: *Fs, n: *Node) Error!Data {
         if (n.kind != .inner) return error.IsDir;
         const dir = n.parent.?;
+        if (dir.kind == .branch and std.mem.eql(u8, n.name, ".git")) try self.hooks.git_wanted(self.hooks.ctx, try self.inside(dir));
         const ch = try self.resolve(dir, n.name);
         if (!ch.visible()) return error.Stale;
         if (ch.kind() == .dir) return error.IsDir;
+        if (ch.ghost) |g| return .{ .memory = g.data.items };
         if (ch.up != null) {
             var pb: PathBuf = undefined;
             const path = try childPath(dir, "", n.name, &pb);
@@ -821,8 +931,45 @@ pub const Fs = struct {
     // -----------------------------------------------------------------------------------------
     // Changing
 
-    fn requireInside(dir: *const Node) Error!*Branch {
-        return if (dir.kind == .branch or dir.kind == .inner) dir.branch.? else error.Access;
+    /// The branch around `dir`, opening it when it is only known so far.
+    fn inside(self: *Fs, dir: *Node) Error!*Branch {
+        if (dir.branch) |b| return b;
+        if (dir.kind == .inner or dir.dead) return error.Stale;
+        if (dir.kind != .branch) return error.Access;
+        try self.make(dir.project.?, dir.name, false);
+        return dir.branch orelse error.Stale;
+    }
+
+    /// Have a branch folder put in place, or learn why it could not be.
+    fn make(self: *Fs, p: *Project, folder: []const u8, create_it: bool) Error!void {
+        var kb: [600]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "{s}/{s}", .{ p.folder, folder }) catch return error.NameTooLong;
+        const m = self.making.get(key) orelse blk: {
+            const m = try self.gpa.create(Making);
+            errdefer self.gpa.destroy(m);
+            const k = try self.gpa.dupe(u8, key);
+            errdefer self.gpa.free(k);
+            m.* = .{ .fs = self, .project = p, .folder = k[p.folder.len + 1 ..], .create = create_it };
+            try self.making.put(self.gpa, k, m);
+            break :blk m;
+        };
+        if (!m.done) {
+            self.need = .{ .call = .{ .run = Making.run, .ctx = m, .arg = 0 } };
+            return error.Pending;
+        }
+        const kv = self.making.fetchRemove(key).?;
+        const failure = m.failure;
+        const was_create = m.create;
+        self.gpa.destroy(m);
+        self.gpa.free(kv.key);
+        if (failure) |e| return e;
+        // Someone else's request was answered; this one starts over.
+        if (was_create != create_it) return self.make(p, folder, create_it);
+    }
+
+    /// Names that programs probe for in every directory. No branch is asked for under these.
+    fn isProbe(name: []const u8) bool {
+        return name[0] == '.' or isScratchName(name) or std.mem.eql(u8, name, "Icon\r");
     }
 
     fn checkNew(name: []const u8) Error!void {
@@ -835,6 +982,8 @@ pub const Fs = struct {
     /// Record that `dir/name` changed: for Git's change query, and as the end of a deletion run.
     fn changed(self: *Fs, dir: *Node, name: []const u8, deletion: bool) void {
         const b = dir.branch.?;
+        dir.st = null;
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |k| k.st = null;
         if (dir.ds) |ds| self.dropListing(ds);
         if (!deletion and !isScratch(dir, name) and b.last_kind != .mark) self.logUndo(b, .{ .kind = .mark, .ms = nowMs(), .n = 0, .aux = "", .path = "" });
         self.note(dir, name);
@@ -896,6 +1045,8 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const path = try childPath(dir.parent.?, "", dir.name, &pb);
         sys.mkdir(dir.branch.?.upper, path, 0o755) catch |e| if (e != error.Exists) return e;
+        dir.parent.?.st = null;
+        dir.st = null;
         ds.native = true;
     }
 
@@ -907,6 +1058,7 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const fd = try sys.open(dir.branch.?.upper, try childPath(dir, undo.white_prefix, name, &pb), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
         sys.close(fd);
+        dir.st = null;
         ctl.white = true;
     }
 
@@ -934,6 +1086,7 @@ pub const Fs = struct {
             },
             else => return e,
         };
+        dir.st = null;
         ctl.ref = l;
         ctl.spelled = spelled;
     }
@@ -942,6 +1095,7 @@ pub const Fs = struct {
         const ds = try self.dirState(dir);
         const ctl = try self.ctlPtr(ds, name);
         if (ctl.ref == null) return;
+        dir.st = null;
         var pb: PathBuf = undefined;
         sys.unlink(dir.branch.?.upper, try childPath(dir, undo.ref_prefix, name, &pb)) catch |e| if (e != error.NotFound) return e;
         ctl.ref = null;
@@ -971,6 +1125,23 @@ pub const Fs = struct {
         try self.dropRef(dir, ch.name);
     }
 
+    /// Write an in-memory attribute file. False when `n` is an ordinary file.
+    pub fn writeGhost(self: *Fs, n: *Node, off: u64, bytes: []const u8) Error!bool {
+        const g = n.ghost orelse return false;
+        const end = off + bytes.len;
+        const used = off + std.mem.trimEnd(u8, bytes, "\x00").len;
+        if (used > Ghost.max) return error.NoSpace;
+        if (g.data.items.len < used) try g.data.appendNTimes(self.gpa, 0, @as(usize, @intCast(used)) - g.data.items.len);
+        if (off < g.data.items.len) {
+            const at: usize = @intCast(off);
+            const k = @min(bytes.len, g.data.items.len - at);
+            @memcpy(g.data.items[at..][0..k], bytes[0..k]);
+        }
+        g.size = @max(g.size, end);
+        g.time_ns = sys.nowNs();
+        return true;
+    }
+
     /// A writable descriptor. Call `wrote` after writing.
     pub fn openWrite(self: *Fs, n: *Node) Error!sys.Fd {
         if (n.kind != .inner) return error.IsDir;
@@ -978,6 +1149,7 @@ pub const Fs = struct {
         const ch = try self.resolve(dir, n.name);
         if (!ch.visible()) return error.Stale;
         if (ch.kind() != .file) return if (ch.kind() == .dir) error.IsDir else error.Invalid;
+        if (ch.ghost != null) return error.Invalid; // it has no descriptor; see `writeGhost`
         if (ch.up == null) {
             try self.copyUp(dir, &ch);
             self.changed(dir, n.name, false);
@@ -994,6 +1166,7 @@ pub const Fs = struct {
     /// is followed by another report of the same file.
     pub fn wrote(self: *Fs, n: *Node) void {
         const b = n.branch orelse return;
+        n.st = null;
         if (n.dead or n.kind != .inner) return;
         if (n.noted > b.asked and n.noted > 0 and b.last_kind == .mark) return;
         const dir = n.parent.?;
@@ -1014,6 +1187,15 @@ pub const Fs = struct {
         const b = n.branch.?;
         var ch = try self.resolve(dir, n.name);
         if (!ch.visible()) return error.Stale;
+        if (ch.ghost) |g| {
+            if (set.size) |s| {
+                g.size = s;
+                if (g.data.items.len > s) g.data.items.len = @intCast(s);
+            }
+            if (set.mode) |m| g.mode = m & 0o777;
+            g.time_ns = set.mtime_ns orelse sys.nowNs();
+            return;
+        }
         const kind = ch.kind();
         if (set.size != null and kind != .file) return if (kind == .dir) error.IsDir else error.Invalid;
         var pb: PathBuf = undefined;
@@ -1045,6 +1227,12 @@ pub const Fs = struct {
                 } else try self.copyUp(dir, &ch);
             }
         }
+        // Creating one file, macOS sets the mode it already has three times and its size once more.
+        if (ch.up) |st| if (kind == .file and set.mtime_ns == null) {
+            const same_mode = if (set.mode) |m| m & 0o777 == st.mode & 0o777 else true;
+            const same_size = if (set.size) |s| s == @as(u64, @intCast(@max(st.size, 0))) else true;
+            if (same_mode and same_size) return;
+        };
         if (set.size) |size| {
             const fd = try self.openWrite(n);
             defer sys.close(fd);
@@ -1054,27 +1242,41 @@ pub const Fs = struct {
         if (set.mode) |m| if (kind != .symlink) try sys.chmod(b.upper, path, @intCast(m & 0o777));
         if (set.mtime_ns) |t| try sys.setMtime(b.upper, path, t);
         self.changed(dir, n.name, false);
+        n.st = null;
         n.noted = 0;
     }
 
     pub fn create(self: *Fs, dir: *Node, name: []const u8, mode: u32, exclusive: bool) Error!*Node {
-        const b = try requireInside(dir);
+        const b = try self.inside(dir);
         try checkNew(name);
-        if (dir.kind == .branch and std.mem.eql(u8, name, ".git")) try self.hooks.git_wanted(self.hooks.ctx, b);
         const ch = try self.resolve(dir, name);
         if (ch.visible()) {
             if (exclusive) return error.Exists;
             if (ch.kind() == .dir) return error.IsDir;
             return self.lookup(dir, name);
         }
+        if (std.mem.startsWith(u8, name, "._") and isRegenerated(dir)) {
+            const g = try self.gpa.create(Ghost);
+            g.* = .{ .mode = mode & 0o777, .time_ns = sys.nowNs() };
+            const n = self.fresh(dir, name) catch |e| {
+                self.gpa.destroy(g);
+                return e;
+            };
+            n.ghost = g;
+            return n;
+        }
         try self.nativize(dir);
         var pb: PathBuf = undefined;
         const path = try childPath(dir, "", name, &pb);
-        const fd = try sys.open(b.upper, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600);
-        sys.close(fd);
-        try sys.chmod(b.upper, path, @intCast(mode & 0o777));
+        const fd = try sys.open(b.upper, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @intCast(mode & 0o777));
+        defer sys.close(fd);
         self.changed(dir, name, false);
-        return self.fresh(dir, name);
+        const n = try self.fresh(dir, name);
+        if (sys.fstat(fd)) |st| {
+            // The daemon clears its umask; anything else that embeds the engine may not have.
+            if (st.mode & 0o777 == mode & 0o777) remember(n, st) else try sys.chmod(b.upper, path, @intCast(mode & 0o777));
+        } else |_| {}
+        return n;
     }
 
     fn fresh(self: *Fs, dir: *Node, name: []const u8) Error!*Node {
@@ -1085,7 +1287,7 @@ pub const Fs = struct {
     pub fn mkdir(self: *Fs, dir: *Node, name: []const u8, mode: u32) Error!*Node {
         try checkNew(name);
         if (dir.kind == .project) return self.mkdirBranch(dir, name);
-        const b = try requireInside(dir);
+        const b = try self.inside(dir);
         const ch = try self.resolve(dir, name);
         if (ch.visible()) return error.Exists;
         try self.nativize(dir);
@@ -1097,7 +1299,7 @@ pub const Fs = struct {
     }
 
     pub fn symlink(self: *Fs, dir: *Node, name: []const u8, target: []const u8) Error!*Node {
-        const b = try requireInside(dir);
+        const b = try self.inside(dir);
         try checkNew(name);
         const ch = try self.resolve(dir, name);
         if (ch.visible()) return error.Exists;
@@ -1112,7 +1314,7 @@ pub const Fs = struct {
     }
 
     pub fn link(self: *Fs, n: *Node, dir: *Node, name: []const u8) Error!void {
-        const b = try requireInside(dir);
+        const b = try self.inside(dir);
         try checkNew(name);
         if (n.kind != .inner) return error.IsDir;
         if (n.branch != b) return error.CrossDevice;
@@ -1134,6 +1336,7 @@ pub const Fs = struct {
         try sys.link(b.upper, from, b.upper, try childPath(dir, "", name, &p2));
         self.changed(src_dir, n.name, false);
         self.changed(dir, name, false);
+        n.st = null;
         _ = try self.fresh(dir, name);
     }
 
@@ -1155,10 +1358,11 @@ pub const Fs = struct {
     }
 
     pub fn unlink(self: *Fs, dir: *Node, name: []const u8) Error!void {
-        const b = try requireInside(dir);
+        const b = try self.inside(dir);
         const ch = try self.resolve(dir, name);
         if (!ch.visible()) return error.NotFound;
         if (ch.kind() == .dir) return error.IsDir;
+        if (ch.ghost != null) return self.forget(dir, name);
         const scratch = isScratch(dir, name);
         try self.hideLower(dir, &ch, !scratch);
         if (ch.up != null) {
@@ -1188,7 +1392,7 @@ pub const Fs = struct {
             self.removeBranch(b);
             return;
         }
-        _ = try requireInside(dir);
+        _ = try self.inside(dir);
         const ch = try self.resolve(dir, name);
         if (!ch.visible()) return error.NotFound;
         if (ch.kind() != .dir) return error.NotDir;
@@ -1227,18 +1431,27 @@ pub const Fs = struct {
 
     pub fn rename(self: *Fs, d1: *Node, n1: []const u8, d2: *Node, n2: []const u8) Error!void {
         // Projects and branch folders keep their names: a branch folder is not a file to move.
-        const b = try requireInside(d1);
-        if (try requireInside(d2) != b) return error.CrossDevice;
-        if (d2.kind == .branch and std.mem.eql(u8, n2, ".git")) try self.hooks.git_wanted(self.hooks.ctx, b);
+        const b = try self.inside(d1);
+        if (try self.inside(d2) != b) return error.CrossDevice;
         checkNew(n2) catch |e| return if (e == error.Exists) error.Invalid else e;
         const src = try self.resolve(d1, n1);
         if (!src.visible()) return error.NotFound;
         const from = try self.lookup(d1, n1);
+        if (src.ghost != null) {
+            const at = try self.resolve(d2, n2);
+            if (from.parent == d2 and std.mem.eql(u8, n1, n2)) return;
+            if (at.visible()) try self.unlink(d2, n2);
+            self.forgetKeepNode(d1, n1);
+            from.parent = d2;
+            from.name = try self.arena.allocator().dupe(u8, n2);
+            return self.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
+        }
         const src_dir = src.kind() == .dir;
         if (src_dir) {
             var p: ?*Node = d2;
             while (p) |x| : (p = x.parent) if (x == from) return error.Invalid;
         }
+        if ((try self.resolve(d2, n2)).ghost != null) self.forget(d2, n2);
         const dst = try self.resolve(d2, n2);
         const same_entry = d1 == d2 and dst.visible() and std.mem.eql(u8, src.name, dst.name);
         if (same_entry and std.mem.eql(u8, n1, n2)) return;
@@ -1284,6 +1497,7 @@ pub const Fs = struct {
         if (!same_entry) self.forget(d2, if (dst.visible()) dst.name else n2);
         self.forgetKeepNode(d1, src.name);
         from.parent = d2;
+        from.st = null;
         from.name = try self.arena.allocator().dupe(u8, n2);
         try self.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
         if (from.ds) |ds| {
@@ -1365,13 +1579,15 @@ pub const Fs = struct {
         while (tmp.next()) |e| sys.unlink(b.tmp, e.name) catch {};
         tmp.deinit();
         b.last_kind = .white;
-        const n = try self.newNode(p.node, folder, .branch);
+        const known = self.kids.get(.{ .parent = p.node.id, .name = folder });
+        const n = known orelse try self.newNode(p.node, folder, .branch);
+        self.dropDir(n);
+        n.st = null;
         n.branch = b;
         b.node = n;
         b.folder = n.name;
         try p.branches.put(self.gpa, n.name, b);
         self.virtual_ns = sys.nowNs();
-        if (opts.base) |t| self.fetcher.request(.{ .deep = .{ .src = &p.source, .oid = t } }, null) catch {};
         return b;
     }
 
@@ -1379,6 +1595,7 @@ pub const Fs = struct {
     pub fn removeBranch(self: *Fs, b: *Branch) void {
         for (self.nodes.items) |n| if (n.branch == b) {
             self.dropDir(n);
+            self.freeGhost(n);
             n.dead = true;
             _ = self.kids.remove(.{ .parent = n.parent.?.id, .name = n.name });
             n.branch = null;
@@ -1389,30 +1606,15 @@ pub const Fs = struct {
     }
 
     fn mkdirBranch(self: *Fs, dir: *Node, name: []const u8) Error!*Node {
-        if (self.lookup(dir, name)) |n| {
-            if (!n.fresh) return error.Exists;
-            n.fresh = false;
-            return n;
-        } else |e| if (e != error.NotFound) return e;
-        const req = try self.gpa.create(MakeBranch);
-        req.* = .{ .fs = self, .project = dir.project.?, .folder = try self.gpa.dupe(u8, name) };
-        self.need = .{ .call = .{ .run = MakeBranch.run, .ctx = req, .arg = 0 } };
-        return error.Pending;
+        const p = dir.project.?;
+        var kb: [600]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "{s}/{s}", .{ p.folder, name }) catch return error.NameTooLong;
+        const mine = if (self.making.get(key)) |m| m.create else false;
+        if (!mine) if (self.lookup(dir, name)) |_| return error.Exists else |e| if (e != error.NotFound) return e;
+        try self.make(p, name, true);
+        const b = p.branches.get(name) orelse return error.Stale;
+        return b.node;
     }
-
-    const MakeBranch = struct {
-        fs: *Fs,
-        project: *Project,
-        folder: []const u8,
-        fn run(ctx: *anyopaque, _: usize) fetch.Error!void {
-            const r: *MakeBranch = @ptrCast(@alignCast(ctx));
-            defer {
-                r.fs.gpa.free(r.folder);
-                r.fs.gpa.destroy(r);
-            }
-            return r.fs.hooks.make_branch(r.fs.hooks.ctx, r.project, r.folder);
-        }
-    };
 
     /// Paths changed after `since`, for Git's change query. Null when that is no longer known.
     pub fn changesSince(self: *Fs, b: *Branch, since: u64, out: *std.ArrayListUnmanaged(u8)) error{OutOfMemory}!bool {
