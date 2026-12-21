@@ -14,6 +14,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [TEST] `src/local_snapshot.zig` Temporary directory names, source buffers and entries expire after traversal. Partial walks return acquired pins. Completed captures transfer manifest bytes and pins together to the caller.
 - [TEST] `src/core/manifest.zig` Decode owns entries, string slab and indices until return. Allocation failure sweep exercises partial teardown. Views expire at deinit.
 - [FUZZ] `src/core/overlay.zig` Upper map owns keys and staged content. Replacing entries must release prior bytes or spill slots. Replay checks restored values. Freezing a fork transfers an independent manifest and writes its dirty blobs to the sink. Temporary path maps and entry buffers are released on exit.
+- [TEST] `src/core/ignore.zig` Rules own a copy of the file text and the parsed rule slice. The set owns directory keys and rules until replacement, removal or teardown. An allocation failure sweep covers put. Queries borrow the set and never allocate.
 - [ARG] `src/core/mod.zig` Reexports share module state and confer no ownership of imported objects. The shadow journal export likewise borrows the caller’s allocator.
 - [TEST] `src/core/sim.zig` Simulation fixtures must outlive overlay references and release owned state after each run.
 - [TEST] `src/core/unit_tests.zig` Testing allocator catches unreleased fixture and result buffers on test teardown. View fixtures use scoped VFS teardown and release caller-owned read buffers.
@@ -36,9 +37,10 @@ build.zig 5a6aecc372b05683b1ed2503b6b165c1587d87089714bfbcfa7507411ac1ece6
 scripts/fuse-helper-probe.zig e42218c7034ff63020dd2bd07bd3b2f69fecf80eaf0672f55f732047dd518c37
 scripts/https-probe.zig 27aceae5c0fe64a7b36d8260a35b4c144cb2d1ec6399adcc5f76af9a2e1ae246
 src/bench.zig bbf6304e797b3277069eb32c7af093e6868d0c7cda5d6c1e6a34a6a70a6775e8
+src/core/ignore.zig fdddcd054a366b869c1490a27d5e921ba3a2f1084f5e8e60f7b2750223c4d114
 src/core/journal.zig ce180346320950b39e43b2ab5a36aaadc9af368992ff3c5f125ab932bf026a87
 src/core/manifest.zig 43fbcd0fb487ccaf9f5acd3f6021f861b7545e1f948e64a9bc387e35524ef63f
-src/core/mod.zig 0d862b74984bbe9eb15917033a93462cdfa28570ad49c154b54c879348af154c
+src/core/mod.zig 9ee7344f6fa2c4b70f9cafb917a28be54520fce14fda9503049ea444d22347f8
 src/core/overlay.zig 36a7eddef4b2569e8b8b264407003e539571d6cd510f2b21eb59d35394207900
 src/core/sim.zig d4a38210efbc38b4cee8e18cf965c0a22b948702530ff9c569f209f2f8f0c8e3
 src/core/unit_tests.zig 36c34c2374f925645c7494e45b922c446bd68ad29dd69f76af72812e4e35af1d
