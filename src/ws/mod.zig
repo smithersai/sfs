@@ -10,6 +10,8 @@ pub const nfs = @import("nfs.zig");
 pub const mount = @import("mount.zig");
 /// The model and request fuzzers, also run by `zig build fuzz`.
 pub const fs_test = @import("fs_test.zig");
+pub const dedup = @import("dedup.zig");
+pub const git = @import("git.zig");
 pub const localgit = @import("localgit.zig");
 
 test {
@@ -18,6 +20,8 @@ test {
     _ = cache;
     _ = fetch;
     _ = localgit;
+    _ = dedup;
+    _ = git;
     _ = undo;
     _ = nfs;
     _ = mount;

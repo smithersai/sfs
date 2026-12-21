@@ -111,6 +111,7 @@ pub const Server = struct {
     ready_tail: ?*Request = null,
     stopping: bool = false,
     conns: std.ArrayListUnmanaged(*Conn) = .empty,
+    quit: [2]sys.Fd = .{ -1, -1 },
     workers: [worker_count]std.Thread = undefined,
     started: usize = 0,
     acceptor: ?std.Thread = null,
@@ -214,6 +215,8 @@ pub const Server = struct {
     };
 
     pub fn start(self: *Server) !void {
+        if (c.pipe(&self.quit) != 0) return error.PipeFailed;
+        for (self.quit) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         for (0..worker_count) |i| {
             self.workers[i] = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, work, .{self});
             self.started = i + 1;
@@ -226,8 +229,8 @@ pub const Server = struct {
         self.mu.lock();
         self.stopping = true;
         self.cv.broadcast();
-        // A worker may be waiting for the kernel's next request.
-        for (self.conns.items) |k| _ = c.shutdown(k.fd, c.SHUT.RD);
+        // Readers wait on this pipe too, and leave when it closes.
+        sys.close(self.quit[1]);
         self.mu.unlock();
         if (self.acceptor) |t| t.join();
         for (self.workers[0..self.started]) |t| t.join();
@@ -238,6 +241,7 @@ pub const Server = struct {
             self.free(r);
         }
         sys.close(self.listener);
+        sys.close(self.quit[0]);
     }
 
     fn accept(self: *Server) void {
@@ -267,7 +271,7 @@ pub const Server = struct {
                 sys.close(fd);
                 continue;
             };
-            k.* = .{ .server = self, .fd = fd, .in = .{ .fd = fd, .room = room } };
+            k.* = .{ .server = self, .fd = fd, .in = .{ .fd = fd, .room = room, .quit = self.quit[0] } };
             self.mu.lock();
             defer self.mu.unlock();
             self.conns.append(self.gpa, k) catch {
@@ -281,6 +285,7 @@ pub const Server = struct {
     const Buffered = struct {
         fd: sys.Fd,
         room: []u8,
+        quit: sys.Fd,
         at: usize = 0,
         end: usize = 0,
         fn read(self: *Buffered, out: []u8) bool {
@@ -295,8 +300,17 @@ pub const Server = struct {
                 }
                 const direct = out.len - n >= self.room.len;
                 const dst = if (direct) out[n..] else self.room;
-                const got = c.read(self.fd, dst.ptr, dst.len);
-                if (got < 0 and std.posix.errno(got) == .INTR) continue;
+                const got = c.recv(self.fd, dst.ptr, dst.len, c.MSG.DONTWAIT);
+                if (got < 0) switch (std.posix.errno(got)) {
+                    .INTR => continue,
+                    .AGAIN => {
+                        var p = [2]c.pollfd{ .{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }, .{ .fd = self.quit, .events = c.POLL.IN, .revents = 0 } };
+                        _ = c.poll(&p, 2, -1);
+                        if (p[1].revents != 0) return false;
+                        continue;
+                    },
+                    else => {},
+                };
                 if (got <= 0) return false;
                 if (direct) n += @intCast(got) else {
                     self.at = 0;
@@ -380,11 +394,19 @@ pub const Server = struct {
     fn serve(self: *Server, r: *Request, w: *Writer) void {
         const t0 = sys.nowNs();
         w.list.clearRetainingCapacity();
-        const outcome = self.answer(r, w) catch |e| switch (e) {
-            // Unreadable or unanswerable: drop the connection's request, not the daemon.
-            error.BadRequest, error.OutOfMemory => null,
+        const outcome: Outcome = self.answer(r, w) catch |e| blk: {
+            // Always answer. Never `shutdown` this socket instead: its other end is the kernel, and
+            // the call can block there for good, taking the mount and the daemon with it.
+            w.list.clearRetainingCapacity();
+            const code: u32 = if (e == error.OutOfMemory) 5 else 4; // SYSTEM_ERR, GARBAGE_ARGS
+            const xid = if (r.buf.len >= 4) std.mem.readInt(u32, r.buf[0..4], .big) else 0;
+            for ([_]u32{ 0, xid, 1, 0, 0, 0, code }) |v| w.int(v) catch {
+                self.free(r);
+                return;
+            };
+            break :blk .{ .reply = null };
         };
-        if (outcome) |o| switch (o) {
+        switch (outcome) {
             .parked => return,
             .reply => |p| {
                 std.mem.writeInt(u32, w.list.items[0..4], 0x8000_0000 | @as(u32, @intCast(w.list.items.len - 4)), .big);
@@ -396,7 +418,7 @@ pub const Server = struct {
                     _ = self.micros[@backingInt(proc)].fetchAdd(@intCast(@max(0, @divFloor(sys.nowNs() - t0, 1000))), .monotonic);
                 }
             },
-        } else _ = c.shutdown(r.conn.fd, c.SHUT.RDWR);
+        }
         self.free(r);
         if (w.list.capacity > 2 * max_record) w.list.clearAndFree(self.gpa);
     }
@@ -866,36 +888,44 @@ pub const Server = struct {
 
         fn write(x: *Op) E!void {
             const fs = x.s.fs;
-            const saved = x.in.at;
+            const first = x.in.at;
             const id = blk: {
                 const h = try x.in.bytes(64);
                 if (h.len != 16) return error.Stale;
                 break :blk std.mem.readInt(u64, h[8..16], .little);
             };
-            x.in.at = saved;
             const lock = &x.s.write_locks[id % x.s.write_locks.len];
             lock.lock();
             defer lock.unlock();
-            fs.mu.lock();
-            const n, const fd, const before = blk: {
-                defer x.unlock();
-                const n = try x.node();
-                const before = x.pre(n);
-                if (n.ghost != null) return x.writeMemory(n, before);
-                break :blk .{ n, try fs.openWrite(n), before };
-            };
-            defer sys.close(fd);
+            const args = x.in.at;
             const off = try x.in.long();
             const count = try x.in.int();
             const stable = try x.in.int();
             const data = try x.in.bytes(max_io);
             if (data.len != count) return error.BadRequest;
             if (off > std.math.maxInt(i64) - max_io) return error.Invalid;
-            try sys.pwriteAll(fd, data, off);
-            if (stable != 0) try sys.sync(fd);
+            fs.mu.lock();
+            const n, const fd, const before = blk: {
+                defer x.unlock();
+                x.in.at = first;
+                const n = try x.node();
+                const before = x.pre(n);
+                if (n.ghost != null) {
+                    x.in.at = args;
+                    return x.writeMemory(n, before);
+                }
+                break :blk .{ n, try fs.openWrite(n), before };
+            };
+            defer sys.close(fd);
+            const failed: ?sys.Error = blk: {
+                sys.pwriteAll(fd, data, off) catch |e| break :blk e;
+                if (stable != 0) sys.sync(fd) catch |e| break :blk e;
+                break :blk null;
+            };
             fs.mu.lock();
             defer fs.mu.unlock();
             fs.wrote(n);
+            if (failed) |e| return e;
             // Regenerated files are never flushed, so spare the kernel a request to flush them.
             const done = stable != 0 or Fs.isRegenerated(n);
             const w = x.w;
@@ -948,7 +978,7 @@ pub const Server = struct {
 pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random, rounds: usize) !void {
     var server = Server{ .gpa = gpa, .fs = fs, .uid = uid, .gid = 20, .listener = -1 };
     const conn = try gpa.create(Server.Conn);
-    conn.* = .{ .server = &server, .fd = -1, .in = .{ .fd = -1, .room = try gpa.alloc(u8, 16) } };
+    conn.* = .{ .server = &server, .fd = -1, .in = .{ .fd = -1, .room = try gpa.alloc(u8, 16), .quit = -1 } };
     defer conn.release();
     var out = Writer{ .list = .empty, .gpa = gpa };
     defer out.list.deinit(gpa);
@@ -1011,3 +1041,47 @@ pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random,
         server.free(r);
     }
 }
+
+/// Speaks to a running server over its socket, as the kernel does.
+pub const TestClient = struct {
+    gpa: std.mem.Allocator,
+    fd: sys.Fd,
+    xid: u32 = 100,
+
+    /// Send one record and return the reply after its xid.
+    pub fn raw(self: *TestClient, record: []const u8, out: []u8) ![]u8 {
+        var mark: [4]u8 = undefined;
+        std.mem.writeInt(u32, &mark, 0x8000_0000 | @as(u32, @intCast(record.len)), .big);
+        try sys.writeAll(self.fd, &mark);
+        try sys.writeAll(self.fd, record);
+        try self.full(&mark);
+        const n = std.mem.readInt(u32, &mark, .big) & 0x7fff_ffff;
+        if (n > out.len) return error.TooLong;
+        try self.full(out[0..n]);
+        return out[0..n];
+    }
+    fn full(self: *TestClient, out: []u8) !void {
+        var n: usize = 0;
+        while (n < out.len) {
+            if (!sys.waitReadable(self.fd, 5000)) return error.NoReply;
+            const got = c.read(self.fd, out[n..].ptr, out.len - n);
+            if (got <= 0) return error.Closed;
+            n += @intCast(got);
+        }
+    }
+    pub fn write(self: *TestClient, fs: *Fs, id: u64, off: u64, data: []const u8, out: []u8) ![]u8 {
+        var w = Writer{ .list = .empty, .gpa = self.gpa };
+        defer w.list.deinit(self.gpa);
+        self.xid += 1;
+        for ([_]u32{ self.xid, 0, 2, program, 3, @backingInt(Proc.write), 1, 20, 0, 0, c.getuid(), 20, 0, 0, 0 }) |v| try w.int(v);
+        var h: [16]u8 = undefined;
+        std.mem.writeInt(u64, h[0..8], fs.session, .little);
+        std.mem.writeInt(u64, h[8..16], id, .little);
+        try w.bytes(&h);
+        try w.long(off);
+        try w.int(@intCast(data.len));
+        try w.int(0);
+        try w.bytes(data);
+        return self.raw(w.list.items, out);
+    }
+};

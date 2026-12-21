@@ -43,6 +43,8 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `src/ws/mod.zig` Reexports the workspace modules and owns nothing. Test imports run each module under the testing allocator.
 - [FUZZ] `src/ws/nfs.zig` A request owns its bytes until answered; a parked one is handed to the fetcher and comes back through the queue exactly once. Connections are counted by the server and by each request. Descriptors close in the operation that opened them.
 - [ARG] `src/ws/mount.zig` Arguments are built in stack buffers. The kernel mount table copy is freed after the search. The mount itself belongs to the caller until detach.
+- [ARG] `src/ws/dedup.zig` The hash buffer is on the stack. Each settled file is one descriptor, closed by step. Temporary pool files are removed on every path that does not rename them into place.
+- [ARG] `src/ws/git.zig` Git output is returned to the caller, who frees it; a failed run frees its own. IndexWriter owns both buffers until deinit. Argument lists are freed after the child exits.
 
 ```text
 build.zig 7c9191f37797fb3e1c6d38cdb38cb728eda518d944a18ad4c73bd2cea5872d10
@@ -71,14 +73,16 @@ src/nfs/server.zig 8268e2749ef7a5826377680ba3d8df0d32fe66889aa932674f16a9eafe2cd
 src/root.zig 22789b5c072367d657d300e8725837c4a7a87bd5af833cd099377ad6b9d45cc2
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
 src/ws/cache.zig 68256ca9b983bf2d4bd9616ed3681f4ac74479dcf24cd4de8d46e18486252467
+src/ws/dedup.zig f4d732ce6b4caa1a97380250f83e9704a0d5d6329c37d60d21846cbbc31bf787
 src/ws/fetch.zig 92447205aa10bd62168135934946aa8fd24cdc04ea26db14ec4a471126b0770c
-src/ws/fs.zig 4d61b94d7cba8233d685bd566f4852c8d180c4d0af11a16f4fda7edd2b53cd98
-src/ws/fs_test.zig 764bd4ac421f9953ec253320d4715e0f51f78695c400ae074cab7107b2238c57
+src/ws/fs.zig 5b406923668caa323f433aa27ceb1ed31f75e079cb62b8f66f72489b62f3306b
+src/ws/fs_test.zig 8cdc5936842a465d0e113b09185fda0b98c0205ea5b2bbeee0d64e8e03bc368f
+src/ws/git.zig 071ff0e8a5ce4829823d2de56b14521f4c1cb7d2527d79e6f828df8b96e693f1
 src/ws/localgit.zig 35ff30323b37be4d79afa23ecbc5d2aab5d68fc07c573712fa8d358f63e0c36e
-src/ws/mod.zig 03746a1eda8e29388c30436bbba0f5f721e4a53fc94bd9127a8af46f7873b090
+src/ws/mod.zig de8da20f99bfaf624d36d785443ba812b9b4bd277fa70a49e9f6507c33808a18
 src/ws/mount.zig 8d040e6191ee1fbc98ec655d4920b87d1494959ad67c00f9f0ea3a137885e905
-src/ws/nfs.zig eeeeef3c469c931005a397e627462828a0ea19de971a55b713c54b957be14505
-src/ws/sys.zig 8d0900d0e99a575bd8aeea52460b6b05b20c7ac42f40de66bf35e5124f3575e2
-src/ws/tree.zig 77378c5c388856258a3bd6a5232ea7d79d27a7ebc6e9ddab4c280dea67d11a02
+src/ws/nfs.zig 8d23a6c2e93d65c5d9bdc6bc94b7d65635c09abc0be024edd160d69b0c0c8f6b
+src/ws/sys.zig 732bd660c002087e516c6c938e28082c0798724c3f31b1ddb24ef441ad9e5ea0
+src/ws/tree.zig 50f124645c8d0fe35af3dec9daf27c1ff488550e1bb1268e633e86a913127ec4
 src/ws/undo.zig c5e01904ea6a2170b8cf79d3e9b9aa42a68a5fb6942244c63fa8d8b621835dae
 ```

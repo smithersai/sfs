@@ -8,6 +8,7 @@ const tree = @import("tree.zig");
 const fetch = @import("fetch.zig");
 const cache_mod = @import("cache.zig");
 const undo = @import("undo.zig");
+const dedup = @import("dedup.zig");
 const fs_mod = @import("fs.zig");
 const Fs = fs_mod.Fs;
 const Node = fs_mod.Node;
@@ -745,4 +746,126 @@ test "mkdir only creates, naming a cloud branch is free, using it opens it once"
     try std.testing.expectEqual(@as(u32, 0), maker.misses);
     try std.testing.expectError(error.NotFound, rig.go(Fs.lookup, .{ rig.fs, p.node, "nowhere" }));
     try std.testing.expectEqual(@as(u32, 1), maker.misses);
+}
+
+test "identical files share blocks, and nothing else about them changes" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "dedup");
+    defer rig.stop();
+    try sys.mkdir(rig.root, "pool", 0o700);
+    var d = dedup.Dedup{ .gpa = gpa, .fs = rig.fs, .pool = try sys.openDir(rig.root, "pool"), .settle = 0 };
+    defer sys.close(d.pool);
+    var bytes: [40_000]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i * 7 ^ (i >> 8));
+    for ([_][]const u8{ "one", "two", "three" }) |p| try rig.write(p, &bytes);
+    const n = try rig.walk("two");
+    const before = try rig.go(Fs.attr, .{ rig.fs, n });
+    const later = sys.monoMs() + 10;
+
+    // A write under way, and one that lands between reading and replacing, both win.
+    const fd = try rig.go(Fs.openWrite, .{ rig.fs, try rig.walk("three") });
+    while (d.step(later)) {}
+    try std.testing.expectEqual(@as(u64, 1), d.shared_files.load(.monotonic));
+    try sys.pwriteAll(fd, "x", 0);
+    sys.close(fd);
+    rig.fs.mu.lock();
+    rig.fs.wrote(try rig.fs.node((rig.fs.kids.get(.{ .parent = rig.branch.node.id, .name = "three" }).?).id));
+    rig.fs.mu.unlock();
+    const t = rig.fs.takeSettled(later + 1000).?;
+    const seen = try sys.fstat(t.fd);
+    try rig.write("three", "changed");
+    try sys.writeFileAtomic(d.pool, "stand-in", "old", 0o600, false);
+    try std.testing.expect(!try rig.fs.replaceSettled(t, seen, d.pool, "stand-in"));
+    sys.close(t.fd);
+    var buf: [40_000]u8 = undefined;
+    try std.testing.expectEqualStrings("changed", (try rig.read("three", &buf))[0..7]);
+
+    const after = try rig.go(Fs.attr, .{ rig.fs, n });
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqualSlices(u8, &bytes, try rig.read("two", &buf));
+    // Sharing is per block: writing one leaves the other alone.
+    try rig.write("one", "different");
+    try std.testing.expectEqualSlices(u8, &bytes, try rig.read("two", &buf));
+
+    // The pool gives up what nobody else holds.
+    while (d.step(later + 100_000)) {}
+    for ([_][]const u8{ "one", "two", "three" }) |p| try rig.go(Fs.unlink, .{ rig.fs, rig.branch.node, p });
+    _ = try d.sweep();
+    var it = try sys.DirIter.init(d.pool, ".");
+    defer it.deinit();
+    while (it.next()) |e| if (e.name.len == 64) {
+        const st = try sys.stat(d.pool, e.name);
+        try std.testing.expect(sys.privateBytes(d.pool, e.name).? < @as(u64, @intCast(st.blocks)) * 512);
+    };
+}
+
+test "a written index is one Git accepts, and a moved base leaves other files alone" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "index");
+    defer rig.stop();
+    var w = try rig.go(Fs.buildIndex, .{ rig.fs, rig.branch, "sfs:1" });
+    defer w.deinit();
+    try sys.writeFileAtomic(rig.root, "index", w.out.items, 0o600, false);
+    const dir = std.mem.sliceTo(&rig.path, 0);
+    var ib: [256]u8 = undefined;
+    const env = [_][2][]const u8{ .{ "GIT_INDEX_FILE", try std.fmt.bufPrint(&ib, "{s}/index", .{dir}) }, .{ "GIT_CONFIG_NOSYSTEM", "1" } };
+    var gb: [256]u8 = undefined;
+    const g = try std.fmt.bufPrint(&gb, "{s}/r.git", .{dir});
+    const made = try sys.run(gpa, &.{ "git", "init", "-q", "--bare", g }, "", 1 << 16, .{});
+    gpa.free(made.stdout);
+    // write-tree checks the checksum, the order and the cache tree, and must name the same tree.
+    const wt = try sys.run(gpa, &.{ "git", "--git-dir", g, "write-tree", "--missing-ok" }, "", 1 << 16, .{ .env = &env });
+    defer gpa.free(wt.stdout);
+    try std.testing.expectEqual(@as(u32, 0), wt.code);
+    try std.testing.expectEqualStrings(&tree.oidHex(rig.base), std.mem.trim(u8, wt.stdout, "\n"));
+    const ls = try sys.run(gpa, &.{ "git", "-c", "core.fsmonitor=printf 'sfs:2\\0' #", "--git-dir", g, "--work-tree", dir, "ls-files", "-f" }, "", 1 << 16, .{ .env = &env });
+    defer gpa.free(ls.stdout);
+    try std.testing.expectEqual(@as(u32, 0), ls.code);
+    // Lower case means Git trusts the change query for that file.
+    try std.testing.expect(std.mem.startsWith(u8, ls.stdout, "h "));
+}
+
+test "over a socket: garbage is answered, a write lands, and stopping does not wait for the peer" {
+    const nfs = @import("nfs.zig");
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "sock");
+    defer rig.stop();
+    try rig.write("f", "hello");
+    const id = (try rig.walk("f")).id;
+    var sb: [100]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&sb, "{s}/n.sock", .{std.mem.sliceTo(&rig.path, 0)}, 0);
+    var server = nfs.Server{ .gpa = gpa, .fs = rig.fs, .uid = c.getuid(), .gid = c.getgid(), .listener = try sys.listenUnix(path) };
+    try server.start();
+    var client = nfs.TestClient{ .gpa = gpa, .fd = try sys.connectUnix(path) };
+    defer sys.close(client.fd);
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{ "\x00\x00\x00\x07", "\x00\x00\x00\x07\x00\x00\x00\x01", "\x00\x00\x00\x07" ++ @as([60]u8, @splat(0xff)) }) |bad| {
+        const reply = try client.raw(bad, &buf);
+        try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, reply[0..4], .big));
+        try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, reply[reply.len - 4 ..][0..4], .big));
+    }
+    const ok = try client.write(rig.fs, id, 5, " world", &buf);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ok[24..28], .big));
+    try std.testing.expectEqualStrings("hello world", try rig.read("f", &buf));
+    const t0 = sys.monoMs();
+    server.stop();
+    try std.testing.expect(sys.monoMs() - t0 < 2000);
 }

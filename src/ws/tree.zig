@@ -140,7 +140,7 @@ pub fn validName(name: []const u8) bool {
     return std.mem.indexOfAny(u8, name, "/\x00") == null and std.unicode.utf8ValidateSlice(name);
 }
 
-fn gitOrder(_: void, a: Entry, b: Entry) bool {
+pub fn gitOrder(_: void, a: Entry, b: Entry) bool {
     const n = @min(a.name.len, b.name.len);
     switch (std.mem.order(u8, a.name[0..n], b.name[0..n])) {
         .lt => return true,

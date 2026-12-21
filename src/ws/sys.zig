@@ -242,6 +242,30 @@ pub fn clone(src_dir: Fd, src: [:0]const u8, dst_dir: Fd, dst: [:0]const u8) Err
     }
 }
 
+extern "c" fn fclonefileat(src: c_int, dst_dir: c_int, dst: [*:0]const u8, flags: u32) c_int;
+/// Clone an open file. Only for volumes that share blocks.
+pub fn cloneFd(src: Fd, dst_dir: Fd, dst: [:0]const u8) Error!void {
+    try step();
+    const rc = fclonefileat(src, dst_dir, dst.ptr, 0);
+    if (rc != 0) return errnoError(posix.errno(rc));
+}
+
+const AttrList = extern struct { count: u16 = 5, reserved: u16 = 0, common: u32 = 0, vol: u32 = 0, dir: u32 = 0, file: u32 = 0, fork: u32 = 0 };
+extern "c" fn getattrlistat(dir: c_int, path: [*:0]const u8, list: *const AttrList, buf: *anyopaque, size: usize, options: c_ulong) c_int;
+/// Bytes that deleting this file would give back. Null when the volume cannot say.
+pub fn privateBytes(dir: Fd, path: [:0]const u8) ?u64 {
+    var out: [12]u8 = undefined;
+    const list = AttrList{ .fork = 0x8 }; // ATTR_CMNEXT_PRIVATESIZE
+    if (getattrlistat(dir, path.ptr, &list, &out, out.len, 0x21) != 0) return null; // NOFOLLOW | ATTR_CMN_EXTENDED
+    return std.math.cast(u64, std.mem.readInt(i64, out[4..12], .little));
+}
+
+extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
+/// Run the calling thread after everything a person waits for.
+pub fn lowPriority() void {
+    _ = pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
+}
+
 pub fn writeAll(fd: Fd, bytes: []const u8) Error!void {
     var off: usize = 0;
     while (off < bytes.len) {
