@@ -8,6 +8,7 @@ Before replacing a changed digest from `python3 scripts/check-memory-audit.py --
 trace acquisition through failure, transfer and final release and revise the row.
 
 - [ARG] `build.zig` Build graph owns generated steps and artifact processes until builder teardown.
+- [ARG] `scripts/https-probe.zig` Test-only process joins its request threads before client teardown and frees each response body in the loop that received it.
 - [ARG] `scripts/fuse-helper-probe.zig` Probe process owns helper results for the mount lifecycle. Never transfer an unverified target to cleanup.
 - [TEST] `src/core/journal.zig` A bounded journal copies event paths and releases the event list and owned strings on teardown. Allocation loss marks the observation incomplete.
 - [TEST] `src/local_snapshot.zig` Temporary directory names, source buffers and entries expire after traversal. Partial walks return acquired pins. Completed captures transfer manifest bytes and pins together to the caller.
@@ -22,6 +23,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [FUZZ] `src/fuse/linux.zig` Packet fields borrow the request. Dispatch replies need independent storage until write completes. Device lifetime spans the dispatch loop. Observation borrows paths synchronously under the dispatch lock.
 - [ARG] `src/fuse/mount_helper.zig` Child pidfd controls kill and reap. Reject paths close received rights. Only a proven source and mount ID authorize unmount. Close probe descriptors after statx.
 - [FUZZ] `src/http_client.zig` Framing views borrow response bytes. Decoded body ownership crosses the client boundary and sockets must close on parse errors.
+- [TEST] `src/hub_http.zig` Each request owns its head buffer, framer and connection. The connection closes or enters the pool on every exit, and only the decoded body transfers to the caller. The testing allocator covers loopback success, retry, timeout and cancel paths. Handshake secrets and the head buffer are wiped. By inspection only: a name lookup that outlives its caller frees its own C-allocated record, and system roots stay loaded until client teardown.
 - [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown must stop serving before destroying shared VFS state. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache.
 - [FUZZ] `src/nfs/server.zig` RPC fields borrow record bytes. Reply storage must remain live through TCP writes and be reclaimed per request. View exports validate a borrowed mount path and return handles backed by the inode table.
 - [ARG] `src/root.zig` Exporting server modules does not transfer ownership of daemon state or descriptors. Snapshot test imports own no persistent buffers.
@@ -30,8 +32,9 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `src/fuzz.zig` Disk spill adapter borrows the store. Destroy replay overlays before store teardown and free oracle buffers independently.
 
 ```text
-build.zig b294fb5a1f328aa0150aea902fd5d02004d96d1e2a18dabf150c39b851c94b38
+build.zig 5a6aecc372b05683b1ed2503b6b165c1587d87089714bfbcfa7507411ac1ece6
 scripts/fuse-helper-probe.zig e42218c7034ff63020dd2bd07bd3b2f69fecf80eaf0672f55f732047dd518c37
+scripts/https-probe.zig 27aceae5c0fe64a7b36d8260a35b4c144cb2d1ec6399adcc5f76af9a2e1ae246
 src/bench.zig bbf6304e797b3277069eb32c7af093e6868d0c7cda5d6c1e6a34a6a70a6775e8
 src/core/journal.zig ce180346320950b39e43b2ab5a36aaadc9af368992ff3c5f125ab932bf026a87
 src/core/manifest.zig 43fbcd0fb487ccaf9f5acd3f6021f861b7545e1f948e64a9bc387e35524ef63f
@@ -45,10 +48,11 @@ src/disk_store.zig 0982d730e13427b9400e158f368e06f8d948c57a0ddd6fac4e786bb5f3b5b
 src/fuse/linux.zig 53b1b2e587529aa8fa5790521ad84024605fd75b4961e49236c62c3844822d5c
 src/fuse/mount_helper.zig 1b18da130bc36c9b144ff490255d0b4215a33666facd68eeecf1aec3b875eb96
 src/fuzz.zig 9c3f2f1ba7a0c848b059fbd8e97b154bcb6aa95ba92c131f0cf12bcde83ad3ff
-src/http_client.zig 3413404c9ecd99708d6153adbdb4beb192dd3ab42a317705ca502db423251285
+src/http_client.zig 839d526f9be006bd760ac1e78b65c5c1df8d0a9b0e3de37284605b4362444bc4
+src/hub_http.zig 31ae4e2055e2a6db76d6cf4dc5b1bcfc4a1f2d602ce62f8d4ddedcd2eaba61cf
 src/local_snapshot.zig f84f5867c2afb0550d0884e88b92db07ed7d1bf00cce213ba24f3fc4b5ce60da
 src/main.zig 9e366ebfd48a38d28d094a60b998c24c11bfa6b2b9a11e5514c0781890c33a4f
 src/nfs/server.zig 8268e2749ef7a5826377680ba3d8df0d32fe66889aa932674f16a9eafe2cd8c6
-src/root.zig 0fa098c873cff9e02d6f63efbc4e4f2cc47d696c2aa9f8f9e9e797a9410bde5d
+src/root.zig fe089073e322ecfb7f9eb736c9ac37b9660de592fef85855dae47a9e50782da8
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
 ```

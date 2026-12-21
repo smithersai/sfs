@@ -105,6 +105,20 @@ pub fn build(b: *std.Build) void {
     const probe_run = b.step("test-kernel", "Run real Linux FUSE lifecycle checks (requires UID1000 and distro fuse3)");
     probe_run.dependOn(&b.addRunArtifact(kernel_probe).step);
 
+    // Driven by scripts/test-https-client.mjs against a local TLS server
+    const https_probe = b.addExecutable(.{
+        .name = "sfs-https-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/https-probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "sfs", .module = sfs_mod }},
+        }),
+    });
+    const https_probe_step = b.step("probe-https", "Build the HTTPS client probe used by scripts/test-https-client.mjs");
+    https_probe_step.dependOn(&b.addInstallArtifact(https_probe, .{}).step);
+
     // Multi-seed state-machine + wire-protocol fuzzer (`zig build fuzz`)
     const fuzz_exe = b.addExecutable(.{
         .name = "sfs-fuzz",
