@@ -917,6 +917,22 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             try w.writeWccData(from_ino, vfs.getattr(from_dir) catch null);
             try w.writeWccData(to_ino, vfs.getattr(to_dir) catch null);
         },
+        15 => {
+            // LINK is refused: the overlay has no hard links, and FSINFO and PATHCONF say so.
+            // RFC 1813 §3.3.15: LINK3resfail is the file's post_op_attr, then the directory's
+            // wcc_data. Without them the client cannot decode the refusal.
+            const file_ino = r.readFhInoFor(vfs.instance_id) catch 0;
+            const dir_ino = r.readFhInoFor(vfs.instance_id) catch 0;
+            const file_path = vfs.pathForInode(file_ino);
+            const dir_path = vfs.pathForInode(dir_ino);
+            try w.writeU32(if (file_path == null or dir_path == null) NFS3ERR_STALE else NFS3ERR_NOTSUPP);
+            if (file_path) |path| {
+                try w.writePostOpAttrClock(file_ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+            } else try w.writePostOpAttr(0, null);
+            if (dir_path) |path| {
+                try w.writeWccDataClock(dir_ino, vfs.getattr(path) catch null, vfs.mutationClock(path));
+            } else try w.writeWccData(0, null);
+        },
         16, 17 => {
             // READDIR (16) and READDIRPLUS (17) with real `maxcount` pagination & continuation cookies
             const is_plus = proc == 17;
@@ -1614,4 +1630,44 @@ test "root may call MOUNT and no NFS file procedure" {
     const owner = try testCall(&vfs, PROG_NFS, 1, 501, root.buf.items);
     defer alloc.free(owner.reply);
     try std.testing.expect(!owner.denied and owner.status == NFS3_OK);
+}
+
+test "LINK is refused with the attributes of the file, then of the directory" {
+    const alloc = std.testing.allocator;
+    var ctx: u8 = 0;
+    var vfs = try TestSource.vfs(&ctx);
+    defer vfs.deinit();
+    const dir = try vfs.internInode("smithersai/demo");
+    const file = try vfs.internInode("smithersai/demo/hello.txt");
+    const gone: u64 = 999;
+    for ([_]struct { file: u64, dir: u64, status: u32 }{
+        .{ .file = file, .dir = dir, .status = NFS3ERR_NOTSUPP },
+        .{ .file = gone, .dir = dir, .status = NFS3ERR_STALE },
+        .{ .file = file, .dir = gone, .status = NFS3ERR_STALE },
+    }) |case| {
+        var args = XdrWriter{ .allocator = alloc };
+        defer args.deinit();
+        try args.writeFhInoFor(vfs.instance_id, case.file);
+        try args.writeFhInoFor(vfs.instance_id, case.dir);
+        try args.writeOpaque("again.txt");
+        const got = try testCall(&vfs, PROG_NFS, 15, null, args.buf.items);
+        defer alloc.free(got.reply);
+        try std.testing.expectEqual(case.status, got.status);
+        var r = XdrReader{ .buf = got.reply, .pos = got.rest };
+        try expectPostOpAttr(&r, NF3REG, if (case.file == gone) null else file);
+        try std.testing.expectEqual(@as(u32, 0), try r.readU32()); // wcc_data.before: not recorded
+        try expectPostOpAttr(&r, NF3DIR, if (case.dir == gone) null else dir);
+        try std.testing.expectEqual(got.reply.len, r.pos);
+    }
+}
+
+/// Reads a post_op_attr. `ino` null means the attributes must be absent.
+fn expectPostOpAttr(r: *XdrReader, kind: u32, ino: ?u64) !void {
+    try std.testing.expectEqual(@as(u32, @intFromBool(ino != null)), try r.readU32());
+    const expected = ino orelse return;
+    const attr = r.pos;
+    try std.testing.expectEqual(kind, try r.readU32()); // fattr3.type
+    r.pos = attr + 52; // type, mode, nlink, uid, gid, size, used, rdev and fsid come first
+    try std.testing.expectEqual(expected, try r.readU64()); // fattr3.fileid
+    r.pos = attr + 84;
 }
