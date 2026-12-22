@@ -133,6 +133,7 @@ pub const LocalGit = struct {
             healthy = true;
             if (!std.mem.eql(u8, got_kind, "tree")) return error.Corrupt;
             raw.items.len = size;
+            if (!std.mem.eql(u8, &tree.hashObject("tree", raw.items), &oid)) return error.Corrupt;
         }
         // Parse raw Git tree format: `<octal mode> <name>\0<20-byte oid>`.
         var entries: std.ArrayListUnmanaged(tree.Entry) = .empty;
@@ -147,6 +148,8 @@ pub const LocalGit = struct {
             const nul = std.mem.indexOfScalarPos(u8, data, sp + 1, 0) orelse return error.Corrupt;
             if (nul + 21 > data.len) return error.Corrupt;
             const name = data[sp + 1 .. nul];
+            // Names become paths on this machine, and anyone may have written the tree.
+            if (!tree.validName(name)) return error.Corrupt;
             const child_oid: Oid = data[nul + 1 ..][0..20].*;
             const kind: tree.Kind = switch (mode & 0o170000) {
                 0o100000 => .file,
@@ -164,6 +167,8 @@ pub const LocalGit = struct {
             var ck = self.acquireCheck() catch return error.Io;
             var healthy = false;
             defer self.releaseCheck(&ck, healthy);
+            // A file whose contents are missing must not look like an empty one.
+            var gone = false;
             var i: usize = 0;
             while (i < need_size.items.len) {
                 const n: usize = @min(need_size.items.len - i, 128);
@@ -176,11 +181,15 @@ pub const LocalGit = struct {
                 for (need_size.items[i..][0..n]) |idx| {
                     var hdr: [128]u8 = undefined;
                     const line = ck.readLine(&hdr) orelse return error.Io;
-                    entries.items[idx].size = std.fmt.parseInt(u64, line, 10) catch 0;
+                    entries.items[idx].size = std.fmt.parseInt(u64, line, 10) catch blk: {
+                        gone = true;
+                        break :blk 0;
+                    };
                 }
                 i += n;
             }
             healthy = true;
+            if (gone) return error.NotFound;
         }
         try sink.treeFn(sink.ctx, oid, entries.items, data);
     }
@@ -214,7 +223,7 @@ pub const LocalGit = struct {
             while (!std.mem.eql(u8, stack.items[stack.items.len - 1].path, parent)) {
                 if (stack.items.len == 1) return error.Corrupt;
                 const top = &stack.items[stack.items.len - 1];
-                try sink.treeFn(sink.ctx, top.oid, top.entries.items, "");
+                try self.give(top.oid, top.entries.items, sink);
                 top.entries.deinit(self.gpa);
                 stack.items.len -= 1;
             }
@@ -223,10 +232,18 @@ pub const LocalGit = struct {
         }
         while (stack.items.len > 0) {
             const top = &stack.items[stack.items.len - 1];
-            try sink.treeFn(sink.ctx, top.oid, top.entries.items, "");
+            try self.give(top.oid, top.entries.items, sink);
             top.entries.deinit(self.gpa);
             stack.items.len -= 1;
         }
+    }
+
+    /// Hand on a directory whose entries are what its name says.
+    fn give(self: *LocalGit, oid: Oid, entries: []tree.Entry, sink: tree.Sink) fetch.Error!void {
+        const object = try tree.encodeTree(self.gpa, entries);
+        defer self.gpa.free(object);
+        if (!std.mem.eql(u8, &tree.hashObject("tree", object), &oid)) return error.Corrupt;
+        try sink.treeFn(sink.ctx, oid, entries, object);
     }
 
     /// `<mode> <type> <oid> <size or ->\t<path>`
@@ -236,7 +253,7 @@ pub const LocalGit = struct {
         const mode = std.fmt.parseInt(u32, it.next() orelse return null, 8) catch return null;
         _ = it.next() orelse return null;
         const oid = tree.parseOid(it.next() orelse return null) orelse return null;
-        const size = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch 0;
+        const text = it.next() orelse return null;
         const kind: tree.Kind = switch (mode & 0o170000) {
             0o100000 => .file,
             0o040000 => .dir,
@@ -244,6 +261,8 @@ pub const LocalGit = struct {
             0o160000 => .submodule,
             else => return null,
         };
+        // Git says BAD for contents it does not have; that is not an empty file.
+        const size = std.fmt.parseInt(u64, text, 10) catch if (kind == .file or kind == .symlink) return null else 0;
         return .{ .{ .name = "", .kind = kind, .mode = mode, .size = size, .oid = oid }, line[tab + 1 ..] };
     }
 
@@ -421,4 +440,28 @@ test "lists trees and streams contents from a real repository" {
     try std.testing.expectError(error.NotFound, p.vt.blobs(p.ctx, &.{.{ .oid = tree.hashObject("blob", "absent"), .size = 6 }}, &cache));
     try p.vt.blobs(p.ctx, seen.wants.items[0..1], &cache);
     try std.testing.expectEqual(@as(usize, 1), lg.idle.items.len);
+
+    // A tree that Git stored but that names a way out of its folder, or contents nobody has.
+    const blob = seen.wants.items[0].oid;
+    const absent = tree.hashObject("blob", "absent");
+    for ([_]struct { name: []const u8, oid: Oid }{
+        .{ .name = "..", .oid = blob },       .{ .name = "../../out", .oid = blob },
+        .{ .name = ".GIT", .oid = blob },     .{ .name = "a/b", .oid = blob },
+        .{ .name = "absent", .oid = absent },
+    }) |bad| {
+        const raw = try std.mem.concat(gpa, u8, &.{ "100644 ", bad.name, "\x00", &bad.oid });
+        defer gpa.free(raw);
+        try sys.writeFileAtomic(dir, "raw", raw, 0o644, false);
+        gpa.free(try git(gpa, root, &.{ "hash-object", "-t", "tree", "-w", "--literally", "../raw" }));
+        for ([_]bool{ false, true }) |deep| {
+            var none = Seen{ .gpa = gpa };
+            defer none.wants.deinit(gpa);
+            if (p.vt.list(p.ctx, tree.hashObject("tree", raw), deep, .{ .ctx = &none, .treeFn = Seen.take })) |_| {
+                std.debug.print("accepted {s}\n", .{bad.name});
+                return error.Accepted;
+            } else |_| {}
+            try std.testing.expectEqual(@as(usize, 0), none.trees);
+        }
+    }
+    try p.vt.list(p.ctx, root_oid, false, .{ .ctx = &one, .treeFn = Seen.take });
 }

@@ -78,7 +78,7 @@ pub const Project = struct {
 /// Bounded LRU pool of open O_RDWR descriptors for recently created/written files in one branch.
 /// Each descriptor is owned exclusively by either this cache or one active NFS operation.
 pub const FdCache = struct {
-    slots: [64]Slot = @splat(.{}),
+    slots: [32]Slot = @splat(.{}),
     tick: u64 = 0,
 
     const Slot = struct { node_id: u64 = 0, fd: sys.Fd = -1, used: u64 = 0 };
@@ -94,25 +94,18 @@ pub const FdCache = struct {
 
     pub fn put(self: *FdCache, node_id: u64, fd: sys.Fd) void {
         self.tick += 1;
-        var victim: usize = 0;
-        var oldest: u64 = std.math.maxInt(u64);
-        for (&self.slots, 0..) |*s, i| {
-            if (s.fd >= 0 and s.node_id == node_id) {
-                sys.close(s.fd);
-                s.* = .{ .node_id = node_id, .fd = fd, .used = self.tick };
-                return;
-            }
+        // One slot for each file: `evict` must leave no second descriptor behind.
+        self.evict(node_id);
+        var victim = &self.slots[0];
+        for (&self.slots) |*s| {
             if (s.fd < 0) {
-                s.* = .{ .node_id = node_id, .fd = fd, .used = self.tick };
-                return;
+                victim = s;
+                break;
             }
-            if (s.used < oldest) {
-                oldest = s.used;
-                victim = i;
-            }
+            if (s.used < victim.used) victim = s;
         }
-        sys.close(self.slots[victim].fd);
-        self.slots[victim] = .{ .node_id = node_id, .fd = fd, .used = self.tick };
+        if (victim.fd >= 0) sys.close(victim.fd);
+        victim.* = .{ .node_id = node_id, .fd = fd, .used = self.tick };
     }
 
     pub fn evict(self: *FdCache, node_id: u64) void {
@@ -665,7 +658,9 @@ pub const Fs = struct {
         if (n.regen != .unknown) return n.regen == .yes;
         var p: *const Node = n;
         var yes = false;
+        var known = true;
         while (p.kind == .inner) : (p = p.parent.?) {
+            if (p.parent.?.ds == null and isScratchName(p.name)) known = false; // `generated` guesses
             if (p.regen != .unknown) {
                 yes = p.regen == .yes;
                 break;
@@ -675,7 +670,7 @@ pub const Fs = struct {
                 break;
             }
         }
-        n.regen = if (yes) .yes else .no;
+        if (yes or known) n.regen = if (yes) .yes else .no;
         return yes;
     }
 
@@ -826,28 +821,23 @@ pub const Fs = struct {
             out.low = r;
         }
         if (ds.native) {
-            const known = b.kids.get(.{ .parent = dir.id, .name = name });
-            out.up = if (known) |k| k.st else null;
-            if (out.up == null) {
-                const ascii = isAscii(name);
-                const loc = if (ascii) ds.local.get(key) else null;
-                if (!ascii or loc != null) {
-                    const lookup_name = if (loc) |l| l.spelled else name;
-                    if (loc) |l| {
-                        out.name = l.spelled;
-                        if (known == null) if (b.kids.get(.{ .parent = dir.id, .name = l.spelled })) |k2| {
-                            out.up = k2.st;
-                        };
-                    }
-                    if (out.up == null) {
-                        var pb: PathBuf = undefined;
-                        if (sys.stat(b.upper, try childPath(dir, "", lookup_name, &pb))) |st| {
-                            out.up = st;
-                            if (known) |k| remember(k, st) else if (loc) |l| if (b.kids.get(.{ .parent = dir.id, .name = l.spelled })) |k2| remember(k2, st);
-                        } else |e| switch (e) {
-                            error.NotFound, error.NotDir => {},
-                            else => return e,
-                        }
+            // The spelling on disk comes first, known or not: two spellings would be two nodes, each
+            // with a size of its own. `local` knows every name whose case it can compare.
+            const ascii = isAscii(name);
+            const loc = if (ascii) ds.local.get(key) else null;
+            if (loc) |l| out.name = l.spelled;
+            if (!ascii or loc != null) {
+                const stored = if (loc) |l| l.spelled else name;
+                const known = b.kids.get(.{ .parent = dir.id, .name = stored });
+                out.up = if (known) |k| k.st else null;
+                if (out.up == null) {
+                    var pb: PathBuf = undefined;
+                    if (sys.stat(b.upper, try childPath(dir, "", stored, &pb))) |st| {
+                        out.up = st;
+                        if (known) |k| remember(k, st);
+                    } else |e| switch (e) {
+                        error.NotFound, error.NotDir => {},
+                        else => return e,
                     }
                 }
             }
@@ -1691,10 +1681,11 @@ pub const Fs = struct {
         self.wroteInternal(n, null);
     }
 
-    /// Variant of `wrote` for NFS WRITE: caches the unlocked `fstat(fd)` result so WCC executes 0
-    /// `fstatat`s under lock, and returns `fd` to `b.fd_cache` when reusable.
-    pub fn wroteWithStat(self: *Fs, n: *Node, post_st: ?sys.Stat, fd: sys.Fd, keep_fd: bool) void {
-        self.wroteInternal(n, post_st);
+    /// Variant of `wrote` for NFS WRITE: takes the attributes from `fd` and returns it to
+    /// `b.fd_cache` when reusable. It looks at them under the lock, because a mode or a size set
+    /// while the bytes were written must not be overwritten by what was true before.
+    pub fn wroteThrough(self: *Fs, n: *Node, fd: sys.Fd, keep_fd: bool) void {
+        self.wroteInternal(n, if (keep_fd) sys.fstat(fd) catch null else null);
         if (keep_fd and !n.dead and n.branch != null) {
             n.branch.?.fd_cache.put(n.id, fd);
         } else {
@@ -1706,6 +1697,7 @@ pub const Fs = struct {
         n.writers -= 1;
         self.unsettle(n);
         const b = n.branch orelse return;
+        b.edit_clock += 1; // also for a file already noted, so nobody keeps an answer from before
         if (post_st) |st| remember(n, st) else n.st = null;
         if (n.dead or n.kind != .inner) return;
         if (n.noted > b.asked and n.noted > 0 and b.last_kind == .mark) return;
@@ -1950,6 +1942,7 @@ pub const Fs = struct {
                 return sys.errnoError(std.posix.errno(rc));
             }
         }
+        errdefer if (cached_fd) |fd| b.fd_cache.put(n.id, fd);
         if (need_mode) {
             const m: c.mode_t = @intCast(set.mode.? & 0o777);
             if (m & 0o200 == 0) {
@@ -1960,23 +1953,13 @@ pub const Fs = struct {
             }
             try sys.chmod(b.upper, path, m);
         }
-        if (need_mtime) {
-            errdefer if (cached_fd) |fd| b.fd_cache.put(n.id, fd);
-            try sys.setMtime(b.upper, path, set.mtime_ns.?);
-        }
+        if (need_mtime) try sys.setMtime(b.upper, path, set.mtime_ns.?);
         if (cached_fd) |fd| {
             if (sys.fstat(fd)) |st| remember(n, st) else |_| n.st = null;
             b.fd_cache.put(n.id, fd);
-        } else if (ch.up) |st0| {
-            // Update cached stat in place when only mode/mtime changed on a single-link entry.
-            if (!n.is_linked and (kind != .file or st0.nlink == 1)) {
-                var st = st0;
-                if (need_mode) st.mode = (st.mode & ~@as(@TypeOf(st.mode), 0o777)) | @as(@TypeOf(st.mode), @intCast(set.mode.? & 0o777));
-                if (need_mtime) st.mtimespec = sys.nsToSpec(set.mtime_ns.?);
-                n.st = st;
-            } else n.st = null;
         } else {
-            n.st = null;
+            // Ask again: the time of the change moved too, and Git compares it.
+            if (sys.stat(b.upper, path)) |st| remember(n, st) else |_| n.st = null;
         }
         if (ch.up == null) self.changed(dir, n.name, false) else self.changedAttr(dir, n.name);
         n.noted = 0;
@@ -2411,12 +2394,17 @@ pub const Fs = struct {
         const dir = n.parent.?;
         if (isScratch(dir, n.name)) return .{ .fd = null, .cached = false };
         const b = n.branch.?;
-        if (b.fd_cache.take(n.id)) |fd| return .{ .fd = fd, .cached = true };
+        if (b.fd_cache.take(n.id)) |fd| {
+            // Counts as a writer, so nobody puts another file in place while the descriptor is out.
+            n.writers += 1;
+            return .{ .fd = fd, .cached = true };
+        }
         return .{ .fd = try self.openForSync(n), .cached = false };
     }
 
-    pub fn returnSyncFd(_: *Fs, n: *Node, fd: sys.Fd, cached: bool) void {
-        if (cached and !n.dead and n.branch != null) {
+    pub fn returnSyncFd(_: *Fs, n: *Node, fd: sys.Fd, cached: bool, good: bool) void {
+        if (cached) n.writers -= 1;
+        if (cached and good and !n.dead and n.branch != null) {
             n.branch.?.fd_cache.put(n.id, fd);
         } else {
             sys.close(fd);

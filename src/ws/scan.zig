@@ -249,5 +249,23 @@ fn holds(upper: sys.Fd, k: Candidate) bool {
         off += n;
     }
     const now = sys.fstat(fd) catch return false;
+    // Bytes added behind the ones just read, or written over them, make it another file.
+    if (now.size != k.st.size or sys.specToNs(now.mtimespec) != sys.specToNs(k.st.mtimespec)) return false;
     return off == size and now.ino == k.st.ino and std.mem.eql(u8, &h.finalResult(), &k.want);
+}
+
+test "a file that grew since it was seen is not the one that was seen" {
+    var nb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&nb, "/private/tmp/sfs-scan-{d}", .{c.getpid()}, 0);
+    try sys.mkdir(c.AT.FDCWD, root, 0o700);
+    defer sys.removeTree(c.AT.FDCWD, root) catch {};
+    const dir = try sys.openDir(c.AT.FDCWD, root);
+    defer sys.close(dir);
+    try sys.writeFileAtomic(dir, "f", "seen", 0o644, false);
+    const k = Candidate{ .path = "f", .st = try sys.stat(dir, "f"), .want = tree.hashObject("blob", "seen") };
+    try std.testing.expect(holds(dir, k));
+    const fd = try sys.open(dir, "f", .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+    defer sys.close(fd);
+    try sys.writeAll(fd, " and more");
+    try std.testing.expect(!holds(dir, k));
 }

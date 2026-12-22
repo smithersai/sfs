@@ -1102,3 +1102,83 @@ pub fn hostileClient(gpa: std.mem.Allocator, seed: u64, rounds: usize) !void {
     const ok = try client.write(rig.fs, calls.file, 0, "still here", buf);
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ok[24..28], .big));
 }
+
+test "a kept descriptor never outlives the file it was opened for" {
+    var cache = fs_mod.FdCache{};
+    defer cache.evictAll();
+    const open = struct {
+        fn open() !sys.Fd {
+            return sys.open(c.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        }
+    }.open;
+    cache.put(1, try open());
+    cache.put(2, try open());
+    cache.evict(1); // a free slot before the one that holds 2
+    cache.put(2, try open());
+    cache.evict(2);
+    try std.testing.expectEqual(@as(?sys.Fd, null), cache.take(2));
+}
+
+test "writes, modes and flushes that cross each other" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.trees.deinit(gpa);
+        mem.blobs.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "cross");
+    defer rig.stop();
+
+    // A mode set while bytes are on their way stays set.
+    const n = try rig.go(Fs.create, .{ rig.fs, rig.branch.node, "tool", 0o644, false });
+    const fd = try rig.go(Fs.openWriteCached, .{ rig.fs, n });
+    try sys.pwriteAll(fd, "12345", 0);
+    try rig.go(Fs.setattr, .{ rig.fs, n, Fs.Set{ .mode = 0o755 } });
+    rig.fs.mu.lock();
+    rig.fs.wroteThrough(n, fd, true);
+    rig.fs.mu.unlock();
+    const a = try rig.go(Fs.attr, .{ rig.fs, n });
+    try std.testing.expectEqual(@as(u32, 0o755), a.mode & 0o777);
+    try std.testing.expectEqual(@as(u64, 5), a.size);
+    const real = try sys.stat(rig.branch.upper, "tool");
+    try std.testing.expectEqual(@as(u32, 0o755), @as(u32, real.mode) & 0o777);
+
+    // While a flush holds the file's descriptor, nobody puts another file in its place: the next
+    // write would go to the old one.
+    const taken = try rig.go(Fs.takeForSync, .{ rig.fs, n });
+    try std.testing.expect(taken.cached);
+    try std.testing.expectEqual(@as(?Fs.Settled, null), rig.fs.takeSettled(sys.monoMs() + 1000));
+    rig.fs.mu.lock();
+    rig.fs.returnSyncFd(n, taken.fd.?, taken.cached, true);
+    rig.fs.mu.unlock();
+    const t = rig.fs.takeSettled(sys.monoMs() + 1000).?;
+    sys.close(t.fd);
+}
+
+test "attributes after a cut and a mode in one request, and one node for two spellings" {
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.trees.deinit(gpa);
+        mem.blobs.deinit(gpa);
+        mem.arena.deinit();
+    }
+    const base = try mem.dir(&.{try mem.file("Foo", "base")});
+    var rig = try Rig.start(gpa, &mem, base, "spell");
+    defer rig.stop();
+    try sys.writeFileAtomic(rig.branch.upper, "foo", "1", 0o644, false);
+
+    const first = try rig.walk("foo");
+    try std.testing.expectEqualStrings("foo", first.name);
+    for ([_][]const u8{ "foo", "Foo", "FOO", "foo" }) |p| try std.testing.expectEqual(first, try rig.walk(p));
+
+    try rig.write("cut", "12345678");
+    const n = try rig.walk("cut");
+    try rig.go(Fs.setattr, .{ rig.fs, n, Fs.Set{ .size = 0, .mode = 0o444 } });
+    const a = try rig.go(Fs.attr, .{ rig.fs, n });
+    try std.testing.expectEqual(@as(u64, 0), a.size);
+    try std.testing.expectEqual(@as(u32, 0o444), a.mode & 0o777);
+    const real = try sys.stat(rig.branch.upper, "cut");
+    try std.testing.expectEqual(@as(i64, 0), real.size);
+}

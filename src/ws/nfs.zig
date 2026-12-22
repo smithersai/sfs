@@ -1010,15 +1010,13 @@ pub const Server = struct {
                 if (stable != 0) sys.sync(fd) catch |e| break :blk e;
                 break :blk null;
             };
-            // Read updated attributes from the open descriptor outside any engine lock.
-            const post_st: ?sys.Stat = if (failed == null) sys.fstat(fd) catch null else null;
             const guard = Guard.acquire(fs, id, null);
             defer guard.release(x);
             const n = fs.node(id) catch {
                 sys.close(fd);
                 return error.Stale;
             };
-            fs.wroteWithStat(n, post_st, fd, failed == null);
+            fs.wroteThrough(n, fd, failed == null);
             if (failed) |e| return e;
             // Regenerated files are never flushed, so spare the kernel a request to flush them.
             const done = stable != 0 or Fs.isRegenerated(n);
@@ -1064,7 +1062,7 @@ pub const Server = struct {
             defer guard.release(x);
             const n_opt = fs.node(first.id) catch null;
             if (taken.fd) |f| {
-                if (n_opt) |n| fs.returnSyncFd(n, f, taken.cached and sync_err == null) else sys.close(f);
+                if (n_opt) |n| fs.returnSyncFd(n, f, taken.cached, sync_err == null) else sys.close(f);
             }
             if (sync_err) |e| return e;
             const n = n_opt orelse return error.Stale;

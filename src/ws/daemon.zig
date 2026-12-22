@@ -290,11 +290,21 @@ pub fn serve(gpa: std.mem.Allocator, paths: Paths, out: sys.Fd) !void {
     };
 }
 
+/// A login session allows 256 open files. Each branch folder needs up to 40.
+fn raiseFileLimit() void {
+    var l = std.posix.getrlimit(.NOFILE) catch return;
+    const want: @TypeOf(l.cur) = @min(l.max, 10_240); // the most that macOS takes from everyone
+    if (l.cur >= want) return;
+    l.cur = want;
+    std.posix.setrlimit(.NOFILE, l) catch |e| std.log.warn("only {d} files may be open at once: {t}", .{ l.cur, e });
+}
+
 fn run(gpa: std.mem.Allocator, paths: Paths, out: sys.Fd, fault: *workspace.Fault) !void {
     // The caller's folder may be deleted, or lie in our own mount, and Git fails without one.
     if (c.chdir("/") != 0) return error.Io;
     // Programs apply their own mask before they ask for a mode; ours would be a second one.
     _ = c.umask(0);
+    raiseFileLimit();
     sys.mkdirp(c.AT.FDCWD, paths.home, 0o700) catch |e| if (e != error.Exists) return e;
     const home = try sys.openDir(c.AT.FDCWD, paths.home);
     const lock = try sys.open(home, "lock", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);

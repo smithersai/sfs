@@ -104,8 +104,11 @@ pub const RwLock = struct {
                 }
                 continue;
             }
-            if ((s & waiting_bit) == 0) {
+            if (s & waiting_bit == 0) {
+                // The last reader may have left between the load and here, without a reason to wake
+                // anyone. Only a holder seen together with the bit is sure to.
                 _ = self.state.fetchOr(waiting_bit, .monotonic);
+                continue;
             }
             self.cv.wait(&self.mu);
         }
@@ -1020,4 +1023,46 @@ pub fn volume(fd: Fd) ?Volume {
     var s: Statfs = undefined;
     if (fstatfs(fd, &s) != 0) return null;
     return .{ .total = s.blocks * s.bsize, .free = s.bfree * s.bsize, .available = s.bavail * s.bsize, .files = s.files, .files_free = s.ffree };
+}
+
+test "a lock with readers and writers never sleeps on nobody" {
+    const Work = struct {
+        rw: RwLock = .{},
+        a: u64 = 0,
+        b: u64 = 0,
+        torn: std.atomic.Value(u32) = .init(0),
+        done: std.atomic.Value(u32) = .init(0),
+        fn read(w: *@This()) void {
+            for (0..60_000) |_| {
+                w.rw.rlock();
+                if (w.a != w.b) _ = w.torn.fetchAdd(1, .monotonic);
+                w.rw.runlock();
+            }
+            _ = w.done.fetchAdd(1, .release);
+        }
+        fn write(w: *@This()) void {
+            for (0..60_000) |_| {
+                w.rw.wlock();
+                w.a += 1;
+                w.b += 1;
+                w.rw.wunlock();
+            }
+            _ = w.done.fetchAdd(1, .release);
+        }
+    };
+    // Kept on the heap: threads that hang must not write to a stack that is gone.
+    const w = try std.heap.page_allocator.create(Work);
+    w.* = .{};
+    for (0..2) |_| {
+        (try std.Thread.spawn(.{}, Work.read, .{w})).detach();
+        (try std.Thread.spawn(.{}, Work.write, .{w})).detach();
+    }
+    const end = monoMs() + 30_000;
+    while (w.done.load(.acquire) < 4) {
+        if (monoMs() > end) return error.Hung;
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(@as(u64, 120_000), w.a);
+    try std.testing.expectEqual(@as(u32, 0), w.torn.load(.monotonic));
+    std.heap.page_allocator.destroy(w);
 }
