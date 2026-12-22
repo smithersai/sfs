@@ -108,7 +108,7 @@ See [`docs/workspace.md`](docs/workspace.md).
 ## Daemon CLI usage
 
 ```bash
-sfs daemon --hub <url> --actor <user> [--token-file <path>] [--ctl-token-file <path>] \
+sfs daemon --hub <url> [--ca-file <pem>] --actor <user> [--token-file <path>] [--ctl-token-file <path>] \
            --sandbox <id> --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>] \
            [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 
@@ -132,6 +132,13 @@ A file must be a regular file with no access for group or others (`chmod 600`). 
 variable. An empty variable or file is an error, so a missing secret cannot start a daemon without
 one. `--token` and `--ctl-token` are refused with exit status 2: `ps` shows arguments to every user
 of the machine, and a warning would come after the secret was already visible.
+
+### Hub address
+
+`--hub` takes an `https` or `http` URL. Over `https` the Hub must speak TLS 1.3 and present a
+certificate that chains to the system roots or to a certificate in `--ca-file`. The daemon refuses to
+send a bearer token over `http` to any host but this one. A URL or a CA file it cannot use ends the
+daemon with exit status 1.
 
 ### NFS export path
 

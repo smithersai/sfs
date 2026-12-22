@@ -4,8 +4,9 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
+import https from "node:https"
 import net from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -43,18 +44,23 @@ function manifest() {
   return Buffer.concat([header, entry])
 }
 
-/** `state.stall(request)` returning true leaves that request without an answer. */
-async function startHub() {
-  const state = { requests: [], generation: 1, stall: () => false }
+/** `state.fault(request)` may name a fault: "stall" never answers, "drop" closes the connection. */
+async function startHub(tls) {
+  // Behind TLS the Hub sits under a path, as it does in production.
+  const base = tls ? "/api/hub" : ""
+  const state = { requests: [], generation: 1, fault: () => undefined }
   const answer = (request, response) => {
     const chunks = []
     request.on("data", (chunk) => chunks.push(chunk))
     request.on("end", () => {
       const seen = { method: request.method, url: request.url, headers: request.headers, body: Buffer.concat(chunks) }
       state.requests.push(seen)
-      if (state.stall(seen)) return
+      const fault = state.fault(seen)
+      if (fault === "drop") return request.socket.destroy()
+      if (fault === "stall") return
       const json = (status, body) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body))
-      const path = request.url.replace(/^\/base/, "")
+      if (!request.url.startsWith(base)) return json(400, {})
+      const path = request.url.slice(base.length)
       if (request.method === "GET" && path.startsWith("/v1/sandboxes/")) return json(404, {})
       if (request.method === "POST" && path === "/v1/sandboxes") return json(201, { generation: state.generation, callerActor: "will" })
       if (request.method === "PUT" && path.endsWith("/overlay")) return json(200, { generation: ++state.generation, callerActor: "will" })
@@ -65,7 +71,7 @@ async function startHub() {
       json(404, {})
     })
   }
-  const server = http.createServer(answer)
+  const server = tls ? https.createServer(tls, answer) : http.createServer(answer)
   const sockets = new Set()
   server.on("connection", (socket) => {
     sockets.add(socket)
@@ -73,8 +79,9 @@ async function startHub() {
     socket.on("close", () => sockets.delete(socket))
   })
   await new Promise((ready) => server.listen(0, "127.0.0.1", ready))
-  cleanups.push(() => { for (const socket of sockets) socket.destroy(); server.close() })
-  state.url = `http://127.0.0.1:${server.address().port}`
+  state.close = () => { for (const socket of sockets) socket.destroy(); server.close() }
+  cleanups.push(state.close)
+  state.url = `${tls ? "https://localhost" : "http://127.0.0.1"}:${server.address().port}${base}`
   return state
 }
 
@@ -89,7 +96,7 @@ function startDaemon(args, { env = {} } = {}) {
     env: { PATH: process.env.PATH, ...env }
   })
   cleanups.push(() => child.kill("SIGKILL"))
-  const daemon = { child, stdout: "", stderr: "" }
+  const daemon = { child, home, stdout: "", stderr: "" }
   daemon.exited = new Promise((done) => child.on("close", (code, signal) => { done({ code, signal }) }))
   child.stderr.on("data", (chunk) => { daemon.stderr += chunk })
   return new Promise((done, fail) => {
@@ -102,6 +109,12 @@ function startDaemon(args, { env = {} } = {}) {
     })
     daemon.exited.then(() => done(daemon))
   })
+}
+
+/** POST /ctl/flush. Returns the status and the parsed answer. */
+async function flush(daemon) {
+  const response = await fetch(`http://127.0.0.1:${daemon.ready.ctlPort}/ctl/flush`, { method: "POST", body: "{}" })
+  return [response.status, await response.json()]
 }
 
 // NFS over a plain TCP socket ---------------------------------------------------------------------
@@ -245,6 +258,72 @@ test("tokens come from the environment or a private file, and stay out of ps", a
   ]) {
     await assert.rejects(cli(args, env), (error) => error.code === 2 && message.test(error.stderr) && !error.stderr.includes("secret-"), String(message))
   }
+})
+
+test("the daemon talks to an https Hub it can verify, and to no other", async () => {
+  const pem = (name) => join(dir, `${name}.pem`)
+  for (const name of ["hub", "stranger"]) {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+      "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", pem(`${name}-key`), "-out", pem(name)], { stdio: "ignore" })
+  }
+  const hub = await startHub({ key: readFileSync(pem("hub-key")), cert: readFileSync(pem("hub")) })
+  const env = { SFS_TOKEN: "hub-secret-77aa" }
+  const daemon = await startDaemon(["--hub", hub.url, "--ca-file", pem("hub")], { env })
+  assert(daemon.ready, daemon.stderr)
+  const nfs = await connectNfs(daemon.ready.nfsPort)
+  const root = handleIn(await nfs.call(MOUNT, 1, [opaque(daemon.ready.nfsExport)]))
+  const folder = await lookup(nfs, root, "acme", "demo")
+  assert((await nfs.call(NFS, 6, [await lookup(nfs, folder, "hello.txt"), u32(0, 0, 4096)])).includes(hello))
+  // CREATE, unchecked, setting only the size, to zero.
+  assert.equal((await nfs.call(NFS, 8, [folder, opaque("new.txt"), u32(0, 0, 0, 0, 1, 0, 0, 0, 0)])).readUInt32BE(0), 0)
+  assert.deepEqual(await flush(daemon), [200, { flushed: 1, generation: 2 }])
+  const sent = hub.requests.map(({ method, url }) => `${method} ${url}`)
+  for (const want of ["POST /api/hub/v1/sandboxes", "PUT /api/hub/v1/sandboxes/sbx/overlay"]) assert(sent.includes(want), sent.join("\n"))
+  for (const { headers } of hub.requests) {
+    assert.equal(headers.authorization, `Bearer ${env.SFS_TOKEN}`)
+    assert.equal(headers["x-smithers-actor"], undefined)
+  }
+
+  const before = hub.requests.length
+  for (const [args, reason] of [
+    [["--hub", hub.url], "TlsCertificate"],
+    [["--hub", hub.url, "--ca-file", pem("stranger")], "TlsCertificate"],
+    [["--hub", hub.url, "--ca-file", pem("hub-key")], "CaLoadFailed"],
+    // 192.0.2.1 is reserved for documentation. The refusal comes before any connection.
+    [["--hub", "http://192.0.2.1:7780"], "PlaintextBearer"],
+    [["--hub", "ftp://localhost"], "InvalidUrl"]
+  ]) {
+    const start = Date.now()
+    const refused = await startDaemon(args, { env })
+    assert.equal(refused.ready, undefined)
+    assert.deepEqual([(await refused.exited).code, JSON.parse(refused.stderr).error], [1, reason])
+    assert(Date.now() - start < 3000, `${reason} took ${Date.now() - start} ms`)
+  }
+  assert.equal(hub.requests.length, before, "no refused daemon reached the Hub")
+})
+
+test("a flush is sent once, and only one that may have arrived keeps its next generation", async () => {
+  const mountIndexes = (daemon) => readdirSync(join(daemon.home, "overlay")).filter((name) => name.startsWith("mounts-")).length
+  const mounted = async (hub) => {
+    const daemon = await startDaemon(["--hub", hub.url])
+    const nfs = await connectNfs(daemon.ready.nfsPort)
+    await lookup(nfs, handleIn(await nfs.call(MOUNT, 1, [opaque(daemon.ready.nfsExport)])), "acme", "demo", "hello.txt")
+    return daemon
+  }
+  const isFlush = ({ method, url }) => method === "PUT" && url.endsWith("/overlay")
+
+  const dropping = await startHub()
+  dropping.fault = (request) => (isFlush(request) ? "drop" : undefined)
+  const unsure = await mounted(dropping)
+  assert.deepEqual(await flush(unsure), [500, { error: "flush_failed", reason: "Truncated" }])
+  assert.equal(dropping.requests.filter(isFlush).length, 1)
+  assert.equal(mountIndexes(unsure), 2, "this generation and the next")
+
+  const gone = await startHub()
+  const sure = await mounted(gone)
+  gone.close()
+  assert.deepEqual(await flush(sure), [500, { error: "flush_failed", reason: "ConnectFailed" }])
+  assert.equal(mountIndexes(sure), 1, "this generation only")
 })
 
 let failed = 0

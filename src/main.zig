@@ -4,7 +4,7 @@
 //!   sfs [add|restore|login|logout|stop]   the `~/s` workspace on macOS; see src/ws/cli.zig
 //!   sfs daemon --hub <url> --actor <user> [--token-file <path>] [--ctl-token-file <path>] --sandbox <id>
 //!              --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>]
-//!              [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
+//!              [--ca-file <pem>] [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 //!   sfs status --ctl <url> <org/repo>
 //!   sfs commit --ctl <url> <org/repo> -m <message>
 //!   sfs flush --ctl <url>
@@ -397,7 +397,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "daemon")) {
-        var hub_url: []const u8 = "http://127.0.0.1:7780";
+        const default_hub_url = "http://127.0.0.1:7780";
+        var hub_url: []const u8 = default_hub_url;
+        var ca_file: ?[]const u8 = null;
         var actor: []const u8 = "will";
         var token_file: ?[]const u8 = null;
         var ctl_token_file: ?[]const u8 = null;
@@ -420,6 +422,9 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, argv[i], "--hub") and i + 1 < argv.len) {
                 i += 1;
                 hub_url = argv[i];
+            } else if (std.mem.eql(u8, argv[i], "--ca-file") and i + 1 < argv.len) {
+                i += 1;
+                ca_file = argv[i];
             } else if (std.mem.eql(u8, argv[i], "--actor") and i + 1 < argv.len) {
                 i += 1;
                 actor = argv[i];
@@ -478,7 +483,13 @@ pub fn main(init: std.process.Init) !void {
         _ = c.sigaction(c.SIG.TERM, &sa, null);
         _ = c.sigaction(c.SIG.INT, &sa, null);
 
-        var backend = sfs.http_client.HubBackend.init(allocator, hub_url, actor, bearer_token, cache_dir, cache_max_bytes);
+        // A local daemon never asks the Hub, so its address is not looked at.
+        const endpoint = if (local_only) default_hub_url else hub_url;
+        var backend = sfs.http_client.HubBackend.init(allocator, endpoint, actor, bearer_token, cache_dir, cache_max_bytes, ca_file) catch |err| {
+            const msg = std.fmt.allocPrint(allocator, "{{\"stage\":\"hub_client\",\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "hub client failed\n";
+            writeStderr(msg);
+            std.process.exit(1);
+        };
         defer backend.deinit();
 
         var local_backend = sfs.local_snapshot.LocalBlobBackend{ .cache = &backend.cache };

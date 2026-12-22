@@ -14,6 +14,7 @@ const c = std.c;
 const posix = std.posix;
 const core = @import("sfs_core");
 const http_client = @import("../http_client.zig");
+const hub_http = @import("../hub_http.zig");
 const disk_store = @import("../disk_store.zig");
 const local_snapshot = @import("../local_snapshot.zig");
 
@@ -411,9 +412,11 @@ pub const DaemonState = struct {
 
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}/overlay", .{self.sandbox_id});
         defer self.allocator.free(path);
-        const resp = http_client.httpRequest(self.allocator, self.hub_url, "PUT", path, self.actor, self.bearer_token, "application/json", json_buf.items) catch |err| {
-            // If TCP connect itself failed, our PUT was never delivered to Hub!
-            if (err == error.ConnectFailed and self.sandbox_generation > 0 and prev_ambiguous == 0) {
+        // Sent once at most: the Hub answers a repeat of an accepted PUT with 409, which reads as a
+        // rejection below.
+        const resp = self.backend.request(self.allocator, .{ .method = "PUT", .path = path, .content_type = "application/json", .body = json_buf.items }) catch |err| {
+            // The PUT never left this machine, so the Hub cannot have committed it.
+            if (hub_http.neverSent(err) and self.sandbox_generation > 0 and prev_ambiguous == 0) {
                 self.ambiguous_next_generation = 0;
                 if (!self.cleanupGenerationArtifactsStrict(self.sandbox_generation + 1)) return error.IoFailed;
                 return err;
@@ -422,7 +425,7 @@ pub const DaemonState = struct {
                 const probe_path = std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id}) catch null;
                 if (probe_path) |pp| {
                     defer self.allocator.free(pp);
-                    if (http_client.httpRequest(self.allocator, self.hub_url, "GET", pp, self.actor, self.bearer_token, null, "")) |pr| {
+                    if (self.backend.request(self.allocator, .{ .path = pp, .idempotent = true })) |pr| {
                         defer self.allocator.free(pr.body);
                         if (pr.status == 200) {
                             const ProbeJson = struct { generation: u64 = 0, callerActor: []const u8 = "" };
@@ -488,7 +491,7 @@ pub const DaemonState = struct {
         if (!manifest_mod.isSafeIdentifier(target_sandbox_id)) return error.InvalidResponse;
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{target_sandbox_id});
         defer self.allocator.free(path);
-        const resp = try http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "");
+        const resp = try self.backend.request(self.allocator, .{ .path = path, .idempotent = true });
         defer self.allocator.free(resp.body);
         if (resp.status == 404) {
             if (allow_not_found) {
@@ -498,16 +501,12 @@ pub const DaemonState = struct {
                 try create_body.appendSlice(self.allocator, "{\"sandboxId\":");
                 try http_client.appendJsonString(self.allocator, &create_body, target_sandbox_id);
                 try create_body.appendSlice(self.allocator, ",\"mounts\":[]}");
-                const cr = try http_client.httpRequest(
-                    self.allocator,
-                    self.hub_url,
-                    "POST",
-                    "/v1/sandboxes",
-                    self.actor,
-                    self.bearer_token,
-                    "application/json",
-                    create_body.items,
-                );
+                const cr = try self.backend.request(self.allocator, .{
+                    .method = "POST",
+                    .path = "/v1/sandboxes",
+                    .content_type = "application/json",
+                    .body = create_body.items,
+                });
                 defer self.allocator.free(cr.body);
                 if (cr.status == 401 or cr.status == 403) return error.AccessDenied;
                 // If a concurrent creator won (409), DO NOT assume empty mounts — hydrate the winner!
@@ -924,7 +923,7 @@ pub const DaemonState = struct {
         if (!validGitTreeOid(original.value.expectedGitTreeOid)) return false;
         const path = try std.fmt.allocPrint(self.allocator, "/v1/sandboxes/{s}", .{self.sandbox_id});
         defer self.allocator.free(path);
-        const response = http_client.httpRequest(self.allocator, self.hub_url, "GET", path, self.actor, self.bearer_token, null, "") catch return false;
+        const response = self.backend.request(self.allocator, .{ .path = path, .idempotent = true }) catch return false;
         defer self.allocator.free(response.body);
         if (response.status != 200) return false;
         const Mount = struct { repoId: []const u8, ref: []const u8, baseCommitId: []const u8, forkBaseCommitId: ?[]const u8 = null, writable: bool = false };
@@ -950,7 +949,7 @@ pub const DaemonState = struct {
         const parsed = try self.parseCommitIntent();
         defer parsed.deinit();
         self.freezePublication(true);
-        const response = http_client.httpRequest(self.allocator, self.hub_url, "POST", parsed.value.path, self.actor, self.bearer_token, "application/json", parsed.value.body) catch return error.CommitOutcomeUnknown;
+        const response = self.backend.request(self.allocator, .{ .method = "POST", .path = parsed.value.path, .content_type = "application/json", .body = parsed.value.body }) catch return error.CommitOutcomeUnknown;
         errdefer self.allocator.free(response.body);
         if (response.status == 400 and try self.proveRejectedCommit(parsed.value, response.body)) {
             try self.clearCommitIntent();
@@ -1057,7 +1056,7 @@ pub const DaemonState = struct {
         const commit_path = try std.fmt.allocPrint(self.allocator, "/v1/repos/{s}/commits{s}", .{ repo_id, if (expected_git_tree != null) "/verified-tree" else "" });
         defer self.allocator.free(commit_path);
         try self.prepareCommitIntent(commit_path, body.items);
-        const resp = http_client.httpRequest(self.allocator, self.hub_url, "POST", commit_path, self.actor, self.bearer_token, "application/json", body.items) catch |err| {
+        const resp = self.backend.request(self.allocator, .{ .method = "POST", .path = commit_path, .content_type = "application/json", .body = body.items }) catch |err| {
             if (self.pending_commit != null) return error.CommitOutcomeUnknown;
             return err;
         };
@@ -1785,8 +1784,14 @@ test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer
             const cli = c.accept(self.listen_fd, @ptrCast(&addr), &len);
             if (cli < 0) return;
             defer _ = c.close(cli);
-            var buf: [4096]u8 = undefined;
-            _ = c.read(cli, &buf, buf.len);
+            // Read all of it: closing a socket with bytes left unread can reset the answer.
+            switch (readControlRequest(std.testing.allocator, cli)) {
+                .ok => |request| {
+                    var owned = request;
+                    owned.deinit();
+                },
+                else => return,
+            }
             sendHttp(cli, 409, "application/json", "{\"error\":\"conflict\"}");
         }
     };
@@ -1800,7 +1805,7 @@ test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer
     var url_buf: [64]u8 = undefined;
     const hub_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{bound.port});
 
-    var backend = http_client.HubBackend.init(alloc, hub_url, "will", null, tmp_cache, 1024 * 1024);
+    var backend = try http_client.HubBackend.init(alloc, hub_url, "will", null, tmp_cache, 1024 * 1024, null);
     defer backend.deinit();
 
     const DummyLoader = struct {
@@ -1912,7 +1917,7 @@ test "Control plane enforces ctl_token bearer auth and strict Content-Length par
     // 2. ctl_token bearer enforcement: missing/wrong token -> 401; matching token -> 200
     var cache_buf: [128]u8 = undefined;
     const tmp_cache = try std.fmt.bufPrint(&cache_buf, "/tmp/sfs-ctl-auth-cache-{d}", .{c.getpid()});
-    var backend = http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, tmp_cache, 1024 * 1024);
+    var backend = try http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, tmp_cache, 1024 * 1024, null);
     defer backend.deinit();
     const DummyLoader = struct {
         fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
@@ -2077,7 +2082,7 @@ test "control plane local snapshot -> view -> fork -> seal -> journal -> delta -
     defer alloc.free(f1);
     try std.testing.expect(disk_store.writeFileAtomic(alloc, f1, "v1"));
 
-    var backend = http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, cache_dir, 4 * 1024 * 1024);
+    var backend = try http_client.HubBackend.init(alloc, "http://127.0.0.1:1", "will", null, cache_dir, 4 * 1024 * 1024, null);
     defer backend.deinit();
     var local = local_snapshot.LocalBlobBackend{ .cache = &backend.cache };
     defer local.deinit();

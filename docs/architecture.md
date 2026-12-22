@@ -30,7 +30,8 @@
             | Local Disk Storage     |   | Control Plane & Hub Client  |
             | `src/disk_store.zig`   |   | `src/ctl/server.zig`        |
             | - LruBlobCache (SHA256)|   | `src/http_client.zig`       |
-            | - DiskOverlayStore     |   | -> Layer 1 `@smithers/hub`  |
+            | - DiskOverlayStore     |   | `src/hub_http.zig` (TLS 1.3)|
+            |                        |   | -> Layer 1 `@smithers/hub`  |
             +------------------------+   +-----------------------------+
 ```
 

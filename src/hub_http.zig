@@ -44,6 +44,17 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// True when a request that is not `idempotent` failed before any of it was sent. After any other
+/// error the server may have acted.
+pub fn neverSent(err: Error) bool {
+    return switch (err) {
+        error.InvalidUrl, error.InvalidRequest, error.PlaintextBearer => true,
+        error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.TlsCertificate => true,
+        error.TlsFailed, error.Timeout, error.Canceled, error.Truncated => false,
+        error.ResponseTooLarge, error.MalformedResponse, error.OutOfMemory => false,
+    };
+}
+
 const max_header_bytes = 64 * 1024;
 const max_chunk_line_bytes = 16 * 1024;
 const max_interim_responses = 16;
@@ -814,7 +825,9 @@ const Limits = struct {
     }
 
     fn waitIo(self: Limits, fd: posix.fd_t, events: i16) Error!void {
-        return self.wait(fd, events, nowMs() + self.io_timeout_ms, error.Timeout);
+        return self.wait(fd, events, nowMs() + self.io_timeout_ms, error.Timeout) catch |err|
+            // The connection exists, so a failing poll is not a failure to connect. See `neverSent`.
+            if (err == error.ConnectFailed) error.Truncated else err;
     }
 };
 

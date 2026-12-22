@@ -1,11 +1,13 @@
-//! Pure Zig HTTP/1.1 Layer 1 (`@smithers/hub`) client + bounded LRU disk blob cache
-//! + signed Bearer authentication + `POST /v1/blobs/batch` sibling prefetching.
+//! `HubBackend`: Layer 1 (`@smithers/hub`) requests over `hub_http.Client`, a bounded LRU disk blob
+//! cache and `POST /v1/blobs/batch` sibling prefetching. `httpRequest` is the plain HTTP client the
+//! `sfs` commands use to reach the daemon's control plane on this machine; it never talks to a Hub.
 
 const std = @import("std");
 const c = std.c;
 const posix = std.posix;
 const core = @import("sfs_core");
 const disk_store = @import("disk_store.zig");
+const hub_http = @import("hub_http.zig");
 
 const manifest_mod = core.manifest;
 const overlay_mod = core.overlay;
@@ -354,7 +356,7 @@ pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) HttpError![]
 /// Bridges Layer 1 Hub HTTP + bounded LRU disk blob cache + batch prefetch into `core.Vfs`.
 pub const HubBackend = struct {
     allocator: std.mem.Allocator,
-    hub_url: []const u8,
+    client: hub_http.Client,
     actor: []const u8,
     bearer_token: ?[]const u8,
     cache: disk_store.LruBlobCache,
@@ -369,10 +371,14 @@ pub const HubBackend = struct {
         bearer_token: ?[]const u8,
         cache_dir: []const u8,
         cache_max_bytes: u64,
-    ) HubBackend {
+        /// PEM file of certificates to trust in addition to the system roots.
+        ca_file: ?[]const u8,
+    ) hub_http.Client.InitError!HubBackend {
         return .{
             .allocator = allocator,
-            .hub_url = hub_url,
+            // The file system lock is held during a request, so a silent Hub is given up on sooner
+            // than the client would by itself.
+            .client = try .init(allocator, .{ .endpoint_url = hub_url, .ca_file = ca_file, .io_timeout_ms = 15_000 }),
             .actor = actor,
             .bearer_token = bearer_token,
             .cache = disk_store.LruBlobCache.init(allocator, cache_dir, cache_max_bytes),
@@ -380,7 +386,16 @@ pub const HubBackend = struct {
     }
 
     pub fn deinit(self: *HubBackend) void {
+        self.client.deinit();
         self.cache.deinit();
+    }
+
+    /// Sends one request with the caller's identity. Set `idempotent` only where a repeat is
+    /// harmless: the client may then send it twice. The caller frees `body` with `allocator`.
+    pub fn request(self: *HubBackend, allocator: std.mem.Allocator, options: hub_http.Client.Request) hub_http.Error!HttpResponse {
+        var identified = options;
+        identified.auth = if (self.bearer_token) |token| .{ .bearer = token } else .{ .actor = self.actor };
+        return self.client.request(allocator, identified);
     }
 
     pub fn blobSource(self: *HubBackend) overlay_mod.BlobSource {
@@ -408,7 +423,7 @@ pub const HubBackend = struct {
         const url_path = std.fmt.allocPrint(self.allocator, "/v1/blobs/{s}", .{&hex}) catch return error.OutOfMemory;
         defer self.allocator.free(url_path);
 
-        const resp = httpRequest(allocator, self.hub_url, "GET", url_path, self.actor, self.bearer_token, null, "") catch {
+        const resp = self.request(allocator, .{ .path = url_path, .idempotent = true }) catch {
             self.fetch_errors += 1;
             return error.BlobUnavailable;
         };
@@ -452,7 +467,13 @@ pub const HubBackend = struct {
         if (count == 0) return 0;
         body.appendSlice(self.allocator, "]}") catch return 0;
 
-        const resp = httpRequest(self.allocator, self.hub_url, "POST", "/v1/blobs/batch", self.actor, self.bearer_token, "application/json", body.items) catch {
+        const resp = self.request(self.allocator, .{
+            .method = "POST",
+            .path = "/v1/blobs/batch",
+            .content_type = "application/json",
+            .body = body.items,
+            .idempotent = true, // it only reads
+        }) catch {
             self.fetch_errors += 1;
             return 0;
         };
@@ -492,7 +513,13 @@ pub const HubBackend = struct {
         const hex = manifest_mod.sha256ToHex(sha256);
         const url_path = try std.fmt.allocPrint(self.allocator, "/v1/blobs/{s}", .{&hex});
         defer self.allocator.free(url_path);
-        const resp = try httpRequest(self.allocator, self.hub_url, "PUT", url_path, self.actor, self.bearer_token, "application/octet-stream", bytes);
+        const resp = try self.request(self.allocator, .{
+            .method = "PUT",
+            .path = url_path,
+            .content_type = "application/octet-stream",
+            .body = bytes,
+            .idempotent = true, // the path is the digest of the body
+        });
         defer self.allocator.free(resp.body);
         if (resp.status != 200 and resp.status != 201) return error.HttpError;
         _ = self.cache.put(sha256, bytes);
@@ -532,7 +559,7 @@ pub const HubBackend = struct {
         }
         const ref_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/refs/{s}", .{ org, repo, ref_name }) catch return error.OutOfMemory;
         defer allocator.free(ref_path);
-        const ref_resp = httpRequest(allocator, self.hub_url, "GET", ref_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const ref_resp = self.request(allocator, .{ .path = ref_path, .idempotent = true }) catch return error.BlobUnavailable;
         defer allocator.free(ref_resp.body);
         if (ref_resp.status == 404) return error.NotFound;
         if (ref_resp.status == 401 or ref_resp.status == 403) return error.AccessDenied;
@@ -548,7 +575,7 @@ pub const HubBackend = struct {
         const tree_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/commits/{s}/tree.sfs1", .{ org, repo, pinned_commit_id }) catch return error.OutOfMemory;
         defer allocator.free(tree_path);
 
-        const tree_resp = httpRequest(allocator, self.hub_url, "GET", tree_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const tree_resp = self.request(allocator, .{ .path = tree_path, .idempotent = true }) catch return error.BlobUnavailable;
         defer allocator.free(tree_resp.body);
         if (tree_resp.status == 404) return error.NotFound;
         if (tree_resp.status == 401 or tree_resp.status == 403) return error.AccessDenied;
@@ -572,7 +599,7 @@ pub const HubBackend = struct {
         const ref_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/refs/{s}", .{ org, repo, ref_name }) catch return error.OutOfMemory;
         defer allocator.free(ref_path);
 
-        const ref_resp = httpRequest(allocator, self.hub_url, "GET", ref_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const ref_resp = self.request(allocator, .{ .path = ref_path, .idempotent = true }) catch return error.BlobUnavailable;
         defer allocator.free(ref_resp.body);
         if (ref_resp.status == 404) return error.NotFound;
         if (ref_resp.status == 401 or ref_resp.status == 403) return error.AccessDenied;
@@ -588,7 +615,7 @@ pub const HubBackend = struct {
         const tree_path = std.fmt.allocPrint(allocator, "/v1/repos/{s}/{s}/commits/{s}/tree.sfs1", .{ org, repo, parsed.value.commitId }) catch return error.OutOfMemory;
         defer allocator.free(tree_path);
 
-        const tree_resp = httpRequest(allocator, self.hub_url, "GET", tree_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const tree_resp = self.request(allocator, .{ .path = tree_path, .idempotent = true }) catch return error.BlobUnavailable;
         defer allocator.free(tree_resp.body);
         if (tree_resp.status != 200) return error.BlobUnavailable;
 
@@ -608,7 +635,7 @@ pub const HubBackend = struct {
         const store_path = std.fmt.allocPrint(allocator, "/v1/stores/{s}/latest/tree.sfs1", .{manager}) catch return error.OutOfMemory;
         defer allocator.free(store_path);
 
-        const resp = httpRequest(allocator, self.hub_url, "GET", store_path, self.actor, self.bearer_token, null, "") catch return error.BlobUnavailable;
+        const resp = self.request(allocator, .{ .path = store_path, .idempotent = true }) catch return error.BlobUnavailable;
         defer allocator.free(resp.body);
         if (resp.status == 404) return error.NotFound;
         if (resp.status != 200) return error.BlobUnavailable;
