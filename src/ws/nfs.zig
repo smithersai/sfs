@@ -134,6 +134,8 @@ pub const Server = struct {
         /// One worker at a time reads requests from a connection.
         reading: bool = false,
         write_mu: sys.Lock = .{},
+        /// Under `write_mu`: a reply went out in part, so no other may follow.
+        cut: bool = false,
         refs: std.atomic.Value(u32) = .init(1),
 
         fn release(self: *Conn) void {
@@ -428,7 +430,8 @@ pub const Server = struct {
             .reply => |p| {
                 std.mem.writeInt(u32, w.list.items[0..4], 0x8000_0000 | @as(u32, @intCast(w.list.items.len - 4)), .big);
                 r.conn.write_mu.lock();
-                sys.writeAll(r.conn.fd, w.list.items) catch {};
+                // After part of a reply the next one would be read as the rest of it.
+                if (!r.conn.cut and !sys.sendAll(r.conn.fd, w.list.items, self.quit[0])) r.conn.cut = true;
                 r.conn.write_mu.unlock();
                 if (p) |proc| {
                     _ = self.counts[@backingInt(proc)].fetchAdd(1, .monotonic);

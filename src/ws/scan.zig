@@ -27,6 +27,9 @@ pub const Result = struct {
     copies: std.ArrayListUnmanaged(Fs.Same) = .empty,
     /// Names hidden in the folders that were walked; some may hide nothing any more.
     whites: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Local files and folders Git ignores and no known tool makes, such as `.env`. They are nobody's
+    /// edit, but they may exist nowhere else.
+    ignored: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Folders some tool can make again, and only those.
     rebuildable: std.ArrayListUnmanaged([]const u8) = .empty,
     /// The engine's change counter when the walk ended.
@@ -76,7 +79,7 @@ const Walk = struct {
                     if (e.kind == .submodule) continue;
                     if (ch.up == null and ch.low.?.kind == .dir and std.mem.eql(u8, &ch.low.?.oid, &e.oid)) continue;
                 } else if (fs_mod.isScratchName(name) or w.ignore.isIgnored(p, true)) {
-                    if (ch.up != null and ch.low == null and !ch.in_tree and try rebuildable(fs, dir, name)) try w.r.rebuildable.append(w.a, p);
+                    if (ch.up != null and ch.low == null and !ch.in_tree and try rebuildable(fs, dir, name)) try w.r.rebuildable.append(w.a, p) else if (ch.up != null and !fs_mod.isScratchName(name)) try w.r.ignored.append(w.a, p);
                     continue;
                 }
                 if (ch.up == null and ch.low.?.kind == .submodule) continue;
@@ -84,7 +87,7 @@ const Walk = struct {
                 continue;
             }
             const e = h orelse {
-                if (!w.ignore.isIgnored(p, false)) try w.edit(p);
+                if (!w.ignore.isIgnored(p, false)) try w.edit(p) else if (ch.up != null) try w.r.ignored.append(w.a, p);
                 continue;
             };
             if (e.kind != ch.kind()) {

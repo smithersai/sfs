@@ -37,7 +37,7 @@ A branch folder is a Git linked worktree of one bare repository in `SFS_HOME/pro
 | `mkdir ~/s/app/x` | New branch from the newest known `main`. `File exists` if the branch exists here or in the cloud |
 | `cd ~/s/app/x` | Opens an existing branch: here, in the cloud, in the original checkout, or on `origin` |
 | `ls ~/s/app` | Branches here and in the cloud. Opens nothing |
-| `rm -rf ~/s/app/x` | Frees the space. Commits stay. Uncommitted edits go to the trash for 7 days |
+| `rm -rf ~/s/app/x` | Frees the space. Commits stay. Uncommitted and staged edits go to the trash for up to 7 days; the disk budget clears it first |
 | `git branch y` | Folder `y` appears |
 | `git switch y` inside `x` | Allowed. `sfs` reports `branch_switched` with the command that goes back |
 
@@ -47,7 +47,7 @@ A branch folder is a Git linked worktree of one bare repository in `SFS_HOME/pro
 
 ### Removing a folder
 
-`rm -rf` deletes every file before it removes the folder, and a deletion does not say why it happens. Each deletion is therefore recorded first and the bytes move aside. The final `rmdir` marks the folder as removed: its state is renamed into the trash, the last run of deletions is undone there, and what differs from the commit is kept. A file deleted by hand less than 10 seconds before `rm -rf` comes back with the rest. If `rm -rf` is interrupted, the folder still exists and shows what is left.
+`rm -rf` deletes every file before it removes the folder, and a deletion does not say why it happens. Each deletion is therefore recorded first and the bytes move aside. The final `rmdir` marks the folder as removed: its state is renamed into the trash, the last run of deletions is undone there, and what differs from the commit is kept, with files Git ignores that no known tool makes, such as `.env`. A file deleted by hand less than 10 seconds before `rm -rf` comes back with the rest. If `rm -rf` is interrupted, the folder still exists and shows what is left.
 
 ### `main/`
 
@@ -60,7 +60,7 @@ After `sfs login`, every move of a branch is saved: commit, merge, pull, amend, 
 | Cloud's branch | Action |
 | --- | --- |
 | An ancestor of yours | Moves forward |
-| Exactly what this machine saved last | Replaced, as after an amend |
+| Exactly what this machine saved or opened last | Replaced, as after an amend. The same rule as `git push --force-with-lease` |
 | Anything else | Refused. Your commit stays, the cloud's arrives as `smithers/<branch>`, and `sfs` prints the merge command |
 | Lacks a file over the Hub's limit | Refused before anything is sent |
 
@@ -103,6 +103,7 @@ The kernel remembers names and attributes for 5 to 60 seconds. When the daemon c
 - One user per machine. The sockets refuse every other user except root, which is the kernel.
 - No Git LFS contents, no submodules, no names that are not UTF-8.
 - Opening a cloud branch fetches its history, not only its newest files. The Hub's Git endpoint has no partial clone.
+- Automatic `git gc` keeps every object, because a folder may show contents no commit has. `git gc --prune=now` by hand does not know that; commit first.
 - Hooks in the original checkout's `.git/hooks` are not copied. A relative `core.hooksPath` is.
 - `jj` is not supported in a branch folder.
 

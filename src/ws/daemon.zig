@@ -94,6 +94,8 @@ const Daemon = struct {
     sock: [:0]const u8,
     mounting: bool,
     mount_mu: sys.Mutex = .{},
+    /// Under `mount_mu`: the folder is gone for good, so no request may put it back.
+    ending: bool = false,
     talking: std.atomic.Value(u32) = .init(0),
     done: std.atomic.Value(bool) = .init(false),
 
@@ -102,6 +104,10 @@ const Daemon = struct {
         if (!self.mounting) return;
         self.mount_mu.lock();
         defer self.mount_mu.unlock();
+        if (self.ending) {
+            fault.* = .{ .code = "stopping", .message = "Smithers FS is stopping.", .fix = "sfs" };
+            return error.Reported;
+        }
         var buf: [1024]u8 = undefined;
         if (mount.socketAt(self.paths.mount, &buf)) |s| if (std.mem.eql(u8, s, self.sock)) return;
         self.ws.mounted.store(false, .release);
@@ -131,9 +137,9 @@ const Daemon = struct {
         self.mount_mu.lock();
         defer self.mount_mu.unlock();
         var buf: [1024]u8 = undefined;
-        const s = mount.socketAt(self.paths.mount, &buf) orelse return true;
-        if (!std.mem.eql(u8, s, self.sock)) return true;
-        return umount(self.gpa, self.paths.mount, force);
+        if (mount.socketAt(self.paths.mount, &buf)) |s| if (std.mem.eql(u8, s, self.sock) and !umount(self.gpa, self.paths.mount, force)) return false;
+        self.ending = true;
+        return true;
     }
 
     fn talk(self: *Daemon, fd: sys.Fd) void {

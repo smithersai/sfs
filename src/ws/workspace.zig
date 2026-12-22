@@ -213,6 +213,8 @@ pub const Workspace = struct {
     exclude: []const u8 = "",
     budget: u64,
 
+    /// The file with the sign-in and `cloud` change together.
+    sign_mu: sys.Mutex = .{},
     /// One reader of marks at a time. Taken before `Proj.load`.
     look_mu: sys.Mutex = .{},
     mu: sys.Mutex = .{},
@@ -433,6 +435,8 @@ pub const Workspace = struct {
             .{ "core.precomposeunicode", "true" },  .{ "core.logAllRefUpdates", "true" },
             // While the folder is not mounted every worktree looks deleted. None is.
             .{ "gc.worktreePruneExpire", "never" },
+            // A folder may show contents that no commit has any more, and Git does not know that.
+            .{ "gc.pruneExpire", "never" },
         };
         // One process per setting is slow at start, so write only what differs.
         const now = try p.repo.attempt(&.{ "config", "--local", "--list", "-z" }, "");
@@ -869,7 +873,7 @@ pub const Workspace = struct {
         defer self.gpa.free(text);
         const parsed = try std.json.parseFromSlice(FolderFile, self.gpa, text, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        const s = parsed.value;
+        var s = parsed.value;
         const f = try self.newFolder(p, id, s.folder, s.branch);
         f.base_ns = s.baseNs;
         try self.writeAdmin(f);
@@ -879,12 +883,16 @@ pub const Workspace = struct {
             const new = tree.parseOid(x[1]) orelse return error.Io;
             var rb: [300]u8 = undefined;
             p.repo.moveRef(try std.fmt.bufPrint(&rb, "refs/heads/{s}", .{f.name}), new, old) catch {};
-            for ([_][]const u8{ "index", "index.lock" }) |n| sys.unlink(p.dir, try adminPath(f, &pb, n)) catch {};
+            // While our lock is there the new index was not put in place, and the old one is about
+            // the old files. Without it the index is right, and a person may have staged into it.
+            if (try self.ourLock(f)) for ([_][]const u8{ "index", "index.lock" }) |n| sys.unlink(p.dir, try adminPath(f, &pb, n)) catch {};
+            // Done, once. Another crash must not take an index a person has staged into since.
+            s.pending = null;
+            const done = try std.json.Stringify.valueAlloc(self.gpa, s, .{});
+            defer self.gpa.free(done);
+            try sys.writeFileAtomic(dir, "branch.json", done, 0o600, true);
         }
-        if (sys.readFile(self.gpa, p.dir, try adminPath(f, &pb, "index.lock"), 1 << 30)) |held| {
-            defer self.gpa.free(held);
-            if (streql(held, lock_mark)) sys.unlink(p.dir, try adminPath(f, &pb, "index.lock")) catch {};
-        } else |_| {}
+        if (try self.ourLock(f)) sys.unlink(p.dir, try adminPath(f, &pb, "index.lock")) catch {};
         f.index_ready = sys.exists(p.dir, try adminPath(f, &pb, "index"));
         try self.attach(f, dir, if (s.base) |h| tree.parseOid(h) else null, &s.times);
         if (sys.stat(dir, "used")) |st| {
@@ -912,9 +920,11 @@ pub const Workspace = struct {
             if (!git.validBranch(folder)) return error.Invalid;
             self.freshenMain(p);
         }
-        self.mu.lock();
-        const named = if (p.snap.folders.get(folder)) |n| try self.gpa.dupe(u8, n) else null;
-        self.mu.unlock();
+        const named = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk if (p.snap.folders.get(folder)) |n| try self.gpa.dupe(u8, n) else null;
+        };
         defer if (named) |n| self.gpa.free(n);
         // Outside `op`: a large branch takes a while, and others in the project need not wait.
         if (!create_it) try self.bringNewest(p, named orelse return error.NotFound);
@@ -990,13 +1000,20 @@ pub const Workspace = struct {
     }
 
     fn setHead(self: *Workspace, p: *Proj, name: []const u8, new: Oid, old: ?Oid, saved: bool) !void {
+        const tx = try self.headUpdate(name, new, old, saved);
+        defer self.gpa.free(tx);
+        self.gpa.free(try p.repo.run(&.{ "update-ref", "--stdin" }, tx));
+    }
+
+    /// The ref updates that put a branch at a commit it holds nothing beyond.
+    fn headUpdate(self: *Workspace, name: []const u8, new: Oid, old: ?Oid, saved: bool) ![]u8 {
         const hex = tree.oidHex(new);
         const zero: [40]u8 = @splat('0');
         var tx: std.ArrayListUnmanaged(u8) = .empty;
-        defer tx.deinit(self.gpa);
+        errdefer tx.deinit(self.gpa);
         try tx.print(self.gpa, "update refs/heads/{s} {s} {s}\nupdate refs/smithers/start/{s} {s}\n", .{ name, &hex, if (old) |o| &tree.oidHex(o) else &zero, name, &hex });
         if (saved) try tx.print(self.gpa, "update refs/smithers/saved/{s} {s}\n", .{ name, &hex });
-        self.gpa.free(try p.repo.run(&.{ "update-ref", "--stdin" }, tx.items));
+        return tx.toOwnedSlice(self.gpa);
     }
 
     /// Engine hook, under its lock: a name nobody knows was asked for.
@@ -1105,8 +1122,7 @@ pub const Workspace = struct {
         out.items.len = at;
         var ti = b.times.keyIterator();
         while (ti.next()) |k| {
-            try out.appendSlice(self.gpa, k.*);
-            try out.append(self.gpa, 0);
+            try Fs.addChanged(self.gpa, out, k.*);
         }
         var rel: std.ArrayListUnmanaged(u8) = .empty;
         defer rel.deinit(self.gpa);
@@ -1130,8 +1146,7 @@ pub const Workspace = struct {
             if (dir) try rel.append(self.gpa, '/');
             // Git ignores a regenerated folder as a whole.
             if (dir and !fs_mod.isScratchName(name)) try self.localNames(b, rel, out);
-            try out.appendSlice(self.gpa, rel.items);
-            try out.append(self.gpa, 0);
+            try Fs.addChanged(self.gpa, out, std.mem.trimEnd(u8, rel.items, "/"));
         }
     }
 
@@ -1313,16 +1328,18 @@ pub const Workspace = struct {
         self.mu.unlock();
         if (elsewhere) return;
         for ([_][]const u8{ "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply" }) |n| if (sys.exists(p.dir, try adminPath(f, &pb, n))) return;
-        // Files that were staged differ from the commit even when the folder does not.
-        if (sys.exists(p.dir, try adminPath(f, &pb, "index")) and !try self.stagedNothing(f, head)) return;
         try self.dropCopies(f);
 
-        const lock = try adminPath(f, &pb, "index.lock");
+        var lb: [600]u8 = undefined;
+        const lock = try adminPath(f, &lb, "index.lock");
         const lfd = sys.open(p.dir, lock, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) catch return; // Git is at work
         sys.writeAll(lfd, lock_mark) catch {};
         sys.close(lfd);
         var locked = true;
         defer if (locked) sys.unlink(p.dir, lock) catch {};
+        // Files that were staged differ from the commit even when the folder does not. Nobody can
+        // stage more while the lock is ours.
+        if (sys.exists(p.dir, try adminPath(f, &pb, "index")) and !try self.stagedNothing(f, head)) return;
 
         const from = (k.head orelse return).tree;
         var seen = try scan.run(self.gpa, self.fs, &f.slot, from, self.exclude);
@@ -1337,6 +1354,12 @@ pub const Workspace = struct {
         var it = std.mem.splitScalar(u8, diff, 0);
         while (it.next()) |x| if (x.len > 0) try paths.append(a, x);
 
+        // The branch must still be where it was, and stay there while the files move.
+        const tx = try self.headUpdate(p.main, target.oid, head, false);
+        defer self.gpa.free(tx);
+        var refs = p.repo.hold(tx) catch |e| return if (e == error.GitFailed) {} else e;
+        var moved_files = false;
+        defer if (!moved_files) refs.finish(false) catch {};
         while (true) {
             self.fs.mu.lock();
             const r = self.switchMain(f, seen.clock, from, target, head, paths.items, &copies);
@@ -1350,12 +1373,10 @@ pub const Workspace = struct {
                 try self.fetcher.await(need);
             }
         }
-        try self.setHead(p, p.main, target.oid, head, false);
+        moved_files = true;
+        try refs.finish(true);
         // Git may read the old index until the lock's file takes its place.
-        const index = try self.gpa.dupeSentinel(u8, try adminPath(f, &pb, "index"), 0);
-        defer self.gpa.free(index);
-        const lock2 = try self.gpa.dupeSentinel(u8, try adminPath(f, &pb, "index.lock"), 0);
-        defer self.gpa.free(lock2);
+        const index = try adminPath(f, &pb, "index");
         while (true) {
             self.fs.mu.lock();
             const w = if (f.slot) |b| self.fs.buildIndex(b, first_token) else error.Stale;
@@ -1364,7 +1385,7 @@ pub const Workspace = struct {
             if (w) |*x| {
                 var y = x.*;
                 defer y.deinit();
-                try sys.writeFileAtomic(p.dir, lock2, y.out.items, 0o600, false);
+                try sys.writeFileAtomic(p.dir, lock, y.out.items, 0o600, false);
                 break;
             } else |e| {
                 if (e != error.Pending) return e;
@@ -1377,7 +1398,7 @@ pub const Workspace = struct {
         p.op.unlock();
         held = false;
         self.renew(try self.around(a, f, paths.items));
-        try sys.rename(p.dir, lock2, p.dir, index);
+        try sys.rename(p.dir, lock, p.dir, index);
         locked = false;
         self.fs.mu.lock();
         f.pending = null;
@@ -1414,6 +1435,14 @@ pub const Workspace = struct {
         };
         try self.fs.moveBase(b, to.tree, paths, now);
         return true;
+    }
+
+    /// Whether `index.lock` was left by this program: the mark, or an index with our first token.
+    fn ourLock(self: *Workspace, f: *Folder) !bool {
+        var pb: [600]u8 = undefined;
+        const held = sys.readFile(self.gpa, f.p.dir, try adminPath(f, &pb, "index.lock"), 1 << 30) catch return false;
+        defer self.gpa.free(held);
+        return streql(held, lock_mark) or std.mem.indexOf(u8, held, first_token ++ "\x00") != null;
     }
 
     /// In an `index.lock` of ours, to tell it from one of Git's after a crash.
@@ -1538,13 +1567,28 @@ pub const Workspace = struct {
         var slot: ?*fs_mod.Branch = b;
         var seen = try scan.run(self.gpa, side, &slot, top, self.exclude);
         defer seen.deinit();
-        if (seen.edits.items.len == 0) {
+        // What was staged and then changed back in the folder exists only in the index.
+        var staged: usize = 0;
+        if (sys.exists(dir, "admin/index")) {
+            const empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+            const r = try p.repo.attemptWith(&.{ "diff-index", "--cached", "--name-only", "-z", if (head) |h| &tree.oidHex(h) else empty_tree }, "", .{ .index = try std.fmt.allocPrint(a, "{s}/{s}/admin/index", .{ p.path, path }) });
+            defer self.gpa.free(r.stdout);
+            if (r.code != 0) return error.GitFailed; // unreadable is not the same as empty
+            var names = std.mem.splitScalar(u8, r.stdout, 0);
+            while (names.next()) |n| if (n.len > 0) {
+                for (seen.edits.items) |x| {
+                    if (streql(x, n)) break;
+                } else staged += 1;
+            };
+        }
+        const edits = seen.edits.items.len + staged + seen.ignored.items.len;
+        if (edits == 0) {
             try self.discard(p, path);
         } else {
             try sys.removeTree(dir, "removed");
             const hex: [40]u8 = if (head) |h| tree.oidHex(h) else undefined;
             if (head) |h| try p.repo.setRef(try std.fmt.allocPrint(a, "refs/smithers/trash/{s}", .{entry}), h);
-            const note = try std.json.Stringify.valueAlloc(a, TrashNote{ .head = if (head != null) &hex else null, .edits = seen.edits.items.len, .folder = s.folder, .branch = s.branch }, .{});
+            const note = try std.json.Stringify.valueAlloc(a, TrashNote{ .head = if (head != null) &hex else null, .edits = edits, .folder = s.folder, .branch = s.branch }, .{});
             try sys.writeFileAtomic(dir, "note.json", note, 0o600, true);
         }
         // Nothing was ever committed: the name is free again.
@@ -1916,15 +1960,18 @@ pub const Workspace = struct {
     }
 
     fn loadSignIn(self: *Workspace) !void {
-        const token = sys.readFile(self.gpa, self.home, "token", 1 << 16) catch return;
+        const text = sys.readFile(self.gpa, self.home, "token", 1 << 16) catch return;
         defer {
-            std.crypto.secureZero(u8, token);
-            self.gpa.free(token);
+            std.crypto.secureZero(u8, text);
+            self.gpa.free(text);
         }
-        const url = try sys.readFile(self.gpa, self.home, "hub", 4096);
-        defer self.gpa.free(url);
-        self.cloud = try self.connect(std.mem.trim(u8, url, " \n"), std.mem.trim(u8, token, " \n"));
+        const p = try std.json.parseFromSlice(SignIn, self.gpa, text, .{});
+        defer p.deinit();
+        self.cloud = try self.connect(p.value.hub, p.value.token);
     }
+
+    /// One file, so that a token can never meet the address of another Hub.
+    const SignIn = struct { hub: []const u8, token: []const u8 };
 
     pub fn login(self: *Workspace, url: []const u8, token: []const u8, fault: *Fault) !void {
         const k = self.connect(url, token) catch |e| {
@@ -1951,8 +1998,14 @@ pub const Workspace = struct {
             fault.* = if (e == error.Denied) .{ .code = "sign_in_refused", .message = "The Hub did not accept this sign-in." } else .{ .code = "offline", .message = "The Hub cannot be reached." };
             return error.Reported;
         };
-        try sys.writeFileAtomic(self.home, "token", token, 0o600, true);
-        try sys.writeFileAtomic(self.home, "hub", k.url, 0o600, true);
+        const text = try std.json.Stringify.valueAlloc(self.gpa, SignIn{ .hub = k.url, .token = token }, .{});
+        defer {
+            std.crypto.secureZero(u8, text);
+            self.gpa.free(text);
+        }
+        self.sign_mu.lock();
+        defer self.sign_mu.unlock();
+        try sys.writeFileAtomic(self.home, "token", text, 0o600, true);
         self.mu.lock();
         const old = self.cloud;
         self.cloud = k;
@@ -1969,7 +2022,9 @@ pub const Workspace = struct {
     }
 
     pub fn logout(self: *Workspace) !void {
-        for ([_][:0]const u8{ "token", "hub" }) |n| sys.unlink(self.home, n) catch |e| if (e != error.NotFound) return e;
+        self.sign_mu.lock();
+        defer self.sign_mu.unlock();
+        sys.unlink(self.home, "token") catch |e| if (e != error.NotFound) return e;
         self.mu.lock();
         const old = self.cloud;
         self.cloud = null;
@@ -2149,10 +2204,12 @@ pub const Workspace = struct {
         const a = arena.allocator();
         try self.loadRefs(p);
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
-        self.mu.lock();
-        const id = p.hub;
-        for (p.snap.known.keys(), p.snap.known.values()) |n, x| if (x.head != null) try names.append(a, try a.dupe(u8, n));
-        self.mu.unlock();
+        const id = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            for (p.snap.known.keys(), p.snap.known.values()) |n, x| if (x.head != null) try names.append(a, try a.dupe(u8, n));
+            break :blk p.hub;
+        };
         if (id == null) {
             if (names.items.len == 0) return;
             if (k.account.len == 0) return self.report(p, p.main, "no_account", "This sign-in does not name an account to keep the project in.", null, true);

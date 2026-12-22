@@ -110,7 +110,9 @@ pub const Hub = struct {
         if (std.json.parseFromSlice(Body, self.gpa, r.body, .{ .ignore_unknown_fields = true })) |p| {
             defer p.deinit();
             Refusal.set(40, &no.code, p.value.code);
-            Refusal.set(300, &no.message, p.value.@"error");
+            // A Hub may quote what it was sent. The sign-in is never repeated to a person.
+            const quotes = std.mem.indexOf(u8, p.value.@"error", self.token) != null or std.mem.indexOf(u8, p.value.@"error", "sh1.") != null;
+            Refusal.set(300, &no.message, if (quotes) "The Hub refused." else p.value.@"error");
             if (p.value.details.current) |h| no.current = tree.parseOid(h);
         } else |_| {}
         if (r.status == 401) return error.Denied;

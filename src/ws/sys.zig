@@ -230,15 +230,30 @@ pub fn clone(src_dir: Fd, src: [:0]const u8, dst_dir: Fd, dst: [:0]const u8) Err
     if (e != .OPNOTSUPP and e != .XDEV) return errnoError(e);
     const in = try open(src_dir, src, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     defer close(in);
+    return copyFd(in, dst_dir, dst);
+}
+
+/// As `clone`, from an open file: whatever happens to its name meanwhile does not matter.
+pub fn cloneOpen(src: Fd, dst_dir: Fd, dst: [:0]const u8) Error!void {
+    try step();
+    const rc = fclonefileat(src, dst_dir, dst.ptr, 0);
+    if (rc == 0) return;
+    const e = posix.errno(rc);
+    if (e != .OPNOTSUPP and e != .XDEV) return errnoError(e);
+    return copyFd(src, dst_dir, dst);
+}
+
+fn copyFd(in: Fd, dst_dir: Fd, dst: [:0]const u8) Error!void {
     const out = try open(dst_dir, dst, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
     defer close(out);
     errdefer unlink(dst_dir, dst) catch {};
     var buf: [128 * 1024]u8 = undefined;
+    var off: u64 = 0;
     while (true) {
-        const n = c.read(in, &buf, buf.len);
-        if (n < 0) return errnoError(posix.errno(n));
+        const n = try preadAll(in, &buf, off);
         if (n == 0) return;
-        try writeAll(out, buf[0..@intCast(n)]);
+        try writeAll(out, buf[0..n]);
+        off += n;
     }
 }
 
@@ -280,6 +295,28 @@ pub fn writeAll(fd: Fd, bytes: []const u8) Error!void {
 }
 
 /// Fill `buf` from `off`, stopping only at end of file.
+/// Write everything to a socket unless `quit` becomes readable first, which it does when its other
+/// end closes. False when the bytes did not all go out.
+pub fn sendAll(fd: Fd, bytes: []const u8, quit: Fd) bool {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = c.send(fd, bytes[at..].ptr, bytes.len - at, c.MSG.DONTWAIT);
+        if (n > 0) {
+            at += @intCast(n);
+            continue;
+        }
+        switch (posix.errno(n)) {
+            .INTR => continue,
+            .AGAIN, .NOBUFS => {},
+            else => return false,
+        }
+        var p = [2]c.pollfd{ .{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }, .{ .fd = quit, .events = c.POLL.IN, .revents = 0 } };
+        _ = c.poll(&p, 2, 1000);
+        if (p[1].revents != 0) return false;
+    }
+    return true;
+}
+
 pub fn preadAll(fd: Fd, buf: []u8, off: u64) Error!usize {
     var got: usize = 0;
     while (got < buf.len) {

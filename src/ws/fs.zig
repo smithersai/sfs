@@ -101,6 +101,9 @@ pub const Branch = struct {
     /// Changes at or before this clock are no longer listed one by one.
     forgotten: u64 = 0,
 
+    /// Some local file here has, or had, more than one name.
+    links: bool = false,
+
     next_removed: u64 = 1,
     last_kind: undo.Kind = .mark,
     scan: Scan = .{},
@@ -254,6 +257,8 @@ pub const Fs = struct {
     projects: std.StringHashMapUnmanaged(*Project) = .{},
     virtual_ns: i64,
     making: std.StringHashMapUnmanaged(*Making) = .{},
+    /// The clock the last opened folder started from; see `addBranch`.
+    epoch: u64 = 0,
     /// Files written since `Dedup` last looked, oldest first from `settled_at`.
     settling: std.ArrayListUnmanaged(*Node) = .empty,
     settled_at: usize = 0,
@@ -589,6 +594,7 @@ pub const Fs = struct {
             const kind = kindOf(st);
             var id = n.id;
             if (kind == .file and st.nlink > 1) {
+                if (n.branch) |b| b.links = true;
                 if (self.linked.getOrPut(self.gpa, st.ino)) |gop| {
                     if (!gop.found_existing) gop.value_ptr.* = id;
                     id = gop.value_ptr.*;
@@ -790,10 +796,17 @@ pub const Fs = struct {
         defer names.deinit(self.gpa);
         for (out.items) |i| try names.put(self.gpa, i.name, {});
         var n: usize = 0;
+        // Names leave the list last: the set still refers to them.
+        var gone: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (gone.items) |x| self.gpa.free(x);
+            gone.deinit(self.gpa);
+        }
+        try gone.ensureTotalCapacity(self.gpa, out.items.len);
         for (out.items) |i| {
             const ours = std.mem.startsWith(u8, i.name, "._") and names.contains(i.name[2..]) and (ds.lower == null or ds.lower.?.get(i.name, false) == null);
             if (ours) {
-                self.gpa.free(i.name);
+                gone.appendAssumeCapacity(i.name);
                 continue;
             }
             out.items[n] = i;
@@ -1035,13 +1048,20 @@ pub const Fs = struct {
         dir.st = null;
         if (self.kids.get(.{ .parent = dir.id, .name = name })) |k| k.st = null;
         if (dir.ds) |ds| self.dropListing(ds);
-        if (!deletion and !isScratch(dir, name) and b.last_kind != .mark) self.logUndo(b, .{ .kind = .mark, .ms = nowMs(), .n = 0, .aux = "", .path = "" });
+        if (!deletion and !isScratch(dir, name)) self.logMark(b);
         self.note(dir, name);
     }
 
     fn note(self: *Fs, dir: *Node, name: []const u8) void {
         const b = dir.branch.?;
         b.clock += 1;
+        defer if (b.links and !isScratch(dir, name)) {
+            // Other names of the file changed with it, and nobody knows which they are. The answer to
+            // the next change query is then every local name.
+            var lb: PathBuf = undefined;
+            const many = if (childPath(dir, "", name, &lb)) |x| (if (sys.stat(b.upper, x)) |st| kindOf(st) == .file and st.nlink > 1 else |_| false) else |_| true;
+            if (many) b.forgotten = b.clock;
+        };
         // Everything below a regenerated directory is one change: Git ignores it as a whole.
         var d = dir;
         var last = name;
@@ -1080,11 +1100,23 @@ pub const Fs = struct {
         return @divFloor(sys.nowNs(), std.time.ns_per_ms);
     }
 
-    fn logUndo(_: *Fs, b: *Branch, r: undo.Record) void {
+    /// Write down how to take a deletion back, before it happens. When that fails the deletion must
+    /// not happen either: its bytes would stay behind without a name.
+    fn logUndo(_: *Fs, b: *Branch, r: undo.Record) Error!void {
         var buf: [2400]u8 = undefined;
-        const line = undo.encode(&buf, r) orelse return;
-        sys.writeAll(b.log, line) catch {};
+        const line = undo.encode(&buf, r) orelse return error.NameTooLong;
+        const size = (try sys.fstat(b.log)).size;
+        sys.writeAll(b.log, line) catch |e| {
+            _ = c.ftruncate(b.log, size); // half a record would spoil the next
+            return e;
+        };
         b.last_kind = r.kind;
+    }
+
+    /// Something other than a deletion happened. Without the record an undo may bring back too much,
+    /// never too little.
+    fn logMark(self: *Fs, b: *Branch) void {
+        if (b.last_kind != .mark) self.logUndo(b, .{ .kind = .mark, .ms = nowMs(), .n = 0, .aux = "", .path = "" }) catch {};
     }
 
     /// Create the local directory behind `dir`, with its parents.
@@ -1161,9 +1193,10 @@ pub const Fs = struct {
             const fd = try sys.open(b.tmp, t, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
             sys.close(fd);
         } else {
-            sys.close(try self.openBlob(dir, l));
-            var cb: cache_mod.BlobCache.PathBuf = undefined;
-            try sys.clone(self.cache.dir, cache_mod.BlobCache.pathOf(&cb, l.oid), b.tmp, t);
+            // The cache may drop the name at any time; the open file stays.
+            const fd = try self.openBlob(dir, l);
+            defer sys.close(fd);
+            try sys.cloneOpen(fd, b.tmp, t);
         }
         errdefer sys.unlink(b.tmp, t) catch {};
         try self.nativize(dir);
@@ -1228,7 +1261,7 @@ pub const Fs = struct {
         if (n.dead or n.kind != .inner) return;
         if (n.noted > b.asked and n.noted > 0 and b.last_kind == .mark) return;
         const dir = n.parent.?;
-        if (!isScratch(dir, n.name) and b.last_kind != .mark) self.logUndo(b, .{ .kind = .mark, .ms = nowMs(), .n = 0, .aux = "", .path = "" });
+        if (!isScratch(dir, n.name)) self.logMark(b);
         self.note(dir, n.name);
         n.noted = b.clock;
     }
@@ -1468,6 +1501,7 @@ pub const Fs = struct {
         var p2: PathBuf = undefined;
         const from = try childPath(src_dir, "", n.name, &p1);
         const st = try sys.stat(b.upper, from);
+        b.links = true;
         // Both names must report one file number from now on.
         const gop = try self.linked.getOrPut(self.gpa, st.ino);
         if (!gop.found_existing or st.nlink == 1) gop.value_ptr.* = n.id;
@@ -1484,13 +1518,13 @@ pub const Fs = struct {
         const b = dir.branch.?;
         const path = try childPath(dir, "", ch.name, &pb);
         if (ch.in_tree and !ch.white) {
-            if (log) self.logUndo(b, .{ .kind = .white, .ms = nowMs(), .n = 0, .aux = "", .path = path });
+            if (log) try self.logUndo(b, .{ .kind = .white, .ms = nowMs(), .n = 0, .aux = "", .path = path });
             try self.setWhite(dir, ch.name);
         }
         if (ch.ref) {
             var tb: [128]u8 = undefined;
             const ctl = try self.ctlPtr(try self.dirState(dir), ch.name);
-            if (log) self.logUndo(b, .{ .kind = .ref, .ms = nowMs(), .n = 0, .aux = formatRef(&tb, ctl.ref.?), .path = path });
+            if (log) try self.logUndo(b, .{ .kind = .ref, .ms = nowMs(), .n = 0, .aux = formatRef(&tb, ctl.ref.?), .path = path });
             try self.dropRef(dir, ch.name);
         }
     }
@@ -1512,7 +1546,7 @@ pub const Fs = struct {
                 const k = b.next_removed;
                 b.next_removed += 1;
                 var nb: [32]u8 = undefined;
-                self.logUndo(b, .{ .kind = .file, .ms = nowMs(), .n = k, .aux = "", .path = path });
+                try self.logUndo(b, .{ .kind = .file, .ms = nowMs(), .n = k, .aux = "", .path = path });
                 try sys.rename(b.upper, path, b.removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{k}, 0) catch unreachable);
             }
         }
@@ -1558,12 +1592,12 @@ pub const Fs = struct {
                 any = true;
                 var qb: PathBuf = undefined;
                 if (log and std.mem.startsWith(u8, e.name, undo.white_prefix))
-                    self.logUndo(b, .{ .kind = .old_white, .ms = nowMs(), .n = 0, .aux = "", .path = try childPath(n, "", e.name[undo.white_prefix.len..], &qb) });
+                    try self.logUndo(b, .{ .kind = .old_white, .ms = nowMs(), .n = 0, .aux = "", .path = try childPath(n, "", e.name[undo.white_prefix.len..], &qb) });
                 try sys.unlink(b.upper, try childPath(n, "", e.name, &qb));
             }
             if (!any) break;
         }
-        if (log) self.logUndo(b, .{ .kind = .dir, .ms = nowMs(), .n = mode & 0o777, .aux = "", .path = path });
+        if (log) try self.logUndo(b, .{ .kind = .dir, .ms = nowMs(), .n = mode & 0o777, .aux = "", .path = path });
         try sys.rmdir(b.upper, path);
     }
 
@@ -1615,7 +1649,7 @@ pub const Fs = struct {
             if (dst.up) |st| try self.removeEmptyLocal(d2, t, st.mode, false);
             self.dropDir(t);
         }
-        if (silly and !isScratch(d1, n1)) self.logUndo(b, .{ .kind = .silly, .ms = nowMs(), .n = 0, .aux = new_path, .path = old_path });
+        if (silly and !isScratch(d1, n1)) try self.logUndo(b, .{ .kind = .silly, .ms = nowMs(), .n = 0, .aux = new_path, .path = old_path });
 
         if (src.up == null or src_dir) {
             if (src.low) |l| try self.setRef(d2, n2, l) else if (dst.ref) try self.dropRef(d2, n2);
@@ -1709,6 +1743,11 @@ pub const Fs = struct {
             .base_time_ns = opts.base_time_ns,
             .owner = opts.owner,
         };
+        // An index may hold a token from before this folder was closed and opened again. Every
+        // number from then must read as forgotten.
+        self.epoch += 1 << 32;
+        b.clock = self.epoch;
+        b.forgotten = self.epoch;
         // A new run of the daemon does not know what happened in between; start past every old number.
         var it = try sys.DirIter.init(dir, "removed");
         while (it.next()) |e| b.next_removed = @max(b.next_removed, (std.fmt.parseInt(u64, e.name, 10) catch 0) + 1);
@@ -1813,18 +1852,53 @@ pub const Fs = struct {
     pub fn clearFor(self: *Fs, b: *Branch, path: []const u8, copies: *const std.StringHashMapUnmanaged(Same)) Error!bool {
         const dir, const name = self.splitPath(b, path) catch |e| return switch (e) {
             error.NotFound => true,
-            error.NotDir => false,
+            // A file stands where the new base has a folder. It is on the list itself, so it goes,
+            // unless it is the person's own.
+            error.NotDir => self.fileAbove(b, path, copies),
             else => e,
         };
-        const ch = self.resolve(dir, name) catch |e| return if (e == error.NotDir) false else e;
+        const ch = self.resolve(dir, name) catch |e| return if (e == error.NotDir) self.fileAbove(b, path, copies) else e;
         if (ch.ref or ch.white) return false;
         const st = ch.up orelse return true;
+        if (kindOf(st) == .dir) {
+            // Git too replaces a folder that holds nothing.
+            var db: PathBuf = undefined;
+            const at = try childPath(dir, "", name, &db);
+            if (!try holdsNothing(b.upper, at)) return false;
+            self.dropBelow(dir, name);
+            var tb: [64]u8 = undefined;
+            const t = sys.tmpName(&tb);
+            try sys.rename(b.upper, at, b.tmp, t);
+            sys.removeTree(b.tmp, t) catch {};
+            return true;
+        }
         const known = copies.get(path) orelse return false;
-        if (known.st.ino != st.ino or known.st.size != st.size or sys.specToNs(known.st.mtimespec) != sys.specToNs(st.mtimespec)) return false;
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| if (n.writers > 0) return false;
+        if (!untouched(known.st, st)) return false;
         var pb: PathBuf = undefined;
         var nb: [64]u8 = undefined;
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, sys.tmpName(&nb));
         if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
+        return true;
+    }
+
+    fn fileAbove(self: *Fs, b: *Branch, path: []const u8, copies: *const std.StringHashMapUnmanaged(Same)) Error!bool {
+        for (path, 0..) |ch, i| if (ch == '/') {
+            const dir, const name = try self.splitPath(b, path[0..i]);
+            const at = try self.resolve(dir, name);
+            if (at.kind() == .dir) continue;
+            return at.up == null and !at.ref or copies.contains(path[0..i]);
+        };
+        return false;
+    }
+
+    /// True when a local folder has no entry of any kind but such folders.
+    fn holdsNothing(parent: sys.Fd, path: [:0]const u8) sys.Error!bool {
+        const d = try sys.openDir(parent, path);
+        defer sys.close(d);
+        var it = try sys.DirIter.init(d, ".");
+        defer it.deinit();
+        while (it.next()) |e| if (e.kind != c.DT.DIR or !try holdsNothing(d, e.name)) return false;
         return true;
     }
 
@@ -1919,6 +1993,12 @@ pub const Fs = struct {
         return .{ n, rest };
     }
 
+    /// True when nobody wrote to a local file between two looks. A program can put the modification
+    /// time back after a write, but never the change time.
+    fn untouched(a: sys.Stat, b: sys.Stat) bool {
+        return a.ino == b.ino and a.size == b.size and sys.specToNs(a.mtimespec) == sys.specToNs(b.mtimespec) and sys.specToNs(a.ctimespec) == sys.specToNs(b.ctimespec);
+    }
+
     /// A local file read outside the lock and found to hold exactly the object `oid`.
     pub const Same = struct { path: []const u8, st: sys.Stat, oid: Oid };
 
@@ -1936,7 +2016,7 @@ pub const Fs = struct {
         const path = try childPath(dir, "", name, &pb);
         const st = try sys.stat(b.upper, path);
         const mtime = sys.specToNs(st.mtimespec);
-        if (st.ino != s.st.ino or st.size != s.st.size or st.mode != s.st.mode or st.nlink != 1 or mtime != sys.specToNs(s.st.mtimespec)) return false;
+        if (!untouched(s.st, st) or st.mode != s.st.mode or st.nlink != 1) return false;
         const perm: u32 = if (e.kind == .symlink) @as(u32, st.mode) & 0o777 else if (e.mode & 0o111 != 0) 0o755 else 0o644;
         if (@as(u32, st.mode) & 0o777 != perm or try baseTime(b, dir, name) != mtime) return false;
         var db: PathBuf = undefined;
@@ -1974,16 +2054,23 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const t = sys.tmpName(buf);
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, t);
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |top| for (self.nodes.items) |n| {
-            var p: ?*Node = n;
-            while (p) |x| : (p = x.parent) if (x == top) {
-                self.dropDir(n);
-                break;
-            };
-        };
+        self.dropBelow(dir, name);
         self.changed(dir, name, true);
         self.forget(dir, name);
         return t;
+    }
+
+    /// Forget what is remembered about a local folder that just went, and about all it held.
+    fn dropBelow(self: *Fs, dir: *Node, name: []const u8) void {
+        const top = self.kids.get(.{ .parent = dir.id, .name = name }) orelse return;
+        for (self.nodes.items) |n| {
+            var p: ?*Node = n;
+            while (p) |x| : (p = x.parent) if (x == top) {
+                self.dropDir(n);
+                n.st = null;
+                break;
+            };
+        }
     }
 
     /// A Git index for the branch's base, as the mount shows it. Pending until the whole tree is here.
@@ -2032,6 +2119,12 @@ pub const Fs = struct {
         w.endDir(d, subdirs, t.oid);
     }
 
+    /// Name a path as a file and as a folder. Some versions of Git take the first to mean one file
+    /// only and would trust everything below a folder that was moved or removed.
+    pub fn addChanged(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), path: []const u8) error{OutOfMemory}!void {
+        try out.print(gpa, "{s}\x00{s}/\x00", .{ path, path });
+    }
+
     /// Paths changed after `since`, for Git's change query. Null when that is no longer known.
     pub fn changesSince(self: *Fs, b: *Branch, since: u64, out: *std.ArrayListUnmanaged(u8)) error{OutOfMemory}!bool {
         b.asked = b.clock;
@@ -2039,8 +2132,7 @@ pub const Fs = struct {
         if (since < b.forgotten or since > b.clock) return false;
         var it = b.changes.iterator();
         while (it.next()) |kv| if (kv.value_ptr.* >= since) {
-            try out.appendSlice(self.gpa, kv.key_ptr.*);
-            try out.append(self.gpa, 0);
+            try addChanged(self.gpa, out, kv.key_ptr.*);
         };
         return true;
     }

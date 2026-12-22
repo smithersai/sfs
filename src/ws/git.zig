@@ -37,7 +37,7 @@ pub const Repo = struct {
         return self.attemptWith(args, input, .{});
     }
 
-    pub const With = struct { secret: ?[2][]const u8 = null, timeout_ms: i64 = std.math.maxInt(i64), cancel: ?*const std.atomic.Value(bool) = null };
+    pub const With = struct { secret: ?[2][]const u8 = null, index: ?[]const u8 = null, timeout_ms: i64 = std.math.maxInt(i64), cancel: ?*const std.atomic.Value(bool) = null };
 
     /// `secret` is one configuration setting handed over in the environment, which other users
     /// cannot read, and never on the command line, which they can.
@@ -46,10 +46,56 @@ pub const Repo = struct {
         defer argv.deinit(self.gpa);
         try argv.appendSlice(self.gpa, &.{ "git", "--git-dir", self.dir });
         try argv.appendSlice(self.gpa, args);
+        var env: Env = undefined;
+        return sys.run(self.gpa, argv.items, input, 1 << 30, .{ .env = environment(&env, o), .timeout_ms = o.timeout_ms, .cancel = o.cancel });
+    }
+
+    const Env = [quiet_env.len + 6][2][]const u8;
+    fn environment(out: *Env, o: With) []const [2][]const u8 {
         const extra = [_][2][]const u8{ .{ "SSH_AUTH_SOCK", if (c.getenv("SSH_AUTH_SOCK")) |v| std.mem.sliceTo(v, 0) else "" }, .{ "USER", if (c.getenv("USER")) |v| std.mem.sliceTo(v, 0) else "" } };
         const s = o.secret orelse [2][]const u8{ "", "" };
-        const env = quiet_env ++ extra ++ [_][2][]const u8{ .{ "GIT_CONFIG_COUNT", if (o.secret != null) "1" else "0" }, .{ "GIT_CONFIG_KEY_0", s[0] }, .{ "GIT_CONFIG_VALUE_0", s[1] } };
-        return sys.run(self.gpa, argv.items, input, 1 << 30, .{ .env = &env, .timeout_ms = o.timeout_ms, .cancel = o.cancel });
+        const all = quiet_env ++ extra ++ [_][2][]const u8{ .{ "GIT_CONFIG_COUNT", if (o.secret != null) "1" else "0" }, .{ "GIT_CONFIG_KEY_0", s[0] }, .{ "GIT_CONFIG_VALUE_0", s[1] } };
+        @memcpy(out[0..all.len], &all);
+        // An empty name would still count as a name.
+        if (o.index) |x| out[all.len] = .{ "GIT_INDEX_FILE", x };
+        return out[0 .. all.len + @intFromBool(o.index != null)];
+    }
+
+    /// Refs that nobody else can move until `finish`. If this process dies, Git lets go of them and
+    /// they stay as they were.
+    pub const Held = struct {
+        child: sys.Child,
+
+        /// Make the prepared updates, or drop them.
+        pub fn finish(self: *Held, commit: bool) Error!void {
+            sys.writeAll(self.child.stdin, if (commit) "commit\n" else "abort\n") catch {};
+            self.child.closeStdin();
+            // Git answers before it ends, and fails when nobody listens.
+            var sink: [64]u8 = undefined;
+            while (c.read(self.child.stdout, &sink, sink.len) > 0) {}
+            if (self.child.wait() != 0) return error.GitFailed;
+        }
+    };
+
+    /// Check and lock the refs named by `updates`, in the format of `git update-ref --stdin`.
+    pub fn hold(self: Repo, updates: []const u8) Error!Held {
+        var env: Env = undefined;
+        var child = sys.spawn(self.gpa, &.{ "git", "--git-dir", self.dir, "update-ref", "--stdin" }, .{ .env = environment(&env, .{}), .stdin = true }) catch return error.SpawnFailed;
+        errdefer _ = child.wait();
+        for ([_][]const u8{ "start\n", updates, "prepare\n" }) |x| sys.writeAll(child.stdin, x) catch return error.GitFailed;
+        const want = "start: ok\nprepare: ok\n";
+        var got: [want.len]u8 = undefined;
+        var n: usize = 0;
+        while (n < want.len) {
+            if (!sys.waitReadable(child.stdout, 10_000)) {
+                child.kill();
+                return error.TimedOut;
+            }
+            const k = c.read(child.stdout, got[n..].ptr, want.len - n);
+            if (k <= 0) return error.GitFailed;
+            n += @intCast(k);
+        }
+        return if (std.mem.eql(u8, &got, want)) .{ .child = child } else error.GitFailed;
     }
 
     pub fn ok(self: Repo, args: []const []const u8) bool {

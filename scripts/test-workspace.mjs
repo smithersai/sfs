@@ -181,7 +181,7 @@ test("main follows origin", async () => {
 
 test("main moves under a kernel that remembers the old files", async () => {
   one.sh("cd app/main; for i in 1 2 3; do cat a.txt package.json new/f; ls -lR; git status; done >/dev/null")
-  const lock = sh(`echo ${one.home}/projects/app/git/worktrees/main-*/index.lock`)
+  const lock = `${sh(`echo ${one.home}/projects/app/git/worktrees/main-*`)}/index.lock`
   sh("cd app; echo v3-longer > a.txt; echo g > new/g; git rm -q new/f; git add -A; git commit -qm three; git push -q")
   const tip = sh("git -C app rev-parse HEAD")
   const git = `git --git-dir ${one.home}/projects/app/git`

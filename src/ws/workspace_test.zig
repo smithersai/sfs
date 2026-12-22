@@ -212,6 +212,76 @@ test "a branch folder is made, edited, removed, brought back and forgotten" {
     try expectEqualStrings("main\ntopic\n", st);
 }
 
+test "what only the index holds keeps a removed folder and stops main" {
+    var r = try Rig.start("staged");
+    defer r.stop();
+    const p = try r.add();
+    const stage =
+        \\cd home/projects/app/git/worktrees/{s}-*; b=$(echo staged | git hash-object -w --stdin); git update-index --cacheinfo 100644,$b,a
+    ;
+    // Staged in `fix`, then changed back in the folder: only the index has it.
+    try r.mkdir("app/fix");
+    try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/fix")).branch.? });
+    try r.sh(try std.fmt.allocPrint(r.arena.allocator(), stage, .{"fix"}));
+    try r.remove("app/fix");
+    try r.ws.settleTrash(p);
+    const kept = try r.ws.trash(p, r.arena.allocator());
+    try expectEqual(@as(usize, 1), kept.len);
+    try expectEqual(@as(usize, 1), kept[0].edits);
+    var f = ws_mod.Fault{};
+    try r.ws.restore(p, "fix", &f);
+    const back = try r.out("cd home/projects/app/git/worktrees/fix-*; git show :a");
+    defer gpa.free(back);
+    try expectEqualStrings("staged\n", back);
+
+    try r.expectFile("app/main/a", "one\n");
+    try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/main")).branch.? });
+    try r.sh(try std.fmt.allocPrint(r.arena.allocator(), stage, .{"main"}));
+    try r.sh("cd work; echo two > a; git commit -qam two; git push -q");
+    r.ws.refresh(p);
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a", "one\n");
+    try r.sh("cd home/projects/app/git/worktrees/main-*; test ! -e index.lock; test \"$(git show :a)\" = staged; git read-tree HEAD");
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a", "two\n");
+}
+
+test "main moves through a file that becomes a folder and back" {
+    var r = try Rig.start("shape");
+    defer r.stop();
+    const p = try r.add();
+    try r.expectFile("app/main/a", "one\n");
+    // A local copy of `a`, equal to the commit, stands in the way at first.
+    try r.write("app/main/a", "one\n");
+    try r.mkdir("app/main/src/empty");
+    try r.sh("cd work; rm a; mkdir a; echo in > a/b; git rm -qr src; echo f > src; git add -A; git commit -qm shape; git push -q");
+    r.ws.refresh(p);
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a/b", "in\n");
+    try r.expectFile("app/main/src", "f\n");
+    try r.write("app/main/a/b", "in\n");
+    try r.sh("cd work; git rm -qr a; echo back > a; git add -A; git commit -qm back; git push -q");
+    r.ws.refresh(p);
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a", "back\n");
+    try expectEqual(@as(usize, 0), (try r.branchStatus("main")).edits);
+}
+
+test "a branch somebody moves meanwhile keeps its files" {
+    var r = try Rig.start("held");
+    defer r.stop();
+    const p = try r.add();
+    const k = p.known("main");
+    const at = tree.oidHex(k.head.?.oid);
+    const tx = try std.fmt.allocPrint(r.arena.allocator(), "update refs/heads/main {s} {s}\n", .{ &at, &at });
+    var held = try p.repo.hold(tx);
+    try std.testing.expectError(error.GitFailed, p.repo.do(&.{ "update-ref", "-d", "refs/heads/main" }));
+    try std.testing.expectError(error.GitFailed, p.repo.hold(tx));
+    try held.finish(false);
+    try p.repo.do(&.{ "update-ref", "-d", "refs/heads/main" });
+    try std.testing.expectError(error.GitFailed, p.repo.hold(tx));
+}
+
 test "a commit survives its folder, and its files stop taking space" {
     var r = try Rig.start("commit");
     defer r.stop();
@@ -322,4 +392,107 @@ test "the budget clears what can be had again and never an edit" {
     var buf: [10]u8 = undefined;
     try expectEqualStrings("xxxxxxxxxx", try r.read("app/old/a", &buf));
     try expectEqual(@as(usize, 1), (try r.branchStatus("old")).edits);
+}
+
+/// True when the answer to Git's query names `path`.
+fn names(r: *Rig, folder: []const u8, token: []const u8, path: []const u8) !bool {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    var pb: [200]u8 = undefined;
+    try expect(try r.ws.changes(try std.fmt.bufPrint(&pb, "{s}/s/app/{s}", .{ r.path, folder }), token, &out));
+    var it = std.mem.splitScalar(u8, out.items, 0);
+    _ = it.next();
+    while (it.next()) |x| if (std.mem.eql(u8, x, path)) return true;
+    return false;
+}
+fn tokenNow(r: *Rig, folder: []const u8, buf: []u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    var pb: [200]u8 = undefined;
+    try expect(try r.ws.changes(try std.fmt.bufPrint(&pb, "{s}/s/app/{s}", .{ r.path, folder }), "sfs:0:0", &out));
+    return std.fmt.bufPrint(buf, "{s}", .{std.mem.sliceTo(out.items, 0)});
+}
+
+test "the change query never leaves a changed path out" {
+    var r = try Rig.start("query");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const t0 = try tokenNow(&r, "fix", &b1);
+    try r.write("app/fix/a", "1\n");
+    try expect(try names(&r, "fix", t0, "a"));
+    const t1 = try tokenNow(&r, "fix", &b2);
+    try expect(!try names(&r, "fix", t1, "a"));
+
+    // A second name of a file changes with it.
+    const top = try r.walk("app/fix");
+    try r.go(Fs.link, .{ r.ws.fs, try r.walk("app/fix/a"), top, "second" });
+    const t2 = try tokenNow(&r, "fix", &b2);
+    try r.write("app/fix/a", "2\n");
+    try expect(try names(&r, "fix", t2, "second"));
+
+    // A folder that moves takes its files with it, also for a Git that reads names literally.
+    const t3 = try tokenNow(&r, "fix", &b2);
+    try r.go(Fs.rename, .{ r.ws.fs, top, "src", top, "lib" });
+    for ([_][]const u8{ "src/", "lib/" }) |x| try expect(try names(&r, "fix", t3, x));
+
+    // Closed and opened again in one run: old tokens know nothing of the new folder.
+    const t4 = try tokenNow(&r, "fix", &b2);
+    try r.write("app/fix/late", "x");
+    try r.remove("app/fix");
+    var f = ws_mod.Fault{};
+    try r.ws.restore(p, "fix", &f);
+    try expect(try names(&r, "fix", t4, "late"));
+    try expect(try names(&r, "fix", t0, "a"));
+}
+
+test "a copy somebody wrote to is not dropped, whatever its time says" {
+    var r = try Rig.start("ctime");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    try r.write("app/fix/a", "one\n");
+    const f = p.open.items[0];
+    const scan = @import("scan.zig");
+    var seen = try scan.run(gpa, r.ws.fs, &f.slot, p.known("fix").head.?.tree, "");
+    defer seen.deinit();
+    try expectEqual(@as(usize, 1), seen.copies.items.len);
+    const s = seen.copies.items[0];
+    const n = try r.walk("app/fix/a");
+    try r.write("app/fix/a", "two\n");
+    try r.go(Fs.setattr, .{ r.ws.fs, n, Fs.Set{ .mtime_ns = sys.specToNs(s.st.mtimespec) } });
+    r.ws.fs.mu.lock();
+    const timed = r.ws.fs.setTime(f.slot.?, "a", sys.specToNs(s.st.mtimespec));
+    r.ws.fs.mu.unlock();
+    try timed;
+    try expect(!try r.go(Fs.dropCopy, .{ r.ws.fs, f.slot.?, s }));
+    try r.expectFile("app/fix/a", "two\n");
+}
+
+test "a removed folder keeps ignored files no tool can make again" {
+    var r = try Rig.start("ignored");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    try r.write("app/fix/.gitignore", ".env\n__pycache__\nnode_modules\n");
+    try r.commit("fix", ".gitignore", ".env\n__pycache__\nnode_modules\n");
+    try r.mkdir("app/fix/node_modules");
+    try r.write("app/fix/node_modules/x", "x");
+    try r.mkdir("app/fix/__pycache__");
+    try r.write("app/fix/__pycache__/x", "x");
+    try r.remove("app/fix");
+    try r.ws.settleTrash(p);
+    try expectEqual(@as(usize, 0), (try r.ws.trash(p, r.arena.allocator())).len);
+
+    _ = try r.walk("app/fix/a");
+    try r.write("app/fix/.env", "KEY=1\n");
+    try expectEqual(@as(usize, 0), (try r.branchStatus("fix")).edits);
+    try r.remove("app/fix");
+    try r.ws.settleTrash(p);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+    var f = ws_mod.Fault{};
+    try r.ws.restore(p, "fix", &f);
+    try r.expectFile("app/fix/.env", "KEY=1\n");
 }
