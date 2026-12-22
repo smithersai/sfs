@@ -1,6 +1,7 @@
 //! `sfs` / `sfsd` — Production Smithers Virtual Monorepo Filesystem Daemon & CLI (Pure Zig).
 //!
 //! Modes:
+//!   sfs [add|restore|login|logout|stop]   the `~/s` workspace on macOS; see src/ws/cli.zig
 //!   sfs daemon --hub <url> --actor <user> [--token <bearer>] --sandbox <id>
 //!              --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>]
 //!              [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
@@ -281,6 +282,9 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const argv = try parseArgSlices(allocator, init.minimal.args);
     defer allocator.free(argv);
+
+    // The `~/s` workspace. Its commands and the older daemon's share no name.
+    if (builtin.os.tag == .macos and sfs.ws.cli.handles(argv[@min(1, argv.len)..])) std.process.exit(sfs.ws.cli.main(argv[1..]));
 
     if (argv.len < 2) {
         writeStderr("usage: sfs <daemon|doctor|status|commit|flush|prefetch|stats|fsmonitor> [options]\n");

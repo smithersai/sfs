@@ -157,8 +157,21 @@ pub const BlobCache = struct {
         self.evictLocked();
     }
 
+    /// Give back at least `bytes`, least recently used first. Returns what was given back.
+    pub fn shrink(self: *BlobCache, bytes: u64) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const before = self.total;
+        self.evictTo(before -| bytes);
+        return before - self.total;
+    }
+
     fn evictLocked(self: *BlobCache) void {
         if (self.max_bytes == 0 or self.total <= self.max_bytes) return;
+        self.evictTo(self.max_bytes - self.max_bytes / 10);
+    }
+
+    fn evictTo(self: *BlobCache, goal: u64) void {
         const Item = struct { oid: Oid, used: u64, size: u64 };
         var items: std.ArrayListUnmanaged(Item) = .empty;
         defer items.deinit(self.gpa);
@@ -171,7 +184,6 @@ pub const BlobCache = struct {
             }
         }.lt);
         // Leave the newest item: the caller is about to open it.
-        const goal = self.max_bytes - self.max_bytes / 10;
         for (items.items[0..items.items.len -| 1]) |i| {
             if (self.total <= goal) break;
             var buf: PathBuf = undefined;

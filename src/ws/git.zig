@@ -12,10 +12,10 @@ const sys = @import("sys.zig");
 const tree = @import("tree.zig");
 const Oid = tree.Oid;
 
-pub const Error = sys.Error || error{ OutOfMemory, SpawnFailed, OutputTooLarge, GitFailed };
+pub const Error = sys.Error || error{ OutOfMemory, SpawnFailed, OutputTooLarge, GitFailed, TimedOut, Canceled };
 
 /// Never wait for a person, and leave index refreshes to the person's own commands.
-const quiet_env = [_][2][]const u8{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_OPTIONAL_LOCKS", "0" }, .{ "GCM_INTERACTIVE", "never" }, .{ "GIT_ASKPASS", "/usr/bin/false" }, .{ "SSH_ASKPASS", "/usr/bin/false" }, .{ "GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10" }, .{ "LC_ALL", "C" } };
+const quiet_env = [_][2][]const u8{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_OPTIONAL_LOCKS", "0" }, .{ "GCM_INTERACTIVE", "never" }, .{ "GIT_ASKPASS", "/usr/bin/false" }, .{ "SSH_ASKPASS", "/usr/bin/false" }, .{ "GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=15 -oServerAliveCountMax=2" }, .{ "LC_ALL", "C" } };
 
 pub const Repo = struct {
     gpa: std.mem.Allocator,
@@ -34,13 +34,22 @@ pub const Repo = struct {
     }
 
     pub fn attempt(self: Repo, args: []const []const u8, input: []const u8) Error!sys.RunResult {
+        return self.attemptWith(args, input, .{});
+    }
+
+    pub const With = struct { secret: ?[2][]const u8 = null, timeout_ms: i64 = std.math.maxInt(i64), cancel: ?*const std.atomic.Value(bool) = null };
+
+    /// `secret` is one configuration setting handed over in the environment, which other users
+    /// cannot read, and never on the command line, which they can.
+    pub fn attemptWith(self: Repo, args: []const []const u8, input: []const u8, o: With) Error!sys.RunResult {
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(self.gpa);
         try argv.appendSlice(self.gpa, &.{ "git", "--git-dir", self.dir });
         try argv.appendSlice(self.gpa, args);
         const extra = [_][2][]const u8{ .{ "SSH_AUTH_SOCK", if (c.getenv("SSH_AUTH_SOCK")) |v| std.mem.sliceTo(v, 0) else "" }, .{ "USER", if (c.getenv("USER")) |v| std.mem.sliceTo(v, 0) else "" } };
-        const env = quiet_env ++ extra;
-        return sys.run(self.gpa, argv.items, input, 1 << 30, .{ .env = &env });
+        const s = o.secret orelse [2][]const u8{ "", "" };
+        const env = quiet_env ++ extra ++ [_][2][]const u8{ .{ "GIT_CONFIG_COUNT", if (o.secret != null) "1" else "0" }, .{ "GIT_CONFIG_KEY_0", s[0] }, .{ "GIT_CONFIG_VALUE_0", s[1] } };
+        return sys.run(self.gpa, argv.items, input, 1 << 30, .{ .env = &env, .timeout_ms = o.timeout_ms, .cancel = o.cancel });
     }
 
     pub fn ok(self: Repo, args: []const []const u8) bool {

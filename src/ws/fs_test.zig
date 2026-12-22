@@ -8,6 +8,7 @@ const tree = @import("tree.zig");
 const fetch = @import("fetch.zig");
 const cache_mod = @import("cache.zig");
 const undo = @import("undo.zig");
+const scan = @import("scan.zig");
 const dedup = @import("dedup.zig");
 const fs_mod = @import("fs.zig");
 const Fs = fs_mod.Fs;
@@ -27,6 +28,7 @@ const Mem = struct {
     }
     fn dir(self: *Mem, entries: []const tree.Entry) !tree.Oid {
         const copy = try self.arena.allocator().dupe(tree.Entry, entries);
+        for (copy) |*e| e.name = try self.arena.allocator().dupe(u8, e.name);
         const obj = try tree.encodeTree(self.gpa, copy);
         defer self.gpa.free(obj);
         const oid = tree.hashObject("tree", obj);
@@ -350,6 +352,77 @@ fn check(rig: *Rig, model: *Model) !void {
     try model.expectSame(&got);
 }
 
+/// A tree with some of what the model shows, some of it changed, and names of its own.
+fn drift(mem: *Mem, model: *Model, prefix: []const u8, r: std.Random, exact: bool) !tree.Oid {
+    var out: std.ArrayListUnmanaged(tree.Entry) = .empty;
+    defer out.deinit(mem.gpa);
+    for (model.map.keys(), model.map.values()) |k, v| {
+        if (!std.mem.startsWith(u8, k, prefix)) continue;
+        const name = k[prefix.len..];
+        if (std.mem.indexOfScalar(u8, name, '/') != null) continue;
+        if (!exact and r.uintLessThan(u8, 5) == 0) continue;
+        if (v) |bytes| {
+            if (!exact and r.uintLessThan(u8, 6) == 0) {
+                try out.append(mem.gpa, try mem.sub(name, &.{try mem.file("a", "was a file")}));
+            } else try out.append(mem.gpa, try mem.file(name, if (!exact and r.uintLessThan(u8, 4) == 0) "other" else bytes));
+        } else {
+            var pb: [80]u8 = undefined;
+            const oid = try drift(mem, model, try std.fmt.bufPrint(&pb, "{s}/", .{k}), r, exact);
+            if (mem.trees.get(oid).?.len > 0) try out.append(mem.gpa, .{ .name = name, .kind = .dir, .mode = 0o040000, .size = 0, .oid = oid });
+        }
+    }
+    if (!exact) for ([_][]const u8{ "y", "new" }) |n| {
+        if (r.uintLessThan(u8, 4) != 0) continue;
+        const taken = for (out.items) |e| {
+            if (std.mem.eql(u8, e.name, n)) break true;
+        } else false;
+        if (taken) continue;
+        try out.append(mem.gpa, if (r.boolean()) try mem.file(n, "from base") else try mem.sub(n, &.{try mem.file("b", "from base")}));
+    };
+    return mem.dir(out.items);
+}
+
+fn noPersist(_: void) fs_mod.Error!void {}
+
+/// Another base appears under the edits. Nothing visible may move, and copies the new base has may go.
+fn rebase(rig: *Rig, model: *Model, r: std.Random) !void {
+    const gpa = rig.gpa;
+    const exact = r.boolean();
+    const new = try drift(rig.mem, model, "", r, exact);
+    try rig.go(Fs.adoptBase, .{ rig.fs, rig.branch, new, {}, noPersist });
+    rig.base = new;
+    try check(rig, model);
+    var slot: ?*fs_mod.Branch = rig.branch;
+    var seen = try scan.run(gpa, rig.fs, &slot, new, "");
+    defer seen.deinit();
+    // Only a file whose contents or mode differ may be called an edit.
+    for (seen.edits.items) |p| {
+        var differs = !model.has(p) or std.mem.indexOf(u8, p, "node_modules") != null;
+        if (model.map.get(p)) |v| if (v) |bytes| {
+            var t: ?[]const tree.Entry = rig.mem.trees.get(new).?;
+            var it = std.mem.splitScalar(u8, p, '/');
+            var found: ?tree.Entry = null;
+            while (it.next()) |part| {
+                found = for (t orelse &.{}) |e| {
+                    if (std.mem.eql(u8, e.name, part)) break e;
+                } else null;
+                t = if (found) |f| rig.mem.trees.get(f.oid) else null;
+            }
+            const mode = (try rig.go(Fs.attr, .{ rig.fs, try rig.walk(p) })).mode;
+            differs = differs or found == null or !std.mem.eql(u8, &found.?.oid, &tree.hashObject("blob", bytes)) or mode & 0o100 != 0;
+        };
+        try std.testing.expect(differs);
+    }
+    var dropped: usize = 0;
+    for (seen.copies.items) |s| {
+        rig.fs.mu.lock();
+        rig.fs.setTime(rig.branch, s.path, sys.specToNs(s.st.mtimespec)) catch unreachable;
+        rig.fs.mu.unlock();
+        if (try rig.go(Fs.dropCopy, .{ rig.fs, rig.branch, s })) dropped += 1;
+    }
+    try check(rig, model);
+}
+
 pub fn fuzzModel(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
     var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
     defer {
@@ -431,6 +504,8 @@ pub fn fuzzModel(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
                 try std.testing.expect(ok);
                 if (!std.mem.eql(u8, a, b)) try model.move(a, b);
             } else |_| try std.testing.expect(!ok);
+        } else if (op < 87) {
+            try rebase(&rig, &model, r);
         } else if (op < 90) {
             const n = rig.walk(p[0]) catch continue;
             const before = try rig.go(Fs.attr, .{ rig.fs, n });
@@ -672,6 +747,20 @@ test "attribute files beside regenerated files live in memory" {
     try rig.restart();
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("kept", try rig.read("d/._a", &buf));
+    // A listing leaves one out while its file is there, and shows it once that is gone.
+    const shows = struct {
+        fn in(r: *Rig, path: []const u8, name: []const u8) !bool {
+            for (try r.go(Fs.list, .{ r.fs, try r.walk(path) })) |i| if (std.mem.eql(u8, i.name, name)) return true;
+            return false;
+        }
+    }.in;
+    try rig.write("d/._zz", "attributes");
+    try std.testing.expect(try shows(&rig, "d", "._zz"));
+    try rig.write("d/zz", "file");
+    try std.testing.expect(!try shows(&rig, "d", "._zz"));
+    try std.testing.expectError(error.NotEmpty, rig.rmdir("d"));
+    try rig.go(Fs.unlink, .{ rig.fs, try rig.walk("d"), "zz" });
+    try std.testing.expect(try shows(&rig, "d", "._zz"));
 }
 
 /// Opens and creates empty branches, slowly, counting how often it was asked.

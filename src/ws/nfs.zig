@@ -610,6 +610,9 @@ pub const Server = struct {
             try x.w.int(1);
             try x.fattr(a);
         }
+        fn used(_: *Op, b: *fs_mod.Branch) void {
+            b.used_ms = sys.monoMs();
+        }
         fn pre(x: *Op, n: *Node) Pre {
             return x.s.fs.attr(n) catch null;
         }
@@ -635,6 +638,10 @@ pub const Server = struct {
             defer x.unlock();
             const w = x.w;
             const n = try x.node();
+            switch (x.proc) {
+                .getattr, .access, .fsstat, .fsinfo, .pathconf => {},
+                else => if (n.branch) |b| x.used(b),
+            }
             switch (x.proc) {
                 .null, .read, .write, .commit => unreachable,
                 .getattr => {
@@ -854,6 +861,7 @@ pub const Server = struct {
             const data, const a = blk: {
                 defer x.unlock();
                 const n = try x.node();
+                if (n.branch) |b| x.used(b);
                 const a = try fs.attr(n);
                 const data = try fs.openRead(n);
                 if (data == .memory) return x.readMemory(data.memory, a);
@@ -926,6 +934,7 @@ pub const Server = struct {
                 defer x.unlock();
                 x.in.at = first;
                 const n = try x.node();
+                if (n.branch) |b| x.used(b);
                 const before = x.pre(n);
                 if (n.ghost != null) {
                     x.in.at = args;

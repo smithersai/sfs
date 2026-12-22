@@ -1,0 +1,325 @@
+//! Projects and branch folders, driven through the engine as the server would, without a mount and
+//! with Git's own programs reading and writing the repositories.
+
+const std = @import("std");
+const c = std.c;
+const sys = @import("sys.zig");
+const tree = @import("tree.zig");
+const fs_mod = @import("fs.zig");
+const ws_mod = @import("workspace.zig");
+const Workspace = ws_mod.Workspace;
+const Fs = fs_mod.Fs;
+const Node = fs_mod.Node;
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+const Rig = struct {
+    path: [:0]const u8,
+    ws: *Workspace,
+    arena: std.heap.ArenaAllocator,
+
+    fn start(tag: []const u8) !Rig {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        const path = try std.fmt.allocPrintSentinel(arena.allocator(), "/tmp/sfs-ws-{s}-{d}", .{ tag, c.getpid() }, 0);
+        try sys.removeTree(c.AT.FDCWD, path);
+        try sys.mkdir(c.AT.FDCWD, path, 0o700);
+        var self = Rig{ .path = path, .ws = undefined, .arena = arena };
+        try self.sh(
+            \\git init -q --bare -b main origin.git; git init -q -b main work; cd work
+            \\git config user.name t; git config user.email t@t; git remote add origin ../origin.git
+            \\mkdir src; echo one > a; echo x > src/x; echo '{}' > package.json; echo node_modules > .gitignore
+            \\git add -A; git commit -qm one; git push -q -u origin main; git switch -qc topic; echo t > t; git add t; git commit -qm topic; git switch -q main
+        );
+        try self.boot();
+        return self;
+    }
+    fn boot(self: *Rig) !void {
+        const a = self.arena.allocator();
+        self.ws = try Workspace.create(gpa, .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{self.path}), .mount = try std.fmt.allocPrint(a, "{s}/s", .{self.path}), .keep_free = 0, .main_wait_ms = 0 });
+    }
+    fn restart(self: *Rig) !void {
+        self.ws.stopWork();
+        self.ws.destroy();
+        try self.boot();
+    }
+    fn stop(self: *Rig) void {
+        self.ws.stopWork();
+        self.ws.destroy();
+        sys.removeTree(c.AT.FDCWD, self.path) catch {};
+        self.arena.deinit();
+    }
+    fn sh(self: *Rig, script: []const u8) !void {
+        gpa.free(try self.out(script));
+    }
+    fn out(self: *Rig, script: []const u8) ![]u8 {
+        const full = try std.fmt.allocPrint(gpa, "set -e; cd {s}\n{s}", .{ self.path, script });
+        defer gpa.free(full);
+        const r = try sys.run(gpa, &.{ "sh", "-c", full }, "", 1 << 20, .{});
+        if (r.code == 0) return r.stdout;
+        std.debug.print("{s}\n{s}\n", .{ script, r.stdout });
+        gpa.free(r.stdout);
+        return error.ScriptFailed;
+    }
+    fn add(self: *Rig) !*ws_mod.Proj {
+        var f = ws_mod.Fault{};
+        const from = try std.fmt.allocPrint(gpa, "{s}/work", .{self.path});
+        defer gpa.free(from);
+        _ = self.ws.add(from, "app", &f) catch |e| {
+            std.debug.print("{s}\n", .{f.message});
+            return e;
+        };
+        return self.ws.find("app").?;
+    }
+
+    fn go(self: *Rig, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+        while (true) {
+            self.ws.fs.mu.lock();
+            const r = @call(.auto, f, args);
+            const need = self.ws.fs.need;
+            self.ws.fs.mu.unlock();
+            if (r) |v| return v else |e| {
+                if (e != error.Pending) return e;
+                self.ws.fetcher.await(need) catch |x| return if (x == error.NotFound) error.NotFound else error.Io;
+            }
+        }
+    }
+    fn walk(self: *Rig, path: []const u8) fs_mod.Error!*Node {
+        var n = self.ws.fs.root();
+        var it = std.mem.tokenizeScalar(u8, path, '/');
+        while (it.next()) |x| n = try self.go(Fs.lookup, .{ self.ws.fs, n, x });
+        return n;
+    }
+    fn parent(self: *Rig, path: []const u8) !struct { *Node, []const u8 } {
+        const i = std.mem.lastIndexOfScalar(u8, path, '/').?;
+        return .{ try self.walk(path[0..i]), path[i + 1 ..] };
+    }
+    fn mkdir(self: *Rig, path: []const u8) !void {
+        const d, const n = try self.parent(path);
+        _ = try self.go(Fs.mkdir, .{ self.ws.fs, d, n, 0o755 });
+    }
+    fn write(self: *Rig, path: []const u8, text: []const u8) !void {
+        const d, const n = try self.parent(path);
+        const f = try self.go(Fs.create, .{ self.ws.fs, d, n, 0o644, false });
+        try self.go(Fs.setattr, .{ self.ws.fs, f, Fs.Set{ .size = 0 } });
+        self.ws.fs.mu.lock();
+        defer self.ws.fs.mu.unlock();
+        const fd = try self.ws.fs.openWrite(f);
+        try sys.pwriteAll(fd, text, 0);
+        try sys.sync(fd); // the volume counts blocks once they are on it
+        self.ws.fs.wrote(f);
+    }
+    fn read(self: *Rig, path: []const u8, buf: []u8) ![]const u8 {
+        return switch (try self.go(Fs.openRead, .{ self.ws.fs, try self.walk(path) })) {
+            .fd => |fd| buf[0..try sys.preadAll(fd, buf, 0)],
+            .empty => "",
+            .memory => |m| m,
+        };
+    }
+    fn expectFile(self: *Rig, path: []const u8, text: []const u8) !void {
+        var buf: [4096]u8 = undefined;
+        try expectEqualStrings(text, try self.read(path, &buf));
+    }
+    /// `rm -rf`, entry by entry, as the program does it.
+    fn remove(self: *Rig, path: []const u8) !void {
+        const d, const name = try self.parent(path);
+        try self.removeIn(d, name);
+    }
+    fn removeIn(self: *Rig, d: *Node, name: []const u8) !void {
+        const n = try self.go(Fs.lookup, .{ self.ws.fs, d, name });
+        const at = try self.go(Fs.attr, .{ self.ws.fs, n });
+        if (at.kind != .dir) return self.go(Fs.unlink, .{ self.ws.fs, d, name });
+        while (true) {
+            const items = try self.go(Fs.list, .{ self.ws.fs, n });
+            if (items.len == 0) break;
+            var nb: [300]u8 = undefined;
+            const kid = try std.fmt.bufPrint(&nb, "{s}", .{items[0].name});
+            try self.removeIn(n, kid);
+        }
+        try self.go(Fs.rmdir, .{ self.ws.fs, d, name });
+    }
+    /// Commit the given file on a branch, as `git commit` in the folder would leave the refs.
+    fn commit(self: *Rig, branch: []const u8, file: []const u8, text: []const u8) !void {
+        const s = try std.fmt.allocPrint(gpa,
+            \\cd home/projects/app/git; export GIT_INDEX_FILE=$PWD/ti GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t
+            \\git read-tree {s}; b=$(printf '%s' '{s}' | git hash-object -w --stdin); git update-index --add --cacheinfo 100644,$b,{s}
+            \\git update-ref refs/heads/{s} $(git commit-tree -m c -p {s} $(git write-tree)); rm ti
+        , .{ branch, text, file, branch, branch });
+        defer gpa.free(s);
+        try self.sh(s);
+        try self.ws.loadRefs(self.ws.find("app").?);
+    }
+    fn branchStatus(self: *Rig, name: []const u8) !Workspace.BranchStatus {
+        const s = try self.ws.status(self.arena.allocator());
+        for (s.projects) |p| for (p.branches) |b| if (std.mem.eql(u8, b.branch, name)) return b;
+        return error.NotListed;
+    }
+};
+
+test "a branch folder is made, edited, removed, brought back and forgotten" {
+    var r = try Rig.start("life");
+    defer r.stop();
+    const p = try r.add();
+    try expectEqualStrings("main", p.main);
+    // The checkout's branch opens by name but is not listed; main is.
+    try expectEqual(@as(usize, 1), (try r.go(Fs.list, .{ r.ws.fs, try r.walk("app") })).len);
+    try r.expectFile("app/topic/t", "t\n");
+    try r.expectFile("app/main/src/x", "x\n");
+
+    try r.mkdir("app/fix");
+    try std.testing.expectError(error.Exists, r.mkdir("app/topic"));
+    try std.testing.expectError(error.Exists, r.mkdir("app/fix"));
+    try expectEqualStrings("new", (try r.branchStatus("fix")).state);
+    try r.write("app/fix/a", "edited\n");
+    try r.write("app/fix/new", "n\n");
+    try r.remove("app/fix/src");
+    const s = try r.branchStatus("fix");
+    try expectEqualStrings("edited", s.state);
+    try expectEqual(@as(usize, 3), s.edits);
+
+    // A restart finds everything.
+    try r.restart();
+    try r.expectFile("app/fix/a", "edited\n");
+    try std.testing.expectError(error.NotFound, r.walk("app/fix/src/x"));
+
+    // Removed and named again at once: a new folder from main, without the old edits.
+    try r.remove("app/fix");
+    try std.testing.expectError(error.NotListed, r.branchStatus("fix"));
+    try r.mkdir("app/fix");
+    try r.expectFile("app/fix/a", "one\n");
+    try r.remove("app/fix");
+
+    // The first one had edits and is kept. The second one had none. Deleting `src` moments before
+    // cannot be told from deleting the folder, so it comes back too: the safe side of the two.
+    const q = r.ws.find("app").?;
+    try r.ws.settleTrash(q);
+    const kept = try r.ws.trash(q, r.arena.allocator());
+    try expectEqual(@as(usize, 1), kept.len);
+    try expectEqual(@as(usize, 2), kept[0].edits);
+    try expect(!q.repo.ok(&.{ "show-ref", "--verify", "--quiet", "refs/heads/fix" }));
+    var f = ws_mod.Fault{};
+    try std.testing.expectError(error.Reported, r.ws.restore(q, "other", &f));
+    try r.ws.restore(q, "fix", &f);
+    try r.expectFile("app/fix/a", "edited\n");
+    try r.expectFile("app/fix/new", "n\n");
+    try r.expectFile("app/fix/src/x", "x\n");
+    try expectEqual(@as(usize, 2), (try r.branchStatus("fix")).edits);
+    try expectEqual(@as(usize, 0), (try r.ws.trash(q, r.arena.allocator())).len);
+    // The person's checkout was only read.
+    const st = try r.out("git -C work status --porcelain; git -C work branch --format='%(refname:short)'");
+    defer gpa.free(st);
+    try expectEqualStrings("main\ntopic\n", st);
+}
+
+test "a commit survives its folder, and its files stop taking space" {
+    var r = try Rig.start("commit");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    try r.write("app/fix/a", "done\n");
+    try r.write("app/fix/b", "still working\n");
+    try r.commit("fix", "a", "done\n");
+    var s = try r.branchStatus("fix");
+    try expectEqual(@as(usize, 1), s.edits);
+    try expectEqualStrings("b", s.editedFiles[0]);
+    const f = p.open.items[0];
+    try expect(sys.exists(f.slot.?.upper, "a"));
+    const before = try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/fix/a") });
+    try r.ws.dropCopies(f);
+    try expect(!sys.exists(f.slot.?.upper, "a"));
+    try expect(sys.exists(f.slot.?.upper, "b"));
+    const after = try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/fix/a") });
+    try expectEqual(before.mtime_ns, after.mtime_ns);
+    try r.restart();
+    try r.expectFile("app/fix/a", "done\n");
+    try expectEqual(before.mtime_ns, (try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/fix/a") })).mtime_ns);
+    s = try r.branchStatus("fix");
+    try expectEqual(@as(usize, 1), s.edits);
+
+    try r.commit("fix", "b", "still working\n");
+    try r.remove("app/fix");
+    const q = r.ws.find("app").?;
+    try r.ws.settleTrash(q);
+    try expectEqual(@as(usize, 0), (try r.ws.trash(q, r.arena.allocator())).len);
+    // The commit makes the name taken, and opening it brings the work back.
+    try std.testing.expectError(error.Exists, r.mkdir("app/fix"));
+    try r.expectFile("app/fix/a", "done\n");
+}
+
+test "main follows origin while it is clean and waits while it is not" {
+    var r = try Rig.start("main");
+    defer r.stop();
+    const p = try r.add();
+    try r.expectFile("app/main/a", "one\n");
+    const kept = (try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/main/package.json") })).mtime_ns;
+    try r.sh("cd work; echo two > a; git rm -q src/x; echo z > z; git add -A; git commit -qm two; git push -q");
+    r.ws.refresh(p);
+    try expect(p.fetch_ok);
+
+    try r.write("app/main/note", "mine\n");
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a", "one\n");
+    // A new branch does not wait for it.
+    try r.mkdir("app/fresh");
+    try r.expectFile("app/fresh/a", "two\n");
+
+    try r.remove("app/main/note");
+    // The first `git` command in the folder writes the index; it must be right after the move too.
+    try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/main")).branch.? });
+    try r.ws.advanceMain(p);
+    try r.expectFile("app/main/a", "two\n");
+    try r.expectFile("app/main/z", "z\n");
+    try std.testing.expectError(error.NotFound, r.walk("app/main/src/x"));
+    try expectEqual(kept, (try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/main/package.json") })).mtime_ns);
+    try expectEqual(@as(usize, 0), (try r.branchStatus("main")).edits);
+    const out = try r.out("cd home/projects/app/git/worktrees/main-*; git -C . diff-index --cached --name-only HEAD; ls index.lock 2>/dev/null || true");
+    defer gpa.free(out);
+    try expectEqualStrings("", out);
+    try r.restart();
+    try r.expectFile("app/main/a", "two\n");
+}
+
+test "the budget clears what can be had again and never an edit" {
+    var r = try Rig.start("budget");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/old");
+    try r.mkdir("app/old/node_modules");
+    const big = try gpa.alloc(u8, 300_000);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    try r.write("app/old/node_modules/lib", big);
+    try r.write("app/old/a", big);
+    try r.mkdir("app/bin");
+    try r.write("app/bin/a", big);
+    try r.remove("app/bin");
+    try r.ws.settleTrash(p);
+    const all = [_]*ws_mod.Proj{p};
+
+    r.ws.budget = 1 << 30;
+    try r.ws.keepBudget(&all);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+    if (r.ws.used_bytes < 900_000) std.debug.print("used {d} trash {d}\n", .{ r.ws.used_bytes, r.ws.trash_bytes });
+    try expect(r.ws.used_bytes > 900_000);
+
+    // Over the budget by a little: only the trash goes.
+    r.ws.budget = r.ws.used_bytes - 1000;
+    try r.ws.keepBudget(&all);
+    try expectEqual(@as(usize, 0), (try r.ws.trash(p, r.arena.allocator())).len);
+    _ = try r.walk("app/old/node_modules/lib");
+
+    // Far over it, but the branch is in use.
+    r.ws.budget = 1;
+    try r.ws.keepBudget(&all);
+    _ = try r.walk("app/old/node_modules/lib");
+
+    r.ws.o.idle_ms = 0;
+    r.ws.o.quiet_ms = 0;
+    try r.ws.keepBudget(&all);
+    try std.testing.expectError(error.NotFound, r.walk("app/old/node_modules"));
+    try r.expectFile("app/old/package.json", "{}\n");
+    var buf: [10]u8 = undefined;
+    try expectEqualStrings("xxxxxxxxxx", try r.read("app/old/a", &buf));
+    try expectEqual(@as(usize, 1), (try r.branchStatus("old")).edits);
+}

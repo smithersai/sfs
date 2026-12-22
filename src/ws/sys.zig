@@ -430,6 +430,83 @@ fn removeTreeOn(dir: Fd, path: [:0]const u8, dev: @TypeOf(@as(Stat, undefined).d
     try rmdir(dir, path);
 }
 
+extern "c" fn flock(fd: c_int, op: c_int) c_int;
+/// Hold a file for as long as this process lives. False when another process has it.
+pub fn lockFile(fd: Fd) bool {
+    return flock(fd, 2 | 4) == 0; // LOCK_EX | LOCK_NB
+}
+
+extern "c" fn proc_listpids(kind: u32, info: u32, buf: ?*anyopaque, size: c_int) c_int;
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: ?*anyopaque, size: c_int) c_int;
+extern "c" fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buf: ?*anyopaque, size: c_int) c_int;
+extern "c" fn proc_pidpath(pid: c_int, buf: [*]u8, size: u32) c_int;
+
+/// Paths under `root` that programs have open, run from, or work in, each NUL-terminated. Asks the
+/// kernel about processes only, never the volume, so a mount that does not answer cannot block it.
+pub fn openPaths(gpa: std.mem.Allocator, root: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const Seen = struct {
+        fn add(a: std.mem.Allocator, o: *std.ArrayListUnmanaged(u8), r: []const u8, raw: []const u8) error{OutOfMemory}!void {
+            const p = std.mem.sliceTo(raw, 0);
+            if (p.len <= r.len or !std.mem.startsWith(u8, p, r) or p[r.len] != '/') return;
+            try o.appendSlice(a, p);
+            try o.append(a, 0);
+        }
+    };
+    const pids = try gpa.alloc(c_int, 16 << 10);
+    defer gpa.free(pids);
+    const got = proc_listpids(1, 0, pids.ptr, @intCast(pids.len * 4)); // PROC_ALL_PIDS
+    const FdInfo = extern struct { fd: i32, kind: u32 };
+    const fds = try gpa.alloc(FdInfo, 8 << 10);
+    defer gpa.free(fds);
+    var path: [4096]u8 = undefined;
+    for (pids[0..@intCast(@divFloor(@max(got, 0), 4))]) |pid| {
+        if (pid <= 0) continue;
+        const n = proc_pidpath(pid, &path, path.len);
+        if (n > 0) try Seen.add(gpa, &out, root, path[0..@intCast(n)]);
+        // struct proc_vnodepathinfo: working directory, then root; each 152 bytes of vnode, a path.
+        var dirs: [2 * (152 + 1024)]u8 = undefined;
+        if (proc_pidinfo(pid, 9, 0, &dirs, dirs.len) == dirs.len) try Seen.add(gpa, &out, root, dirs[152..][0..1024]);
+        const size = proc_pidinfo(pid, 1, 0, fds.ptr, @intCast(fds.len * @sizeOf(FdInfo))); // PROC_PIDLISTFDS
+        for (fds[0..@intCast(@divFloor(@max(size, 0), @sizeOf(FdInfo)))]) |f| {
+            if (f.kind != 1) continue; // files
+            var info: [24 + 152 + 1024]u8 = undefined;
+            if (proc_pidfdinfo(pid, f.fd, 2, &info, info.len) == info.len) try Seen.add(gpa, &out, root, info[24 + 152 ..]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "open files and working directories are found" {
+    const gpa = std.testing.allocator;
+    var nb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&nb, "/private/tmp/sfs-open-{d}", .{c.getpid()}, 0);
+    try mkdir(c.AT.FDCWD, root, 0o700);
+    defer removeTree(c.AT.FDCWD, root) catch {};
+    const dir = try openDir(c.AT.FDCWD, root);
+    defer close(dir);
+    try mkdirp(dir, "a/w", 0o755);
+    try writeFileAtomic(dir, "a/f", "x", 0o644, false);
+    const fd = try open(dir, "a/f", .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    var sb: [128]u8 = undefined;
+    var child = try spawn(gpa, &.{ "sh", "-c", try std.fmt.bufPrint(&sb, "cd {s}/a/w && echo r && read x", .{root}) }, .{ .stdin = true });
+    defer _ = child.wait();
+    var one: [1]u8 = undefined;
+    _ = c.read(child.stdout, &one, 1);
+    const got = try openPaths(gpa, root);
+    defer gpa.free(got);
+    var f_seen = false;
+    var w_seen = false;
+    var it = std.mem.splitScalar(u8, got, 0);
+    while (it.next()) |p| {
+        if (std.mem.endsWith(u8, p, "/a/f")) f_seen = true;
+        if (std.mem.endsWith(u8, p, "/a/w")) w_seen = true;
+    }
+    try std.testing.expect(f_seen and w_seen);
+}
+
 pub fn peerUid(fd: Fd) ?u32 {
     var uid: c.uid_t = 0;
     var gid: c.gid_t = 0;
@@ -512,6 +589,11 @@ pub const SpawnOptions = struct {
     env: []const [2][]const u8 = &.{},
     stdin: bool = false,
     stdout: bool = true,
+    /// Start in a session of its own, so that closing the terminal does not end it.
+    detach: bool = false,
+    /// `run` only: end the command after this long, or when the flag is set.
+    timeout_ms: i64 = std.math.maxInt(i64),
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 pub fn spawn(gpa: std.mem.Allocator, argv: []const []const u8, opts: SpawnOptions) !Child {
@@ -555,7 +637,7 @@ pub fn spawn(gpa: std.mem.Allocator, argv: []const []const u8, opts: SpawnOption
     var attr: c.posix_spawnattr_t = undefined;
     if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
     defer _ = c.posix_spawnattr_destroy(&attr);
-    if (builtin.os.tag == .macos) _ = c.posix_spawnattr_setflags(&attr, @bitCast(@as(c_short, 0x4000))); // POSIX_SPAWN_CLOEXEC_DEFAULT
+    if (builtin.os.tag == .macos) _ = c.posix_spawnattr_setflags(&attr, @bitCast(@as(c_short, if (opts.detach) 0x4400 else 0x4000))); // POSIX_SPAWN_CLOEXEC_DEFAULT, SETSID
 
     var pid: c.pid_t = 0;
     if (posix_spawnp(&pid, args[0].?, &acts, &attr, args.ptr, envp.ptr) != 0) return error.SpawnFailed;
@@ -584,11 +666,15 @@ pub fn run(gpa: std.mem.Allocator, argv: []const []const u8, input: []const u8, 
     }
     // Feed and drain together so neither side can block on a full pipe.
     var sent: usize = 0;
+    const t0 = monoMs();
     if (input.len > 0) _ = c.fcntl(child.stdin, c.F.SETFL, @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
     while (true) {
         var p = [2]c.pollfd{ .{ .fd = child.stdout, .events = c.POLL.IN, .revents = 0 }, .{ .fd = child.stdin, .events = c.POLL.OUT, .revents = 0 } };
         const n: c.nfds_t = if (child.stdin >= 0) 2 else 1;
-        if (c.poll(&p, n, -1) < 0) continue;
+        const ready = c.poll(&p, n, 200);
+        if (monoMs() - t0 > opts.timeout_ms) return error.TimedOut;
+        if (opts.cancel) |x| if (x.load(.acquire)) return error.Canceled;
+        if (ready <= 0) continue;
         if (n == 2 and p[1].revents != 0) {
             const w = c.write(child.stdin, input.ptr + sent, input.len - sent);
             if (w > 0) sent += @intCast(w);

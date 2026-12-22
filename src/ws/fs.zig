@@ -44,7 +44,7 @@ pub const Attr = struct {
     ctime_ns: i64,
 };
 
-const Low = struct { kind: tree.Kind, mode: u32, size: u64, oid: Oid, mtime_ns: i64 };
+pub const Low = struct { kind: tree.Kind, mode: u32, size: u64, oid: Oid, mtime_ns: i64 };
 
 pub const Project = struct {
     folder: []const u8,
@@ -91,6 +91,8 @@ pub const Branch = struct {
     owner: ?*anyopaque = null,
     /// The tree whose complete listing `buildIndex` has already asked for.
     listed: ?Oid = null,
+    /// When a program last did more than ask for attributes here.
+    used_ms: i64 = 0,
 
     clock: u64 = 1,
     /// Clock when someone last asked what changed; a file noted since then need not be noted again.
@@ -187,7 +189,7 @@ pub const Hooks = struct {
     keep_original: *const fn (ctx: *anyopaque, project: *Project, oid: Oid) void,
 };
 
-const Child = struct {
+pub const Child = struct {
     /// The name as stored, which may differ from the name asked for in case only.
     name: []const u8,
     up: ?sys.Stat = null,
@@ -198,10 +200,10 @@ const Child = struct {
     ref: bool = false,
     ghost: ?*Ghost = null,
 
-    fn visible(self: *const Child) bool {
+    pub fn visible(self: *const Child) bool {
         return self.up != null or self.low != null or self.ghost != null;
     }
-    fn kind(self: *const Child) tree.Kind {
+    pub fn kind(self: *const Child) tree.Kind {
         if (self.ghost != null) return .file;
         if (self.up) |st| return kindOf(st);
         return if (self.low.?.kind == .submodule) .dir else self.low.?.kind;
@@ -232,7 +234,7 @@ fn isControlName(name: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, ".sfs-");
 }
 
-const PathBuf = [c.PATH_MAX]u8;
+pub const PathBuf = [c.PATH_MAX]u8;
 
 pub const Fs = struct {
     gpa: std.mem.Allocator,
@@ -359,7 +361,7 @@ pub const Fs = struct {
         return n;
     }
 
-    fn intern(self: *Fs, parent: *Node, name: []const u8) Error!*Node {
+    pub fn intern(self: *Fs, parent: *Node, name: []const u8) Error!*Node {
         if (self.kids.get(.{ .parent = parent.id, .name = name })) |n| return n;
         return self.newNode(parent, name, .inner);
     }
@@ -412,7 +414,7 @@ pub const Fs = struct {
         return buf[at..];
     }
 
-    fn childPath(dir: *const Node, prefix: []const u8, name: []const u8, buf: *PathBuf) Error![:0]const u8 {
+    pub fn childPath(dir: *const Node, prefix: []const u8, name: []const u8, buf: *PathBuf) Error![:0]const u8 {
         var tmp: PathBuf = undefined;
         const d = try relPath(dir, &tmp);
         return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}{s}", .{ d, if (d.len > 0) "/" else "", prefix, name }, 0) catch error.NameTooLong;
@@ -436,7 +438,7 @@ pub const Fs = struct {
     // -----------------------------------------------------------------------------------------
     // Resolving names
 
-    fn getTree(self: *Fs, p: *Project, oid: Oid) Error!*tree.Tree {
+    pub fn getTree(self: *Fs, p: *Project, oid: Oid) Error!*tree.Tree {
         if (p.trees.get(oid)) |t| return t;
         self.need = .{ .tree = .{ .src = &p.source, .oid = oid } };
         return error.Pending;
@@ -528,7 +530,7 @@ pub const Fs = struct {
         return .{ .kind = @fromBackingInt(k), .mode = mode, .size = size, .oid = oid, .mtime_ns = mtime };
     }
 
-    fn resolve(self: *Fs, dir: *Node, name: []const u8) Error!Child {
+    pub fn resolve(self: *Fs, dir: *Node, name: []const u8) Error!Child {
         var out = Child{ .name = name };
         if (isControlName(name) or name.len > max_name) return out;
         const b = try self.inside(dir);
@@ -773,7 +775,31 @@ pub const Fs = struct {
             }
             try self.addItem(&out, e.name);
         };
+        if (ds.native) try self.hideAttributes(ds, &out);
         return self.sealListing(ds, &out);
+    }
+
+    /// macOS keeps extended attributes of `x` in `._x` on volumes without them, finds that file by
+    /// its name, and removes it with `x`. A listing shows it only when `x` is gone, or when the
+    /// project itself has such a file.
+    fn hideAttributes(self: *Fs, ds: *DirState, out: *std.ArrayListUnmanaged(Item)) Error!void {
+        for (out.items) |i| {
+            if (std.mem.startsWith(u8, i.name, "._")) break;
+        } else return;
+        var names: std.StringHashMapUnmanaged(void) = .{};
+        defer names.deinit(self.gpa);
+        for (out.items) |i| try names.put(self.gpa, i.name, {});
+        var n: usize = 0;
+        for (out.items) |i| {
+            const ours = std.mem.startsWith(u8, i.name, "._") and names.contains(i.name[2..]) and (ds.lower == null or ds.lower.?.get(i.name, false) == null);
+            if (ours) {
+                self.gpa.free(i.name);
+                continue;
+            }
+            out.items[n] = i;
+            n += 1;
+        }
+        out.items.len = n;
     }
 
     /// The node behind a listed name. Listed names are already spelled as stored.
@@ -838,7 +864,7 @@ pub const Fs = struct {
         return sys.open(b.upper, path, .{ .ACCMODE = acc, .NOFOLLOW = true }, 0);
     }
 
-    fn openBlob(self: *Fs, dir: *Node, l: Low) Error!sys.Fd {
+    pub fn openBlob(self: *Fs, dir: *Node, l: Low) Error!sys.Fd {
         const p = dir.project.?;
         switch (self.cache.open(l.oid)) {
             .fd => |fd| {
@@ -1688,7 +1714,7 @@ pub const Fs = struct {
         while (it.next()) |e| b.next_removed = @max(b.next_removed, (std.fmt.parseInt(u64, e.name, 10) catch 0) + 1);
         it.deinit();
         var tmp = try sys.DirIter.init(dir, "tmp");
-        while (tmp.next()) |e| sys.unlink(b.tmp, e.name) catch {};
+        while (tmp.next()) |e| sys.removeTree(b.tmp, e.name) catch {};
         tmp.deinit();
         b.last_kind = .white;
         const known = self.kids.get(.{ .parent = p.node.id, .name = folder });
@@ -1705,8 +1731,22 @@ pub const Fs = struct {
 
     /// Forget a branch folder. Its state directory stays as it is.
     pub fn removeBranch(self: *Fs, b: *Branch) void {
+        self.forgetBranch(b, false);
+    }
+
+    /// As `removeBranch`, for a folder that gets other contents at once: its handle stays good.
+    pub fn vacateBranch(self: *Fs, b: *Branch) void {
+        self.forgetBranch(b, true);
+    }
+
+    fn forgetBranch(self: *Fs, b: *Branch, stays: bool) void {
         for (self.nodes.items) |n| if (n.branch == b) {
             self.dropDir(n);
+            if (stays and n == b.node) {
+                n.branch = null;
+                n.st = null;
+                continue;
+            }
             self.freeGhost(n);
             n.dead = true;
             _ = self.kids.remove(.{ .parent = n.parent.?.id, .name = n.name });
@@ -1728,8 +1768,9 @@ pub const Fs = struct {
         return b.node;
     }
 
-    /// Folder names of branches that exist elsewhere, replacing the previous ones.
-    pub fn setElsewhere(self: *Fs, p: *Project, names: []const struct { []const u8, bool }) error{OutOfMemory}!void {
+    /// Folder names of branches that exist elsewhere, replacing the previous ones. True when they
+    /// differ.
+    pub fn setElsewhere(self: *Fs, p: *Project, names: []const struct { []const u8, bool }) error{OutOfMemory}!bool {
         var next: std.StringHashMapUnmanaged(bool) = .{};
         errdefer {
             var it = next.keyIterator();
@@ -1753,6 +1794,38 @@ pub const Fs = struct {
         p.elsewhere.deinit(self.gpa);
         p.elsewhere = next;
         if (changed_any) self.virtual_ns = @max(sys.nowNs(), self.virtual_ns + 1);
+        return changed_any;
+    }
+
+    /// A name nobody has any more, so that it can be made again at once.
+    pub fn forgetElsewhere(self: *Fs, p: *Project, folder: []const u8) void {
+        if (p.elsewhere.fetchRemove(folder)) |kv| self.gpa.free(kv.key);
+    }
+
+    /// Leave a name out of listings. It still opens.
+    pub fn unlistElsewhere(self: *Fs, p: *Project, folder: []const u8) void {
+        if (p.elsewhere.getPtr(folder)) |shown| shown.* = false;
+        self.virtual_ns = @max(sys.nowNs(), self.virtual_ns + 1);
+    }
+
+    /// Before a new base brings `path`: true when no local entry will hide it. A local copy that is
+    /// known to be what the old base had is moved out of the way.
+    pub fn clearFor(self: *Fs, b: *Branch, path: []const u8, copies: *const std.StringHashMapUnmanaged(Same)) Error!bool {
+        const dir, const name = self.splitPath(b, path) catch |e| return switch (e) {
+            error.NotFound => true,
+            error.NotDir => false,
+            else => e,
+        };
+        const ch = self.resolve(dir, name) catch |e| return if (e == error.NotDir) false else e;
+        if (ch.ref or ch.white) return false;
+        const st = ch.up orelse return true;
+        const known = copies.get(path) orelse return false;
+        if (known.st.ino != st.ino or known.st.size != st.size or sys.specToNs(known.st.mtimespec) != sys.specToNs(st.mtimespec)) return false;
+        var pb: PathBuf = undefined;
+        var nb: [64]u8 = undefined;
+        try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, sys.tmpName(&nb));
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
+        return true;
     }
 
     /// Record when base paths last changed. `path` is relative to the branch folder.
@@ -1795,6 +1868,122 @@ pub const Fs = struct {
             };
             gop.value_ptr.* = b.clock;
         }
+    }
+
+    /// Put another tree under the branch without changing anything it shows: what the old base
+    /// supplied and the new one does not becomes a metadata-only entry, and what only the new one
+    /// has is hidden. `persist` runs once the local entries are in place and before the switch, so a
+    /// crash on either side of it shows the same files. Pending until the trees that differ are here.
+    pub fn adoptBase(self: *Fs, b: *Branch, new: Oid, ctx: anytype, comptime persist: fn (@TypeOf(ctx)) Error!void) Error!void {
+        const old = if (b.base) |o| try self.getTree(b.project, o) else null;
+        try self.keepVisible(b.node, old, try self.getTree(b.project, new));
+        try persist(ctx);
+        b.base = new;
+        for (self.nodes.items) |n| if (n.branch == b) self.dropDir(n);
+    }
+
+    fn keepVisible(self: *Fs, dir: *Node, old: ?*tree.Tree, new: ?*tree.Tree) Error!void {
+        if (old) |t| for (t.entries) |*e| {
+            const now = if (new) |x| x.get(e.name, false) else null;
+            if (now) |x| if (x.kind == e.kind and x.mode == e.mode and std.mem.eql(u8, &x.oid, &e.oid)) continue;
+            try self.keepName(dir, e, now);
+        };
+        if (new) |t| for (t.entries) |*e| {
+            if (old == null or old.?.get(e.name, false) == null) try self.keepName(dir, null, e);
+        };
+    }
+
+    fn keepName(self: *Fs, dir: *Node, was: ?*const tree.Entry, now: ?*const tree.Entry) Error!void {
+        const name = (was orelse now.?).name;
+        if (isControlName(name) or name.len > max_name) return;
+        const ch = try self.resolve(dir, name);
+        if (ch.ref or ch.white) return; // already independent of the base
+        if (ch.up) |st| {
+            if (kindOf(st) != .dir) return;
+            const o = if (was) |e| if (e.kind == .dir) try self.getTree(dir.project.?, e.oid) else null else null;
+            const n = if (now) |e| if (e.kind == .dir) try self.getTree(dir.project.?, e.oid) else null else null;
+            if (o == null and n == null) return;
+            return self.keepVisible(try self.lookup(dir, name), o, n);
+        }
+        if (was != null) try self.setRef(dir, name, ch.low.?) else try self.setWhite(dir, name);
+    }
+
+    /// The folder holding `path` and the last name in it, when every step is a folder.
+    fn splitPath(self: *Fs, b: *Branch, path: []const u8) Error!struct { *Node, []const u8 } {
+        var n = b.node;
+        var rest = path;
+        while (std.mem.indexOfScalar(u8, rest, '/')) |s| {
+            n = try self.lookup(n, rest[0..s]);
+            rest = rest[s + 1 ..];
+        }
+        return .{ n, rest };
+    }
+
+    /// A local file read outside the lock and found to hold exactly the object `oid`.
+    pub const Same = struct { path: []const u8, st: sys.Stat, oid: Oid };
+
+    /// Let the base supply a file whose local copy is identical. The caller has recorded the file's
+    /// time with `setTime`. False, with nothing changed, when the two are not interchangeable.
+    pub fn dropCopy(self: *Fs, b: *Branch, s: Same) Error!bool {
+        const dir, const name = try self.splitPath(b, s.path);
+        const ch = try self.resolve(dir, name);
+        const up = ch.up orelse return false;
+        if (ch.white or ch.ref or !ch.in_tree or kindOf(up) == .dir) return false;
+        const e = (try self.dirState(dir)).lower.?.get(name, false) orelse return false;
+        if (!std.mem.eql(u8, &e.oid, &s.oid)) return false;
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| if (n.writers > 0) return false;
+        var pb: PathBuf = undefined;
+        const path = try childPath(dir, "", name, &pb);
+        const st = try sys.stat(b.upper, path);
+        const mtime = sys.specToNs(st.mtimespec);
+        if (st.ino != s.st.ino or st.size != s.st.size or st.mode != s.st.mode or st.nlink != 1 or mtime != sys.specToNs(s.st.mtimespec)) return false;
+        const perm: u32 = if (e.kind == .symlink) @as(u32, st.mode) & 0o777 else if (e.mode & 0o111 != 0) 0o755 else 0o644;
+        if (@as(u32, st.mode) & 0o777 != perm or try baseTime(b, dir, name) != mtime) return false;
+        var db: PathBuf = undefined;
+        const parent: [:0]const u8 = if (dir.kind == .branch) "." else try childPath(dir.parent.?, "", dir.name, &db);
+        const before = try sys.stat(b.upper, parent);
+        try sys.unlink(b.upper, path);
+        // Nothing in the folder changed for anyone who looks, so its time stays too.
+        sys.setMtime(b.upper, parent, sys.specToNs(before.mtimespec)) catch {};
+        dir.st = null;
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
+        return true;
+    }
+
+    /// Drop a whiteout that hides nothing, so that a later base may show the name.
+    pub fn dropWhite(self: *Fs, b: *Branch, path: []const u8) Error!bool {
+        const dir, const name = try self.splitPath(b, path);
+        const ds = try self.dirState(dir);
+        const ctl = try self.ctlPtr(ds, name);
+        if (!ctl.white or (if (ds.lower) |t| t.get(name, self.fold_case) != null else false)) return false;
+        var pb: PathBuf = undefined;
+        try sys.unlink(b.upper, try childPath(dir, undo.white_prefix, name, &pb));
+        ctl.white = false;
+        dir.st = null;
+        return true;
+    }
+
+    /// Take a local folder away at once and return the path below the branch's `tmp` where it now
+    /// is, for the caller to delete without the lock. Refused when the base has a hand in it.
+    pub fn takeAway(self: *Fs, b: *Branch, path: []const u8, buf: *[64]u8) Error![:0]const u8 {
+        const dir, const name = try self.splitPath(b, path);
+        const ch = try self.resolve(dir, name);
+        const st = ch.up orelse return error.NotFound;
+        if (kindOf(st) != .dir) return error.NotDir;
+        if (ch.in_tree or ch.ref or ch.low != null) return error.Access;
+        var pb: PathBuf = undefined;
+        const t = sys.tmpName(buf);
+        try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, t);
+        if (self.kids.get(.{ .parent = dir.id, .name = name })) |top| for (self.nodes.items) |n| {
+            var p: ?*Node = n;
+            while (p) |x| : (p = x.parent) if (x == top) {
+                self.dropDir(n);
+                break;
+            };
+        };
+        self.changed(dir, name, true);
+        self.forget(dir, name);
+        return t;
     }
 
     /// A Git index for the branch's base, as the mount shows it. Pending until the whole tree is here.
