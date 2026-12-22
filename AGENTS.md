@@ -27,7 +27,7 @@ Engineering rules, coding conventions, and required verification gates for contr
 
 ## Required Verification Gates
 
-Run all 11 verification gates before landing changes:
+Run every verification gate before landing changes:
 
 ```bash
 zig fmt --check src build.zig
@@ -42,6 +42,8 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 node scripts/test-workspace.mjs zig-out/bin/sfs   # macOS; add --hub ../hub/bin/hub-server.mjs
 node scripts/test-daemon.mjs zig-out/bin/sfs
 (cd formal && lake build)
+python3 scripts/check-memory-audit.py             # after a reviewed change, refresh MEMORY.md
+python3 verify/smt/run_smt_suite.py               # needs z3; pins four modules
 (cd sdk/effect && pnpm install --frozen-lockfile && pnpm run check:unit && pnpm run build && pnpm run test:unit)
 ```
 
