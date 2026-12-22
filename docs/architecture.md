@@ -94,6 +94,10 @@ This guarantees zero "ghost" lower files can ever bleed through a deleted direct
 
 - Implements RFC 1813 NFSv3 + MOUNTv3 over localhost TCP, allowing native macOS mounting with zero kernel extensions (`macFUSE` not required).
 
+### macOS `~/s` workspace (`src/ws/`)
+
+- Branch folders over Git trees, on an unprivileged NFSv3 mount with a private Unix socket. It shares the ignore rules of the portable core and nothing else with the daemon above. See [`workspace.md`](workspace.md).
+
 ### Browser WASM (`src/wasm.zig` + `sdk/effect`)
 
 - `zig build wasm` builds `zig-out/bin/sfs_core.wasm` targeting `wasm32-freestanding` with `-Doptimize=ReleaseSmall` (~10.2 KB), exporting `sfs_alloc`, `sfs_free`, and `sfs_manifest_count` for `@smithers/sfs` OPFS virtual trees.

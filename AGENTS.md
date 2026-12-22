@@ -39,6 +39,7 @@ zig build fuzz
 zig build bench
 node scripts/test-http-completion.mjs zig-out/bin/sfs
 node scripts/test-verified-commit.mjs zig-out/bin/sfs
+node scripts/test-workspace.mjs zig-out/bin/sfs   # macOS; add --hub ../hub/bin/hub-server.mjs
 (cd formal && lake build)
 (cd sdk/effect && pnpm install --frozen-lockfile && pnpm run check:unit && pnpm run build && pnpm run test:unit)
 ```
@@ -53,8 +54,10 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 - `src/fuse/linux.zig` + `src/fuse/mount_helper.zig` — Pure Zig `/dev/fuse` v7.23+ ABI & non-root `fusermount3` helper
 - `src/nfs/server.zig` — Localhost RFC 1813 NFSv3 + MOUNTv3 TCP server for macOS
 - `src/ctl/server.zig` — Local HTTP/JSON control plane (`/ctl/status`, `/ctl/commit`, `/ctl/commit-verified`, `/ctl/flush`, `/ctl/rebind`, `/ctl/fsmonitor`)
+- `src/ws/` — the `~/s` workspace (macOS): `fs.zig` engine, `nfs.zig` server, `workspace.zig` projects and branches, `daemon.zig`, `cli.zig`, `hubapi.zig`. Read `docs/workspace.md` first; its mount safety rules are binding
 - `src/wasm.zig` — `wasm32-freestanding` browser core (`sfs_core.wasm`)
 - `src/fuzz.zig` — path, wire-protocol & stateful oracle fuzzer
 - `src/bench.zig` + `bench/` — Reproducible `ReleaseFast` benchmark suite
 - `formal/SfsFormal/Overlay.lean` — 15 machine-checked Lean 4 theorems
+- `formal/SfsFormal/Workspace.lean` — moving a branch folder's base is invisible
 - `sdk/effect/` — `@smithers/sfs` Effect v4 / VibeLang SDK

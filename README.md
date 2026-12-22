@@ -65,7 +65,7 @@ zig build fuzz
 # Run reproducible ReleaseFast benchmarks with warmup + p50/p95/ops/sec (see bench/results.md)
 zig build bench
 
-# Machine-check all 17 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
+# Machine-check all 22 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
 (cd formal && lake build)
 
 # Native CLI framed HTTP completion & verified-commit tests
@@ -90,7 +90,19 @@ pnpm run check && pnpm test
 
 For live Linux kernel `/dev/fuse` E2E verification on Linux hosts, see [`scripts/e2e-linux-fuse.mjs`](scripts/e2e-linux-fuse.mjs).
 
-## CLI Usage
+## The `~/s` workspace (macOS)
+
+Every branch as a folder, with edits kept locally and identical files stored once:
+
+```bash
+sfs add .                 # or a URL; prints ~/s/<project>
+mkdir ~/s/app/fix-login   # a new branch from origin's newest main
+sfs                       # unsaved work, disk used, issues
+```
+
+See [`docs/workspace.md`](docs/workspace.md).
+
+## Daemon CLI usage
 
 ```bash
 sfs daemon --hub <url> --actor <user> [--token <bearer>] [--ctl-token <secret>] \
@@ -167,6 +179,7 @@ live accepted receipts in-place preserving open handles and inode identities.
 
 ## Documentation
 
+- [`docs/workspace.md`](docs/workspace.md) — the `~/s` workspace: branch folders, saves, disk budget, limits
 - [`docs/architecture.md`](docs/architecture.md) — FUSE/NFSv3 overlay semantics, lower shadowing, CitC flush/commit, static Linux-musl & WASM builds, and Lean 4 theorems
 - [`AGENTS.md`](AGENTS.md) — TigerStyle Zig rules, security invariants, and verification gates
 - [`bench/results.md`](bench/results.md) — Reproducible `ReleaseFast` benchmark methodology and results
