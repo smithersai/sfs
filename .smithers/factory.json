@@ -5,6 +5,17 @@
   "contributes": {
     "triggers": [
       {
+        "on": "github.push",
+        "flow": "ci",
+        "branches": ["main"],
+        "title": "Check main"
+      },
+      {
+        "on": "github.pull_request",
+        "flow": "ci",
+        "title": "Check pull requests"
+      },
+      {
         "on": "cron",
         "flow": "gardening",
         "cron": "45 8 * * *",
@@ -35,6 +46,18 @@
     ]
   },
   "flows": [
+    {
+      "id": "ci",
+      "summary": "Zig build, tests, fuzz and bench, SMT models, and SDK tests on every push and pull request.",
+      "description": "Build, test, fuzz and benchmark sfs in Zig, check its SMT models and memory audit, and test the SDK.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/ci.ts",
+      "capabilities": ["sandbox:job"],
+      "model": null,
+      "modelInvocable": false,
+      "flows": []
+    },
     {
       "id": "gardening",
       "summary": "Daily sfs gardening checks across Lean 4, Zig/WASM, and @smithers/sfs SDK.",

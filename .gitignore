@@ -5,3 +5,4 @@ formal/.lake/
 sdk/effect/node_modules/
 sdk/effect/dist/
 .sfs-data/
+.ci-env/
