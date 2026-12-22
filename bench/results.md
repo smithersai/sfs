@@ -17,3 +17,32 @@
 | `overlay_fork_dirty50` (10k base) | 15 | 40 × 5 | **17.00 µs** | 18.40 µs | 19.00 µs | 57,670 | O(dirty_entries + dirty_bytes) |
 | `overlay_fork_dirty200` (10k base) | 10 | 25 × 4 | **63.00 µs** | 71.25 µs | 445.00 µs | 12,700 | O(dirty_entries + dirty_bytes) |
 | `wal2_roundtrip_5` (5 files, 480 B) | 25 | 50 × 10 | **4.00 µs** | 4.10 µs | 4.10 µs | 250,000 | O(dirty_entries + dirty_bytes) |
+
+# Three agents in one repository
+
+`bench/three-agents.sh <repository> npm <scratch directory>` runs three agents at once, each in its own branch: `npm ci`, one edit, build, search the whole folder, type check and test. It does so in three workspace folders, then in three `git worktree` folders. Repository: hono. Package caches are warm for both.
+
+Baseline of 2026-12-21, before any optimization. Apple Silicon, macOS 27.2, `ReleaseFast`, two runs. Load average before the workspace half was 2.4 in run 1 and 3.9 in run 2, where other tests ran on the machine.
+
+| | `git worktree` | Workspace | Ratio |
+| --- | ---: | ---: | ---: |
+| Disk, all three | 3,413 MB | 1,013 MB | 0.30 |
+| Install | 16.5 / 15.8 s | 47.5 / 52.5 s | 2.9 / 3.3 |
+| Build | 3.4 / 3.1 s | 3.9 / 4.4 s | 1.2 / 1.5 |
+| Search | 19.7 / 19.8 s | 26.8 / 32.0 s | 1.4 / 1.6 |
+| Type check and test | 6.6 / 6.5 s | 6.6 / 8.2 s | 1.0 / 1.3 |
+| Whole run | 46.1 / 45.2 s | 85.1 / 97.6 s | 1.8 / 2.2 |
+
+Disk is the size of all distinct physical extents (`bench/disk-extents.c`). Run 1 measured 1,242 MB, because files with several names were not shared yet; the table shows run 2.
+
+One install alone takes 24 s in the workspace. Three at once take 50 s each, so installs mostly wait for one another. A sample of the daemon during an install shows its threads waiting for `Fs.mu` or in `openat`, `clonefileat`, `fstatat`, `close`, `renameat`, `pwrite`, `fchmodat` and `setattrlistat`, most of them called with that lock held.
+
+| Call | Work that may be avoidable |
+| --- | --- |
+| WRITE | Opens and closes the local file each time, and reads its attributes again for the reply. `wsize` is 64 KiB |
+| CREATE | Looks for the name, opens, reads attributes, closes, reads the parent's attributes, and drops the parent's listing |
+| LOOKUP of an absent name | Not remembered; each asks the volume |
+| All | One lock for every folder, held during system calls, folder scans and the write of `branch.json` |
+| COMMIT, REMOVE | `fsync` for each file outside tool folders; a deletion also writes a log record and renames |
+| Sharing | Reads and hashes each file two seconds after its last write, while the install still runs |
+| READDIRPLUS, SETATTR | Attributes for each entry under the lock; three or four SETATTR for each new file |
