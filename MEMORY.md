@@ -26,7 +26,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [FUZZ] `src/http_client.zig` Framing views borrow response bytes. Decoded body ownership crosses the client boundary and sockets must close on parse errors.
 - [TEST] `src/hub_http.zig` Each request owns its head buffer, framer and connection. The connection closes or enters the pool on every exit, and only the decoded body transfers to the caller. The testing allocator covers loopback success, retry, timeout and cancel paths. Handshake secrets and the head buffer are wiped. By inspection only: a name lookup that outlives its caller frees its own C-allocated record, and system roots stay loaded until client teardown.
 - [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown must stop serving before destroying shared VFS state. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache.
-- [FUZZ] `src/nfs/server.zig` RPC fields borrow record bytes. Reply storage must remain live through TCP writes and be reclaimed per request. View exports validate a borrowed mount path and return handles backed by the inode table.
+- [FUZZ] `src/nfs/server.zig` RPC fields borrow record bytes. Reply storage must remain live through TCP writes and be reclaimed per request, including the denial written before dispatch. View exports validate a borrowed mount path and return handles backed by the inode table.
 - [ARG] `src/root.zig` Exporting server modules does not transfer ownership of daemon state or descriptors. Snapshot test imports own no persistent buffers. The workspace is compiled on macOS only.
 - [ARG] `src/wasm.zig` Guest linear memory backs exported pointers. Host must respect release boundaries and reacquire views after memory growth.
 - [ARG] `src/bench.zig` Encoded fixtures outlive timed decodes. Release temporary manifests and WAL buffers per iteration.
@@ -69,7 +69,7 @@ src/hub_http.zig 31ae4e2055e2a6db76d6cf4dc5b1bcfc4a1f2d602ce62f8d4ddedcd2eaba61c
 src/ignore_oracle.zig 2dea66c938997f4493e44e630eba713bdd4755dbcc3ab479ca3fb5ae66efb7cf
 src/local_snapshot.zig f84f5867c2afb0550d0884e88b92db07ed7d1bf00cce213ba24f3fc4b5ce60da
 src/main.zig 9e366ebfd48a38d28d094a60b998c24c11bfa6b2b9a11e5514c0781890c33a4f
-src/nfs/server.zig 8268e2749ef7a5826377680ba3d8df0d32fe66889aa932674f16a9eafe2cd8c6
+src/nfs/server.zig 22b5176968b7a06c9d966ecc218f75a9a7a81c2792f1c845bdf6fc6efbe058cc
 src/root.zig 22789b5c072367d657d300e8725837c4a7a87bd5af833cd099377ad6b9d45cc2
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
 src/ws/cache.zig 68256ca9b983bf2d4bd9616ed3681f4ac74479dcf24cd4de8d46e18486252467

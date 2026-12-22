@@ -248,17 +248,13 @@ pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_byt
     var w = XdrWriter{ .allocator = allocator };
     errdefer w.deinit();
 
-    // Enforce AUTH_SYS UID ownership when daemon requires local-user isolation (allow NULL ping proc 0)
-    if (vfs.expected_uid) |exp_uid| {
-        if (proc != 0) {
-            const caller_uid = cred_uid orelse {
-                try writeRpcAuthDenied(&w, xid);
-                return w.buf.toOwnedSlice(allocator);
-            };
-            if (caller_uid != exp_uid) {
-                try writeRpcAuthDenied(&w, xid);
-                return w.buf.toOwnedSlice(allocator);
-            }
+    // Only the owner may call, NULL pings aside. MOUNT also takes root, because macOS sends MNT
+    // with the credential of whoever ran `mount_nfs`. MNT hands out a handle; it reads no file.
+    if (vfs.expected_uid) |owner| {
+        const allowed = if (cred_uid) |uid| uid == owner or (uid == 0 and prog == PROG_MOUNT) else false;
+        if (proc != 0 and !allowed) {
+            try writeRpcAuthDenied(&w, xid);
+            return w.buf.toOwnedSlice(allocator);
         }
     }
 
@@ -1529,4 +1525,93 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
         _ = try rr.readU32();
         try std.testing.expectEqual(NFS3ERR_NOTDIR, try rr.readU32());
     }
+}
+
+/// One call as `uid` (AUTH_SYS), or without a credential. Returns the reply after the xid.
+fn testCall(vfs: *vfs_mod.Vfs, prog: u32, proc: u32, uid: ?u32, args: []const u8) !struct { denied: bool, status: u32, reply: []u8, rest: usize } {
+    const alloc = std.testing.allocator;
+    var cred = XdrWriter{ .allocator = alloc };
+    defer cred.deinit();
+    if (uid) |id| {
+        try cred.writeU32(0); // stamp
+        try cred.writeOpaque("host");
+        for ([_]u32{ id, 20, 0 }) |v| try cred.writeU32(v); // uid, gid, no other groups
+    }
+    var call = XdrWriter{ .allocator = alloc };
+    defer call.deinit();
+    for ([_]u32{ 7, 0, 2, prog, 3, proc, @intFromBool(uid != null) }) |v| try call.writeU32(v);
+    try call.writeOpaque(cred.buf.items);
+    try call.writeU32(0);
+    try call.writeOpaque("");
+    try call.buf.appendSlice(alloc, args);
+    const reply = try dispatchRpcCall(alloc, vfs, call.buf.items);
+    var r = XdrReader{ .buf = reply };
+    _ = try r.readU32(); // xid
+    _ = try r.readU32(); // REPLY
+    if (try r.readU32() == 1) return .{ .denied = true, .status = 0, .reply = reply, .rest = reply.len };
+    try r.skipAuth();
+    try std.testing.expectEqual(@as(u32, 0), try r.readU32()); // SUCCESS
+    const status = if (r.pos < reply.len) try r.readU32() else 0;
+    return .{ .denied = false, .status = status, .reply = reply, .rest = r.pos };
+}
+
+const TestSource = struct {
+    fn readBlob(_: *anyopaque, a: std.mem.Allocator, _: [32]u8) overlay_mod.FsError![]u8 {
+        return a.dupe(u8, "base-bytes");
+    }
+    fn loadRepo(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) overlay_mod.FsError!vfs_mod.LoadedRepo {
+        const entries = [_]manifest_mod.Entry{
+            .{ .kind = .file, .mode = 0o100644, .size = 10, .sha256 = overlay_mod.computeSha256("base-bytes"), .path = "hello.txt", .target = "" },
+        };
+        const bytes = manifest_mod.encode(a, &entries) catch return error.OutOfMemory;
+        defer a.free(bytes);
+        return .{
+            .manifest = manifest_mod.Manifest.decode(a, bytes) catch return error.OutOfMemory,
+            .base_commit_id = a.dupe(u8, "c0ffee") catch return error.OutOfMemory,
+            .ref_name = a.dupe(u8, "main") catch return error.OutOfMemory,
+            .writable = true,
+        };
+    }
+    fn loadStore(_: *anyopaque, a: std.mem.Allocator, _: []const u8) overlay_mod.FsError!manifest_mod.Manifest {
+        return manifest_mod.Manifest.initEmpty(a);
+    }
+    fn vfs(ctx: *u8) !vfs_mod.Vfs {
+        return vfs_mod.Vfs.init(
+            std.testing.allocator,
+            .{ .ctx = ctx, .readFn = readBlob },
+            .{ .ctx = ctx, .loadRepoFn = loadRepo, .loadStoreFn = loadStore },
+        );
+    }
+};
+
+test "root may call MOUNT and no NFS file procedure" {
+    const alloc = std.testing.allocator;
+    var ctx: u8 = 0;
+    var vfs = try TestSource.vfs(&ctx);
+    defer vfs.deinit();
+    vfs.expected_uid = 501;
+    var path = XdrWriter{ .allocator = alloc };
+    defer path.deinit();
+    try path.writeOpaque("/s");
+    for ([_]struct { uid: ?u32, denied: bool }{
+        .{ .uid = 0, .denied = false },
+        .{ .uid = 501, .denied = false },
+        .{ .uid = 502, .denied = true },
+        .{ .uid = null, .denied = true },
+    }) |case| {
+        const got = try testCall(&vfs, PROG_MOUNT, 1, case.uid, path.buf.items);
+        defer alloc.free(got.reply);
+        try std.testing.expectEqual(case.denied, got.denied);
+    }
+    var root = XdrWriter{ .allocator = alloc };
+    defer root.deinit();
+    try root.writeFhInoFor(vfs.instance_id, 1);
+    for (1..22) |proc| {
+        const got = try testCall(&vfs, PROG_NFS, @intCast(proc), 0, root.buf.items);
+        defer alloc.free(got.reply);
+        try std.testing.expect(got.denied);
+    }
+    const owner = try testCall(&vfs, PROG_NFS, 1, 501, root.buf.items);
+    defer alloc.free(owner.reply);
+    try std.testing.expect(!owner.denied and owner.status == NFS3_OK);
 }
