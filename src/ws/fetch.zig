@@ -415,3 +415,60 @@ test "stopping frees a promoted fetch that the background queue still names" {
     slow.go.store(true, .release);
     f.stop();
 }
+
+test "a cache file that went missing after adoption fails its read instead of asking forever" {
+    const c = std.c;
+    const gpa = std.testing.allocator;
+    var nb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&nb, "/tmp/sfs-fetch-t{d}", .{c.getpid()}, 0);
+    try sys.mkdir(c.AT.FDCWD, root, 0o700);
+    defer sys.removeTree(c.AT.FDCWD, root) catch {};
+    const oid = tree.hashObject("blob", "aaaaaaaaaa");
+    {
+        var first = cache_mod.BlobCache.init(gpa, try sys.openDir(c.AT.FDCWD, root), 0);
+        defer first.deinit();
+        try first.put(oid, "aaaaaaaaaa");
+    }
+    // A new daemon adopts the file; then the file goes (cleaned behind the daemon, or a
+    // concurrent verify of a torn file unlinked it between adopt's stat and its note).
+    var cache = cache_mod.BlobCache.init(gpa, try sys.openDir(c.AT.FDCWD, root), 0);
+    defer cache.deinit();
+    cache.adopt();
+    const hex = std.fmt.bytesToHex(oid, .lower);
+    var pb: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pb, "{s}/{s}/{s}", .{ root, hex[0..2], hex[2..] }, 0);
+    try sys.unlink(c.AT.FDCWD, path);
+
+    const Offline = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        fn list(_: *anyopaque, _: Oid, _: bool, _: tree.Sink) Error!void {}
+        fn blobs(ctx: *anyopaque, _: []const Want, _: *cache_mod.BlobCache) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            return error.Io; // offline
+        }
+        fn noSink(_: *anyopaque, _: Oid, _: []const tree.Entry, _: []const u8) error{OutOfMemory}!void {}
+    };
+    var off = Offline{};
+    var src = Source{ .provider = .{ .ctx = &off, .vt = &.{ .list = Offline.list, .blobs = Offline.blobs } }, .sink = .{ .ctx = &off, .treeFn = Offline.noSink } };
+    var f = Fetcher{ .gpa = gpa, .cache = &cache };
+    try f.start();
+    defer f.stop();
+    // What a read does: open, and when it is not there, wait for the fetch and try again.
+    var rounds: u32 = 0;
+    var failed = false;
+    while (rounds < 5) : (rounds += 1) {
+        switch (cache.open(oid)) {
+            .fd => |fd| {
+                sys.close(fd);
+                break;
+            },
+            else => {},
+        }
+        f.await(.{ .blob = .{ .src = &src, .oid = oid, .size = 10 } }) catch {
+            failed = true;
+            break;
+        };
+    }
+    try std.testing.expect(failed);
+}

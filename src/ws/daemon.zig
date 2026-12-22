@@ -217,7 +217,10 @@ const Daemon = struct {
             .stop => {
                 if (!self.unmount(false)) {
                     const busy = try sys.openPaths(a, self.paths.mount);
-                    fault.* = .{ .code = "in_use", .message = try std.fmt.allocPrint(a, "A program is still using {s}.", .{if (busy.len > 0) std.mem.sliceTo(busy, 0) else self.paths.mount}), .fix = "Close it or leave the folder, then run: sfs stop" };
+                    fault.* = if (busy.len > 0)
+                        .{ .code = "in_use", .message = try std.fmt.allocPrint(a, "A program is still using {s}.", .{std.mem.sliceTo(busy, 0)}), .fix = "Close it or leave the folder, then run: sfs stop" }
+                    else
+                        .{ .code = "in_use", .message = try std.fmt.allocPrint(a, "Something is still using {s}, and it is not a program with an open file there.", .{self.paths.mount}), .fix = "Close programs you used there and try again in a minute. If it stays, restart the Mac. Files are safe." };
                     return error.Reported;
                 }
                 return std.json.Stringify.valueAlloc(a, .{ .ok = true, .data = null }, opts);
@@ -367,8 +370,12 @@ fn run(gpa: std.mem.Allocator, paths: Paths, out: sys.Fd, fault: *workspace.Faul
 
     while (!d.done.load(.acquire)) {
         if (signaled.load(.acquire)) {
-            // Logging out or shutting down does not wait for programs that sit in the folder.
-            if (!d.unmount(false)) _ = d.unmount(true);
+            // Logging out or shutting down does not wait for programs that sit in the folder. When
+            // none is seen to, macOS itself may hold it, and a forced unmount might never return.
+            if (!d.unmount(false)) {
+                const busy = sys.openPaths(gpa, paths.mount) catch "";
+                if (busy.len > 0) _ = d.unmount(true);
+            }
             break;
         }
         if (!sys.waitReadable(listener, 1000)) continue;

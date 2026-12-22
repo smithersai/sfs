@@ -33,11 +33,11 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `src/bench.zig` Encoded fixtures outlive timed decodes. Release temporary manifests and WAL buffers per iteration.
 - [ARG] `src/ignore_oracle.zig` Input and verdict buffers live for the whole process. Each case releases its rule set before the next is read.
 - [ARG] `src/fuzz.zig` Disk spill adapter borrows the store. Destroy replay overlays before store teardown and free oracle buffers independently. Workspace fuzzers remove their own directories.
-- [TEST] `src/ws/sys.zig` Descriptors belong to the caller that opened them. Directory and bulk iterators (`DirIter`, `BulkIter`) and spawned children are released by deinit and wait. File reads return one owned slice.
+- [TEST] `src/ws/sys.zig` Descriptors belong to the caller that opened them. Directory and bulk iterators (`DirIter`, `BulkIter`) and spawned children are released by deinit and wait. A killed child that is still in a system call after two seconds is left to the system. File reads return one owned slice.
 - [FUZZ] `src/ws/tree.zig` A tree owns one block holding its `gitOrder`-sorted entries, names and index. The decoder owns partial levels until deinit and hands finished trees to the sink, which copies them.
 - [TEST] `src/ws/cache.zig` The cache owns its directory descriptor, slot/LRU arrays, free list, in-flight `evicting` map and hash index, all freed at deinit. Contents cross to the caller as descriptors the caller closes; evicted paths unlink outside `mu` while tracked in `evicting`. Restart, corruption and eviction run under the testing allocator.
 - [TEST] `src/ws/fetch.zig` A flight is freed by its completion, or by the background queue when that still names it. Stop joins every thread, then frees what either still names and fails its waiters. Waiters own their own contexts.
-- [FUZZ] `src/ws/fs.zig` Root/project names live in the engine arena and per-branch inner nodes, names, child maps, hardlink maps, change logs and bounded 64-slot open write FD caches live on each branch until freeBranch or deinit. Directory state (including authoritative `local` entries), listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by localDel, dropDir, freeGhost, freeBranch or deinit. Settled records identify nodes by `(branch_slot, node_id)` rather than raw pointers. Every returned descriptor is closed by the caller or returned to the branch cache.
+- [FUZZ] `src/ws/fs.zig` Root/project names live in the engine arena and per-branch inner nodes, names, child maps, hardlink maps, change logs and bounded 32-slot open write FD caches live on each branch until freeBranch or deinit. Directory state (including authoritative `local` entries), listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by localDel, dropDir, freeGhost, freeBranch or deinit. Settled records identify nodes by `(branch_slot, node_id)` rather than raw pointers. Every returned descriptor is closed by the caller or returned to the branch cache.
 - [FUZZ] `src/ws/fs_test.zig` The model owns every path and contents it holds. Each rig stops its threads and removes its own directory.
 - [FUZZ] `src/ws/undo.zig` Parsed records borrow the log bytes. Undo holds no memory and closes each descriptor in the step that opened it.
 - [ARG] `src/ws/localgit.zig` Idle `cat-file --batch` and `--batch-check` Git processes are pooled under a lock and waited for at deinit. An unhealthy one is reaped at once. Streamed `ls-tree` arenas and reply buffers are freed on every exit.
@@ -75,28 +75,28 @@ src/http_client.zig eedfa245aea9d18d89dba0469305286bc4440e6c8504acc420bde2e49b40
 src/hub_http.zig c69c6e9a56fe1360830ef5ef7466e4eb177bf135fdb838898b6baa45b223b662
 src/ignore_oracle.zig 2dea66c938997f4493e44e630eba713bdd4755dbcc3ab479ca3fb5ae66efb7cf
 src/local_snapshot.zig f84f5867c2afb0550d0884e88b92db07ed7d1bf00cce213ba24f3fc4b5ce60da
-src/main.zig 5e3cd37ef175b9bfacecd970d5fd1b01a8844be2a75755bf291d1f13c9b4250d
+src/main.zig aa5f9c1373b79311a626d37f9ae0c9ff031a6fa775ec816180242a916465b489
 src/nfs/server.zig c7dc6ff770ffabb38773404e63d9999528569c552902f5f5469dae4a6f82727d
 src/root.zig b1db9b955fc1225d6ae0e309ed74afaccb8f02fa06953870a5164b6037ed4fa7
 src/secret.zig 53ab12eb0a2ad4acd126c3fbb142b4093cbee2326479cdf34b2e4689f40b733b
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
-src/ws/cache.zig f750974b37af12fd586505d973587b0a83382402dbb91df989cf9deae084d4cc
+src/ws/cache.zig 4ba23164df8c462ac4ac0eb8177ac78e5f82823120e12f9c7743955637b7e385
 src/ws/cli.zig 98b32e76d8568a6814c7ad0d37cb42f3299b29695a73de97442f6ef03981013b
-src/ws/daemon.zig 1280b6c62c5684435c8987f94a35d830dfe278dd9d65cfbeac019cf637b9b67f
+src/ws/daemon.zig c0e05a1451e9dd28a7b5cc148d691d7897ee1ae8277b1c11ef0cd6013d7eeed6
 src/ws/dedup.zig aedfd0a2d349036f8c48d8ad9c6e5d63366c58e9e194db7475ba8285ed5e42f3
-src/ws/fetch.zig 91e7ad75aeec509c62285115027b47813c168a01225a4ea7019e1b82fb080fd3
-src/ws/fs.zig cf1522ff320d325d439aa2582cc80ea84f3d2619722c528a686e7b01941243b4
-src/ws/fs_test.zig 301092972561a96473f69af48dcb26a238abd9ffad703067b312808edbe1017e
+src/ws/fetch.zig 2089378908d47a0bfc22e642847148b1d719310bc278316712a8723bcf247eae
+src/ws/fs.zig 370b20601c8226761b69064d13c1ff3a0b2478cb977ae85ea4d36a770e9811fe
+src/ws/fs_test.zig 06d073f8eb626587c5df0f2f1a2ce82866116783b926c62d6ea8bb7c87b217be
 src/ws/git.zig a6d1e2791c28f3962b3aeee8c08c0b6514741134d1a17532b9535c57c86d7f63
 src/ws/hubapi.zig 3b2215c1f996dea809f929082404a3b8d0077da4a8e703157b60f834cd675cdd
 src/ws/localgit.zig 08cda5d97afc9a70a3840d91e5dc99e4320bf7761fbc30a1f72b0a5b2c0d74c3
 src/ws/mod.zig d3ef23781bb728d2decfd9239f3eddbc84358d788348b0709ee365f6c49843cc
 src/ws/mount.zig 5f6c807594eaaec72e6d413f8ca94255181b3730b00730da4271e8089aa77807
-src/ws/nfs.zig 03d3c13a1abbeb8f9d1d0e2e20ebd7fab32ca008e141164f1363e9e3dfa07b32
+src/ws/nfs.zig 5062d3d4025a5d50e4019e9bd43f094793edf59dc76dca6d103eb6e2f36b442b
 src/ws/scan.zig 782641ed4b8e86d2b392770faab5611302e3cc010ead21496cace2b097995880
-src/ws/sys.zig 581b1f079278edf5cb6cae8fdeb400de25d8420cf2b792941ee75a6c4b3f0e2a
+src/ws/sys.zig 76d5aa5ce02cf4f7e7621f6f990e01728b08313f5ef9c77a926da8b88424768f
 src/ws/tree.zig d94cff37a42184df4ce4b7c5656bf98e917b2c7d2a843535a440e5acae88d9cf
 src/ws/undo.zig 3ff6262d7c373d83b95e41b5de4df770fbc34bc96a6ea12f2ca93aead0695062
-src/ws/workspace.zig 428d7bb429f1f6d1a0a0b2cde41f3b213ba561669b33704dd3f7dde2c3658f2b
-src/ws/workspace_test.zig 7cfb727cd983b5ebb7b5923c4fd5e79155f1d0377178b25ff082f990274bd4e8
+src/ws/workspace.zig e98471c1cc740b2529ff460e3da056219123d428cf9417398c889748e161de9b
+src/ws/workspace_test.zig f9e76cd32776d8fb0451b06cbc90e8b1f4f988b60c8474b348b10b8b01b6542d
 ```

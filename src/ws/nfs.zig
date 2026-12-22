@@ -122,6 +122,11 @@ pub const Server = struct {
     micros: [proc_count]std.atomic.Value(u64) = @splat(.init(0)),
     parked: std.atomic.Value(u32) = .init(0),
     refused: std.atomic.Value(u64) = .init(0),
+    /// Removes held back by `awaitAttributes`, and for how long after the file was made. The kernel
+    /// took up to 28 ms from making it to writing it, with 24 programs at it during two installs.
+    awaiting: std.atomic.Value(u32) = .init(0),
+    await_ms: i64 = 500,
+    warned_ms: std.atomic.Value(i64) = .init(0),
     /// Milliseconds since something other than an attribute was asked for.
     last_use_ms: std.atomic.Value(i64) = .init(0),
 
@@ -243,6 +248,19 @@ pub const Server = struct {
     }
 
     /// Stop answering. The fetcher must already be stopped, so that no request is still parked.
+    /// Once in ten seconds: a full disk fails every write.
+    fn mayWarn(self: *Server) bool {
+        const now = sys.monoMs();
+        const last = self.warned_ms.load(.monotonic);
+        return (last == 0 or now - last > 10_000) and self.warned_ms.cmpxchgStrong(last, now, .monotonic, .monotonic) == null;
+    }
+
+    fn quitting(self: *Server) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.stopping;
+    }
+
     pub fn stop(self: *Server) void {
         self.mu.lock();
         self.stopping = true;
@@ -532,6 +550,8 @@ pub const Server = struct {
             },
             else => |k| {
                 w.list.items.len = body;
+                // Programs seldom hear of this: the kernel writes on their behalf, after they went on.
+                if ((proc == .write or proc == .commit) and (k == error.NotFound or k == error.NoSpace or k == error.Io) and self.mayWarn()) std.log.warn("a {t} failed: {t}", .{ proc, k });
                 try fail(w, proc, statusOf(@errorCast(k)));
             },
         };
@@ -602,16 +622,17 @@ pub const Server = struct {
         fn peekHandleAt(self: *const Op, at: usize) E!struct { id: u64, next: usize } {
             var r = Reader{ .b = self.in.b, .at = at };
             const h = try r.bytes(64);
+            return .{ .id = try self.idOf(h), .next = r.at };
+        }
+
+        fn idOf(x: *const Op, h: []const u8) E!u64 {
             if (h.len != 16) return error.Stale;
-            if (std.mem.readInt(u64, h[0..8], .little) != self.s.fs.session) return error.Stale;
-            return .{ .id = std.mem.readInt(u64, h[8..16], .little), .next = r.at };
+            if (std.mem.readInt(u64, h[0..8], .little) != x.s.fs.session) return error.Stale;
+            return std.mem.readInt(u64, h[8..16], .little);
         }
 
         fn node(x: *Op) E!*Node {
-            const h = try x.in.bytes(64);
-            if (h.len != 16) return error.Stale;
-            if (std.mem.readInt(u64, h[0..8], .little) != x.s.fs.session) return error.Stale;
-            return x.s.fs.node(std.mem.readInt(u64, h[8..16], .little));
+            return x.s.fs.node(try x.idOf(try x.in.bytes(64)));
         }
         fn name(x: *Op) E![]const u8 {
             const n = try x.in.bytes(1024);
@@ -684,6 +705,7 @@ pub const Server = struct {
                 },
                 else => null,
             };
+            if (x.proc == .remove) try x.awaitAttributes(first.id, first.next);
             const guard = Guard.acquire(fs, first.id, second_id);
             defer guard.release(x);
             const w = x.w;
@@ -818,6 +840,31 @@ pub const Server = struct {
                     try x.fattr(a);
                     for ([_]u32{ 32767, fs_mod.max_name, 1, 1, @intFromBool(fs.fold_case), 1 }) |q| try w.int(q);
                 },
+            }
+        }
+
+        /// Keep a remove of a `._name` file waiting while its first contents are still to come.
+        ///
+        /// macOS makes that file to keep an extended attribute, and may remove it for another
+        /// program at the same moment. When the remove is answered first, the kernel forgets the
+        /// file and refuses its own write to it, and `default_setxattr_doubleagent` then takes one
+        /// more hold on it than it returns. The mount is busy from then on, and `umount -f` never
+        /// comes back. That write does not wait for the remove, so waiting here is safe.
+        fn awaitAttributes(x: *Op, dir: u64, at: usize) E!void {
+            const fs = x.s.fs;
+            var r = Reader{ .b = x.in.b, .at = at };
+            const nm = try r.bytes(1024);
+            if (!std.mem.startsWith(u8, nm, "._")) return;
+            // Some workers must stay free to take the write.
+            defer _ = x.s.awaiting.fetchSub(1, .monotonic);
+            if (x.s.awaiting.fetchAdd(1, .monotonic) >= worker_count / 2) return;
+            while (!x.s.quitting()) {
+                {
+                    const guard = Guard.acquire(fs, dir, null);
+                    defer guard.release(x);
+                    if (!fs.awaitsContents(fs.node(dir) catch return, nm, x.s.await_ms)) return;
+                }
+                sys.sleepMs(1);
             }
         }
 
@@ -976,12 +1023,7 @@ pub const Server = struct {
         fn write(x: *Op) E!void {
             const fs = x.s.fs;
             const first = x.in.at;
-            const id = blk: {
-                const h = try x.in.bytes(64);
-                if (h.len != 16) return error.Stale;
-                if (std.mem.readInt(u64, h[0..8], .little) != fs.session) return error.Stale;
-                break :blk std.mem.readInt(u64, h[8..16], .little);
-            };
+            const id = try x.idOf(try x.in.bytes(64));
             const lock = &x.s.write_locks[id % x.s.write_locks.len];
             lock.lock();
             defer lock.unlock();
@@ -1077,7 +1119,7 @@ pub const Server = struct {
 /// Valid, damaged and random requests against a live engine. Every one must get a well-formed reply
 /// or be refused as unreadable, and none may touch memory it should not.
 pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random, rounds: usize) !void {
-    var server = Server{ .gpa = gpa, .fs = fs, .uid = uid, .gid = 20, .listener = -1 };
+    var server = Server{ .gpa = gpa, .fs = fs, .uid = uid, .gid = 20, .listener = -1, .await_ms = 0 };
     const conn = try gpa.create(Server.Conn);
     conn.* = .{ .server = &server, .fd = -1, .in = .{ .fd = -1, .room = try gpa.alloc(u8, 16), .quit = -1 } };
     defer conn.release();

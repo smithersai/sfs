@@ -677,7 +677,7 @@ extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: ?*anyopaque
 extern "c" fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buf: ?*anyopaque, size: c_int) c_int;
 extern "c" fn proc_pidpath(pid: c_int, buf: [*]u8, size: u32) c_int;
 
-/// Paths under `root` that programs have open, run from, or work in, each NUL-terminated. Asks the
+/// `root` and the paths under it that programs have open, run from, or work in, each NUL-terminated. Asks the
 /// kernel about processes only, never the volume, so a mount that does not answer cannot block it.
 pub fn openPaths(gpa: std.mem.Allocator, root: []const u8) error{OutOfMemory}![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -685,7 +685,7 @@ pub fn openPaths(gpa: std.mem.Allocator, root: []const u8) error{OutOfMemory}![]
     const Seen = struct {
         fn add(a: std.mem.Allocator, o: *std.ArrayListUnmanaged(u8), r: []const u8, raw: []const u8) error{OutOfMemory}!void {
             const p = std.mem.sliceTo(raw, 0);
-            if (p.len <= r.len or !std.mem.startsWith(u8, p, r) or p[r.len] != '/') return;
+            if (!std.mem.startsWith(u8, p, r) or (p.len > r.len and p[r.len] != '/')) return;
             try o.appendSlice(a, p);
             try o.append(a, 0);
         }
@@ -819,6 +819,19 @@ pub const Child = struct {
     pub fn kill(self: *Child) void {
         _ = c.kill(self.pid, c.SIG.KILL);
     }
+    /// Kill it and give it a moment to end. One that sits in a system call that never returns, as
+    /// `umount` can, is left behind: waiting for it would only add this process to it.
+    pub fn end(self: *Child) void {
+        self.kill();
+        self.closeStdin();
+        if (self.stdout >= 0) close(self.stdout);
+        self.stdout = -1;
+        for (0..200) |_| {
+            const r = c.waitpid(self.pid, null, c.W.NOHANG);
+            if (r == self.pid or (r < 0 and posix.errno(r) != .INTR)) return;
+            sleepMs(10);
+        }
+    }
 };
 
 pub const SpawnOptions = struct {
@@ -897,8 +910,7 @@ pub fn run(gpa: std.mem.Allocator, argv: []const []const u8, input: []const u8, 
     var child = try spawn(gpa, argv, o);
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer {
-        child.kill();
-        _ = child.wait();
+        child.end();
         out.deinit(gpa);
     }
     // Feed and drain together so neither side can block on a full pipe.

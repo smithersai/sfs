@@ -595,3 +595,89 @@ test "moving main can fail or stop at any step and is finished later" {
     if (stopped < 10 or mended < 3) std.debug.print("stopped {d} mended {d}\n", .{ stopped, mended });
     try expect(stopped >= 10 and mended >= 3);
 }
+
+test "a folder whose copies were dropped is weighed again before the trash goes" {
+    var r = try Rig.start("fbstale");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    const big = try gpa.alloc(u8, 600_000);
+    defer gpa.free(big);
+    for (big, 0..) |*x, i| x.* = 'a' + @as(u8, @truncate((i *% 2654435761 >> 7) % 26));
+    try r.write("app/fix/a", big);
+    try r.commit("fix", "a", big);
+    const f = p.open.items[0];
+
+    // An uncommitted edit in a folder that was removed: it is nowhere but in the trash.
+    try r.mkdir("app/bin");
+    try r.write("app/bin/only-here", "work nobody committed\n");
+    try r.remove("app/bin");
+    try r.ws.settleTrash(p);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+
+    const all = [_]*ws_mod.Proj{p};
+    r.ws.budget = 1 << 30;
+    try r.ws.keepBudget(&all); // the minute's weighing, a moment after the commit
+    const with_copy = r.ws.used_bytes;
+    try r.ws.dropCopies(f); // 30 s after the commit the copy goes; 600 kB are free again
+    try expect(!sys.exists(f.slot.?.upper, "a"));
+    var tb: [64]u8 = undefined;
+    _ = try tokenNow(&r, "fix", &tb); // `git status` in the folder
+    r.ws.budget = with_copy - 100_000; // far more than what is really used now
+    try r.ws.keepBudget(&all);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+}
+
+test "over budget, copies a commit has go before the trash" {
+    var r = try Rig.start("fbcopies");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    const big = try gpa.alloc(u8, 600_000);
+    defer gpa.free(big);
+    for (big, 0..) |*x, i| x.* = @truncate(i *% 2654435761 >> 7);
+    // No NUL or quote in what the commit helper passes through a shell.
+    for (big) |*x| x.* = 'a' + (x.* % 26);
+    try r.write("app/fix/a", big);
+    try r.commit("fix", "a", big);
+    const f = p.open.items[0];
+    try r.ws.dropCopies(f); // what the daemon does 30 s after the commit
+    try expect(!sys.exists(f.slot.?.upper, "a"));
+    // `git checkout -- a`, `git stash`, an editor that saves without a change: the same bytes again.
+    try r.write("app/fix/a", big);
+    try expect(sys.exists(f.slot.?.upper, "a"));
+    try expectEqual(@as(usize, 0), (try r.branchStatus("fix")).edits);
+
+    // An uncommitted edit in a folder that was removed: it is nowhere but in the trash.
+    try r.mkdir("app/bin");
+    try r.write("app/bin/only-here", "work nobody committed\n");
+    try r.remove("app/bin");
+    try r.ws.settleTrash(p);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+
+    const all = [_]*ws_mod.Proj{p};
+    r.ws.budget = 1 << 30;
+    try r.ws.keepBudget(&all);
+    r.ws.o.quiet_ms = 0; // the folder has been quiet long enough
+    r.ws.budget = r.ws.used_bytes - 100_000; // the copy alone is 600 kB
+    try r.ws.keepBudget(&all);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+}
+
+test "a name removed in another spelling than it was made in is gone from the listing" {
+    var r = try Rig.start("fbnfd");
+    defer r.stop();
+    _ = try r.add();
+    try r.mkdir("app/x");
+    try r.mkdir("app/x/d");
+    // Git and most editors write the name precomposed; Finder and every Cocoa program ask for it decomposed.
+    try r.write("app/x/d/caf\u{e9}.txt", "a");
+    const d = try r.walk("app/x/d");
+    _ = try r.go(Fs.attr, .{ r.ws.fs, try r.walk("app/x/d/caf\u{e9}.txt") }); // its attributes are known now
+    try r.go(Fs.unlink, .{ r.ws.fs, d, "cafe\u{301}.txt" });
+    try std.testing.expectError(error.NotFound, r.walk("app/x/d/caf\u{e9}.txt"));
+    const items = try r.go(Fs.list, .{ r.ws.fs, d });
+    const gone = r.go(Fs.rmdir, .{ r.ws.fs, try r.walk("app/x"), "d" });
+    try expectEqual(@as(usize, 0), items.len);
+    try gone;
+}

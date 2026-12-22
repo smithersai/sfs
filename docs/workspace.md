@@ -102,11 +102,14 @@ The kernel remembers names and attributes for 5 to 60 seconds. When the daemon c
 - `umount` runs in a child process with a time limit, because it needs the daemon to answer.
 - The mount is soft. If the daemon dies, programs get an error, and the next `sfs` replaces the mount.
 - The daemon never waits for its own mount while it holds something a request needs.
+- The daemon answers a remove of a new `._name` file after that file's first contents arrive, or after half a second. macOS keeps an extended attribute in such a file, and another program's remove can reach it at the same moment. If the remove wins, the kernel refuses its own write and keeps one hold too many on the file (`default_setxattr_doubleagent` in xnu). From then on `umount` says the mount is busy and `umount -f` never returns, until the Mac restarts.
+- A signal forces the unmount only while a program holds the folder. When only macOS holds it, a forced unmount can hang.
 
 ## Limits
 
 - One user per machine. The sockets refuse every other user except root, which is the kernel.
 - No Git LFS contents, no submodules, no names that are not UTF-8.
+- An unchanged file whose name has accents is found only in the spelling Git stores, usually the composed one. Finder and other Cocoa programs ask in the decomposed one and do not find it.
 - Opening a cloud branch fetches its history, not only its newest files. The Hub's Git endpoint has no partial clone.
 - Automatic `git gc` keeps every object, because a folder may show contents no commit has. `git gc --prune=now` by hand does not know that; commit first.
 - Hooks in the original checkout's `.git/hooks` are not copied. A relative `core.hooksPath` is.

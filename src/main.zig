@@ -23,6 +23,9 @@ const posix = std.posix;
 const sfs = @import("sfs");
 const core = @import("sfs_core");
 
+/// An optimized build hides warnings by default, and the daemon's log is made of them.
+pub const std_options: std.Options = .{ .log_level = .warn };
+
 var shutdown_flag = std.atomic.Value(bool).init(false);
 
 fn handleSignal(_: c.SIG) callconv(.c) void {

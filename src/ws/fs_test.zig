@@ -994,6 +994,76 @@ test "over a socket: garbage is answered, a write lands, and stopping does not w
     try std.testing.expect(sys.monoMs() - t0 < 2000);
 }
 
+test "an attribute file is not removed before its first contents arrive" {
+    const nfs = @import("nfs.zig");
+    const gpa = std.testing.allocator;
+    var mem = Mem{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        mem.blobs.deinit(gpa);
+        mem.trees.deinit(gpa);
+        mem.arena.deinit();
+    }
+    var rig = try Rig.start(gpa, &mem, try sampleTree(&mem), "bare");
+    defer rig.stop();
+    var sb: [100]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&sb, "{s}/n.sock", .{std.mem.sliceTo(&rig.path, 0)}, 0);
+    var server = nfs.Server{ .gpa = gpa, .fs = rig.fs, .uid = c.getuid(), .gid = c.getgid(), .listener = try sys.listenUnix(path), .await_ms = 400 };
+    try server.start();
+    defer server.stop();
+    var client = nfs.TestClient{ .gpa = gpa, .fd = try sys.connectUnix(path) };
+    defer sys.close(client.fd);
+    const Remover = struct {
+        path: [:0]const u8,
+        fs: *Fs,
+        dir: u64,
+        xid: u32 = 9,
+        took: std.atomic.Value(i64) = .init(-1),
+        fn run(r: *@This()) void {
+            r.go() catch |e| std.debug.panic("remove: {t}", .{e});
+        }
+        fn go(r: *@This()) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var cl = nfs.TestClient{ .gpa = std.testing.allocator, .fd = try sys.connectUnix(r.path) };
+            defer sys.close(cl.fd);
+            var h: [20]u8 = undefined;
+            std.mem.writeInt(u32, h[0..4], 16, .big);
+            std.mem.writeInt(u64, h[4..12], r.fs.session, .little);
+            std.mem.writeInt(u64, h[12..20], r.dir, .little);
+            var buf: [1024]u8 = undefined;
+            const p: u32 = @backingInt(nfs.Proc.remove);
+            const t0 = sys.monoMs();
+            r.xid += 1; // a repeated one gets the answer already given
+            const reply = try cl.raw(try nfs.Calls.call(arena.allocator(), r.xid, p, &.{ &h, "\x00\x00\x00\x03._x\x00" }), &buf);
+            try std.testing.expectEqual(0, (try nfs.Calls.check(reply, r.xid, p)).?);
+            r.took.store(sys.monoMs() - t0, .release);
+        }
+    };
+    const root = rig.branch.node;
+    const mods = try rig.go(Fs.mkdir, .{ rig.fs, root, "node_modules", 0o755 });
+    var buf: [1024]u8 = undefined;
+    // On disk, and in memory below a folder of regenerated files.
+    for ([_]*Node{ root, mods }) |dir| {
+        const n = try rig.go(Fs.create, .{ rig.fs, dir, "._x", 0o644, true });
+        var r = Remover{ .path = path, .fs = rig.fs, .dir = dir.id };
+        const t = try std.Thread.spawn(.{}, Remover.run, .{&r});
+        sys.sleepMs(100);
+        try std.testing.expectEqual(-1, r.took.load(.acquire));
+        const said = try client.write(rig.fs, n.id, 0, "attributes", &buf);
+        try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, said[24..28], .big));
+        t.join();
+        try std.testing.expect(r.took.raw < 350);
+        // Written, it goes at once; never written, it goes in the end.
+        for ([_]bool{ true, false }) |written| {
+            const m = try rig.go(Fs.create, .{ rig.fs, dir, "._x", 0o644, true });
+            if (written) _ = try client.write(rig.fs, m.id, 0, "attributes", &buf);
+            r.took.raw = -1;
+            r.run();
+            try std.testing.expect(if (written) r.took.raw < 100 else r.took.raw >= 300 and r.took.raw < 2000);
+        }
+    }
+}
+
 test "every call, whole, cut at each byte, reordered and damaged, is answered on one connection" {
     try hostileClient(std.testing.allocator, 1, 3000);
 }

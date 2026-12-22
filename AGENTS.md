@@ -40,6 +40,7 @@ zig build bench
 node scripts/test-http-completion.mjs zig-out/bin/sfs
 node scripts/test-verified-commit.mjs zig-out/bin/sfs
 node scripts/test-workspace.mjs zig-out/bin/sfs   # macOS; add --hub ../hub/bin/hub-server.mjs
+python3 scripts/stress-workspace.py zig-out/bin/sfs 30   # macOS; after any change to locks, caches or sharing in src/ws
 node scripts/test-daemon.mjs zig-out/bin/sfs
 (cd formal && lake build)
 python3 scripts/check-memory-audit.py             # after a reviewed change, refresh MEMORY.md

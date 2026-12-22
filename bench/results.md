@@ -46,3 +46,19 @@ One install alone takes 24 s in the workspace. Three at once take 50 s each, so 
 | COMMIT, REMOVE | `fsync` for each file outside tool folders; a deletion also writes a log record and renames |
 | Sharing | Reads and hashes each file two seconds after its last write, while the install still runs |
 | READDIRPLUS, SETATTR | Attributes for each entry under the lock; three or four SETATTR for each new file |
+
+## After the optimizations
+
+Same day, repository and machine. Old `main` (`1a358f01`) and the optimized build took turns three times, each with a fresh home. Three installs at once, three searches at once, one search, `git status`, then `rm -rf node_modules`. Load average was 3 to 7, from other work. Median, with the lowest and highest in brackets.
+
+| | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Three installs | 53.5 s (48.4–58.5) | 37.1 s (35.4–38.2) | −31 % |
+| Three searches | 31.4 s (28.2–33.0) | 25.6 s (25.6–26.0) | −18 % |
+| One search | 21.8 s (21.6–22.1) | 23.7 s (23.7–23.9) | **+9 %** |
+| `git status` | 0.08 s | 0.08 s | same |
+| `rm -rf node_modules` | 16.9 s (15.8–18.7) | 15.7 s (15.5–16.5) | −7 % |
+
+One search alone got slower. The cause is not known. It is not the larger transfer size: with 64 KiB instead of 256 KiB it takes 23.9 s.
+
+Against `git worktree` above, three installs still take about twice as long, in exchange for 70 % less disk.

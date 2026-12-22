@@ -122,6 +122,8 @@ pub const Folder = struct {
     /// The commit whose copies were last dropped, and the engine clock when the folder was measured.
     settled: ?Oid = null,
     measured_clock: u64 = std.math.maxInt(u64),
+    /// The same count when `keepBudget` last dropped copies here: nothing changed, nothing to drop.
+    dropped_clock: u64 = std.math.maxInt(u64),
     bytes: u64 = 0,
     /// Size of the undo log when everything it could lose was gone.
     pruned: i64 = -1,
@@ -1989,6 +1991,16 @@ pub const Workspace = struct {
 
     const Weight = struct { total: u64, trash: u64 };
 
+    /// Counts every change to what the folder holds on disk; it only grows.
+    fn clockOf(self: *Workspace, f: *const Folder) ?u64 {
+        self.fs.mu.rlock();
+        defer self.fs.mu.runlock();
+        const b = f.slot orelse return null;
+        b.mu.lock();
+        defer b.mu.unlock();
+        return b.edit_clock + b.space_clock;
+    }
+
     fn weighAll(self: *Workspace, ps: []const *Proj) Weight {
         var sum: u64 = 0;
         var bin: u64 = 0;
@@ -2005,7 +2017,7 @@ pub const Workspace = struct {
                 if (f) |x| if (x.slot) |b| {
                     b.mu.lock();
                     dir = c.dup(b.dir);
-                    clock = b.edit_clock;
+                    clock = b.edit_clock + b.space_clock; // both only grow
                     b.mu.unlock();
                 };
                 self.fs.mu.runlock();
@@ -2063,11 +2075,14 @@ pub const Workspace = struct {
         }.lt);
         var dropped_any = false;
         for (idle.items) |x| if (x.ms >= self.o.quiet_ms) {
-            const head = x.f.p.known(x.f.name).head orelse continue;
-            if (same(x.f.settled, head.oid)) continue;
+            // Also when they were dropped at this commit before: Git may have written them again.
             x.f.p.op.lock();
             defer x.f.p.op.unlock();
-            self.dropCopies(x.f) catch {};
+            const clock = self.clockOf(x.f) orelse continue;
+            const head = x.f.p.known(x.f.name).head orelse continue;
+            if (x.f.dropped_clock == clock and same(x.f.settled, head.oid)) continue;
+            self.dropCopies(x.f) catch continue;
+            x.f.dropped_clock = clock;
             dropped_any = true;
         };
         if (dropped_any) {

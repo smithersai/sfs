@@ -21,6 +21,8 @@ if [ ! -e "$b/warm.$m" ]; then # warm caches, once
   esac) > "$b/warm.log" 2>&1
   rm -rf "$b/warm"; : > "$b/warm.$m"
 fi
+# Start from nothing. The home may only go once its mount has.
+if [ -e "$b/home" ]; then "$sfs" stop > /dev/null 2>&1 || true; mount | grep -q " on $b/s " && { echo "$b/s is still mounted" >&2; exit 1; }; rm -rf "$b/home"; fi
 trap '"$sfs" stop > /dev/null 2>&1 || true' EXIT
 "$sfs" add "$repo" --name bench > /dev/null
 n=$(date +%s) dirs=

@@ -161,6 +161,8 @@ pub const Branch = struct {
     clock: u64 = 1,
     /// Incremented only on real mutations, never on read-only `changesSince` queries.
     edit_clock: u64 = 1,
+    /// Counts what takes or gives space without being an edit: copies dropped, files shared.
+    space_clock: u64 = 0,
     /// Clock when someone last asked what changed; a file noted since then need not be noted again.
     asked: u64 = 0,
     changes: std.StringHashMapUnmanaged(u64) = .{},
@@ -221,6 +223,8 @@ pub const Node = struct {
     dead: bool = false,
     /// Cached `isRegenerated` bit so hot write/delete/commit paths avoid walking parents.
     regen: enum(u2) { unknown, no, yes } = .unknown,
+    /// When this `._name` file was made, until somebody writes to it. See `awaitsContents`.
+    bare_ms: i64 = 0,
     /// True once this node was observed with `nlink > 1`.
     is_linked: bool = false,
     noted: u64 = 0,
@@ -597,12 +601,17 @@ pub const Fs = struct {
         };
     }
 
-    fn localDel(self: *Fs, ds: *DirState, name: []const u8) void {
+    fn localDel(self: *Fs, dir: *Node, name: []const u8) void {
+        const ds = dir.ds orelse return;
         if (!ds.native) return;
         var kb: [256]u8 = undefined;
         if (ds.local.fetchRemove(self.foldKey(&kb, name))) |kv| {
             self.gpa.free(kv.key);
             self.gpa.free(kv.value.spelled);
+        } else if (!isAscii(name)) {
+            // The volume knows more spellings of a name than the map does, so this one may stand
+            // there under another. Only the disk can tell.
+            self.dropDir(dir);
         }
     }
 
@@ -916,7 +925,7 @@ pub const Fs = struct {
 
     /// The stored spelling of a local name on a volume that ignores case.
     fn storedName(self: *Fs, b: *Branch, path: [:0]const u8, name: []const u8, buf: *[1024]u8) []const u8 {
-        if (!self.fold_case) return name;
+        if (!self.fold_case and isAscii(name)) return name;
         const AttrList = extern struct { count: u16 = 5, reserved: u16 = 0, common: u32 = 1, vol: u32 = 0, dir: u32 = 0, file: u32 = 0, fork: u32 = 0 };
         const getattrlistat = struct {
             extern "c" fn getattrlistat(fd: c_int, path: [*:0]const u8, list: *const AttrList, buf: [*]u8, size: usize, opts: c_ulong) c_int;
@@ -929,6 +938,25 @@ pub const Fs = struct {
         const s: usize = 4 + @as(usize, @intCast(off));
         if (s + len > buf.len) return name;
         return buf[s .. s + len - 1];
+    }
+
+    /// `resolve` for a name about to go: its spelling is the one on disk, under which its node, its
+    /// listing and its original are known, and lives in `buf`, because what follows frees names.
+    fn resolveStored(self: *Fs, dir: *Node, name: []const u8, buf: *[max_name]u8) Error!Child {
+        var ch = try self.resolve(dir, name);
+        if (!ch.visible()) return ch; // and it may be longer than `buf`
+        if (ch.up != null and !isAscii(name)) {
+            var pb: PathBuf = undefined;
+            var nb: [1024]u8 = undefined;
+            const s = self.storedName(dir.branch.?, try childPath(dir, "", name, &pb), ch.name, &nb);
+            if (s.len <= max_name and !std.mem.eql(u8, s, ch.name)) {
+                @memcpy(buf[0..s.len], s);
+                return self.resolveStored(dir, buf[0..s.len], buf);
+            }
+        }
+        std.mem.copyForwards(u8, buf[0..ch.name.len], ch.name);
+        ch.name = buf[0..ch.name.len];
+        return ch;
     }
 
     pub fn lookup(self: *Fs, dir: *Node, name: []const u8) Error!*Node {
@@ -961,7 +989,7 @@ pub const Fs = struct {
                 if (!ch.visible()) return error.NotFound;
                 const b = dir.branch.?;
                 if (b.kids.get(.{ .parent = dir.id, .name = ch.name })) |n| return n;
-                if (ch.up != null and self.fold_case and !isAscii(name)) {
+                if (ch.up != null and !isAscii(name)) {
                     var pb: PathBuf = undefined;
                     var nb: [1024]u8 = undefined;
                     const n = try self.intern(dir, self.storedName(b, try childPath(dir, "", name, &pb), ch.name, &nb));
@@ -1621,6 +1649,7 @@ pub const Fs = struct {
     /// Write an in-memory attribute file. False when `n` is an ordinary file.
     pub fn writeGhost(self: *Fs, n: *Node, off: u64, bytes: []const u8) Error!bool {
         const g = n.ghost orelse return false;
+        n.bare_ms = 0;
         const end = off + bytes.len;
         const used = off + std.mem.trimEnd(u8, bytes, "\x00").len;
         if (used > Ghost.max) return error.NoSpace;
@@ -1695,6 +1724,7 @@ pub const Fs = struct {
 
     fn wroteInternal(self: *Fs, n: *Node, post_st: ?sys.Stat) void {
         n.writers -= 1;
+        n.bare_ms = 0;
         self.unsettle(n);
         const b = n.branch orelse return;
         b.edit_clock += 1; // also for a file already noted, so nobody keeps an answer from before
@@ -1844,6 +1874,7 @@ pub const Fs = struct {
             try sys.rename(dir, extra, upper, try childPath(m.parent.?, "", m.name, &pb));
         }
         try sys.rename(dir, name, upper, try childPath(n.parent.?, "", n.name, &pb));
+        b.space_clock += 1;
         const st = try sys.stat(upper, try childPath(n.parent.?, "", n.name, &pb));
         for (names) |m| {
             remember(m, st);
@@ -1982,6 +2013,7 @@ pub const Fs = struct {
                 return e;
             };
             n.ghost = g;
+            n.bare_ms = sys.monoMs();
             return n;
         }
         try self.nativize(dir);
@@ -2003,7 +2035,15 @@ pub const Fs = struct {
             b.fd_cache.put(n.id, fd);
             fd_owned = false;
         }
+        if (std.mem.startsWith(u8, name, "._")) n.bare_ms = sys.monoMs();
         return n;
+    }
+
+    /// True for a `._name` file just made and not written yet. Whoever made it is about to write to
+    /// it; after `ms` nobody is.
+    pub fn awaitsContents(self: *Fs, dir: *const Node, name: []const u8, ms: i64) bool {
+        const n = self.kidsOf(dir).get(.{ .parent = dir.id, .name = name }) orelse return false;
+        return n.bare_ms > 0 and sys.monoMs() - n.bare_ms < ms;
     }
 
     fn fresh(self: *Fs, dir: *Node, name: []const u8) Error!*Node {
@@ -2104,7 +2144,8 @@ pub const Fs = struct {
 
     pub fn unlink(self: *Fs, dir: *Node, name: []const u8) Error!void {
         const b = try self.inside(dir);
-        var ch = try self.resolve(dir, name);
+        var cnb: [max_name]u8 = undefined;
+        var ch = try self.resolveStored(dir, name, &cnb);
         if (!ch.visible()) {
             // Cold path: catch a file created directly in `upper/` outside `Fs` before returning NotFound.
             if (dir.ds) |ds| if (ds.native and !isControlName(name) and name.len <= max_name) {
@@ -2116,17 +2157,13 @@ pub const Fs = struct {
                         else => c.DT.REG,
                     };
                     self.localPut(dir, ds, name, dt_kind);
-                    ch = try self.resolve(dir, name);
+                    ch = try self.resolveStored(dir, name, &cnb);
                 } else |_| {}
             };
             if (!ch.visible()) return error.NotFound;
         }
         if (ch.kind() == .dir) return error.IsDir;
         if (ch.ghost != null) return self.forget(dir, name);
-        // Copy `ch.name` before mutating `ds.local`, which may own `ch.name`'s slice.
-        var cnb: [max_name]u8 = undefined;
-        @memcpy(cnb[0..ch.name.len], ch.name);
-        ch.name = cnb[0..ch.name.len];
         if (b.kids.get(.{ .parent = dir.id, .name = ch.name })) |k| b.fd_cache.evict(k.id);
         if (!std.mem.eql(u8, ch.name, name)) if (b.kids.get(.{ .parent = dir.id, .name = name })) |k| b.fd_cache.evict(k.id);
         const scratch = isScratch(dir, name);
@@ -2143,10 +2180,8 @@ pub const Fs = struct {
                 try self.logUndo(b, .{ .kind = .file, .ms = nowMs(), .n = k, .aux = "", .path = path });
                 try sys.rename(b.upper, path, b.removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{k}, 0) catch unreachable);
             }
-            if (dir.ds) |ds| {
-                self.localDel(ds, ch.name);
-                if (!std.mem.eql(u8, ch.name, name)) self.localDel(ds, name);
-            }
+            self.localDel(dir, ch.name);
+            if (isAscii(name) and !std.mem.eql(u8, ch.name, name)) self.localDel(dir, name);
         }
         self.changed(dir, ch.name, true);
         self.forget(dir, ch.name);
@@ -2163,19 +2198,17 @@ pub const Fs = struct {
             return;
         }
         _ = try self.inside(dir);
-        var ch = try self.resolve(dir, name);
+        var cnb: [max_name]u8 = undefined;
+        const ch = try self.resolveStored(dir, name, &cnb);
         if (!ch.visible()) return error.NotFound;
         if (ch.kind() != .dir) return error.NotDir;
-        var cnb: [max_name]u8 = undefined;
-        @memcpy(cnb[0..ch.name.len], ch.name);
-        ch.name = cnb[0..ch.name.len];
         const n = try self.lookup(dir, name);
         if (!try self.isDirEmpty(n)) return error.NotEmpty;
         const scratch = isScratch(dir, name);
         try self.hideLower(dir, &ch, !scratch);
         if (ch.up) |st| {
             try self.removeEmptyLocal(dir, n, st.mode, !scratch);
-            if (dir.ds) |ds| self.localDel(ds, ch.name);
+            self.localDel(dir, ch.name);
         }
         self.changed(dir, ch.name, true);
         self.forget(dir, ch.name);
@@ -2252,11 +2285,9 @@ pub const Fs = struct {
         const b = try self.inside(d1);
         if (try self.inside(d2) != b) return error.CrossDevice;
         checkNew(n2) catch |e| return if (e == error.Exists) error.Invalid else e;
-        var src = try self.resolve(d1, n1);
-        if (!src.visible()) return error.NotFound;
         var snb: [max_name]u8 = undefined;
-        @memcpy(snb[0..src.name.len], src.name);
-        src.name = snb[0..src.name.len];
+        const src = try self.resolveStored(d1, n1, &snb);
+        if (!src.visible()) return error.NotFound;
         const from = try self.lookup(d1, n1);
         if (src.ghost != null) {
             const at = try self.resolve(d2, n2);
@@ -2272,14 +2303,12 @@ pub const Fs = struct {
             var p: ?*Node = d2;
             while (p) |x| : (p = x.parent) if (x == from) return error.Invalid;
         }
-        var dst = try self.resolve(d2, n2);
+        var dnb: [max_name]u8 = undefined;
+        var dst = try self.resolveStored(d2, n2, &dnb);
         if (dst.ghost != null) {
             self.forget(d2, n2);
-            dst = try self.resolve(d2, n2);
+            dst = try self.resolveStored(d2, n2, &dnb);
         }
-        var dnb: [max_name]u8 = undefined;
-        @memcpy(dnb[0..dst.name.len], dst.name);
-        dst.name = dnb[0..dst.name.len];
         const same_entry = d1 == d2 and dst.visible() and std.mem.eql(u8, src.name, dst.name);
         if (same_entry and std.mem.eql(u8, n1, n2)) return;
         if (dst.visible() and !same_entry) {
@@ -2303,7 +2332,7 @@ pub const Fs = struct {
             try self.hideLower(d2, &dst, false);
             if (dst.up) |st| {
                 try self.removeEmptyLocal(d2, t, st.mode, false);
-                if (d2.ds) |ds2| self.localDel(ds2, dst.name);
+                self.localDel(d2, dst.name);
             }
             self.dropDir(t);
         }
@@ -2328,14 +2357,15 @@ pub const Fs = struct {
                 .symlink => c.DT.LNK,
                 else => c.DT.REG,
             };
-            if (d1.ds) |ds1| {
-                if (!same_entry) self.localDel(ds1, src.name);
+            if (!same_entry) {
+                self.localDel(d1, src.name);
+                if (dst.up != null) self.localDel(d2, dst.name);
             }
             if (d2.ds) |ds2| self.localPut(d2, ds2, n2, dt_kind);
             if (!src_dir and dst.ref and !same_entry) try self.dropRef(d2, n2);
         } else if (dst.up != null and !src_dir and !same_entry) {
             try sys.unlink(b.upper, new_path); // the metadata-only entry written above now shows
-            if (d2.ds) |ds2| self.localDel(ds2, dst.name);
+            self.localDel(d2, dst.name);
         }
         if (!(same_entry and self.sameKey(src.name, n2))) try self.hideLower(d1, &(try self.resolveControl(d1, src.name)), false);
 
@@ -2592,7 +2622,8 @@ pub const Fs = struct {
             var tb: [64]u8 = undefined;
             const t = sys.tmpName(&tb);
             try sys.rename(b.upper, at, b.tmp, t);
-            if (dir.ds) |ds| self.localDel(ds, name);
+            b.space_clock += 1;
+            self.localDel(dir, name);
             sys.removeTree(b.tmp, t) catch {};
             return true;
         }
@@ -2605,7 +2636,8 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         var nb: [64]u8 = undefined;
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, sys.tmpName(&nb));
-        if (dir.ds) |ds| self.localDel(ds, name);
+        b.space_clock += 1;
+        self.localDel(dir, name);
         if (b.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
         return true;
     }
@@ -2763,7 +2795,8 @@ pub const Fs = struct {
         const parent: [:0]const u8 = if (dir.kind == .branch) "." else try childPath(dir.parent.?, "", dir.name, &db);
         const before = try sys.stat(b.upper, parent);
         try sys.unlink(b.upper, path);
-        if (dir.ds) |ds| self.localDel(ds, name);
+        b.space_clock += 1;
+        self.localDel(dir, name);
         // Nothing in the folder changed for anyone who looks, so its time stays too.
         sys.setMtime(b.upper, parent, sys.specToNs(before.mtimespec)) catch {};
         dir.st = null;
@@ -2795,7 +2828,7 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const t = sys.tmpName(buf);
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, t);
-        if (dir.ds) |ds| self.localDel(ds, name);
+        self.localDel(dir, name);
         self.dropBelow(dir, name);
         self.changed(dir, name, true);
         self.forget(dir, name);

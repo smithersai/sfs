@@ -208,14 +208,23 @@ pub const BlobCache = struct {
         return if (sys.exists(self.dir, path)) .unverified else .missing;
     }
 
+    /// Forget a file that cannot be read. While it is listed, a fetch that failed looks like one that
+    /// worked, and whoever waits for the file asks again without end.
+    fn lost(self: *BlobCache, oid: Oid) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.removeKeyLocked(oid);
+        return false;
+    }
+
     /// Hash a file left by an earlier daemon. False when it was missing or wrong; it is then gone.
     pub fn verify(self: *BlobCache, oid: Oid) bool {
         self.waitIfEvicting(oid);
         var buf: PathBuf = undefined;
         const path = pathOf(&buf, oid);
-        const fd = sys.open(self.dir, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch return false;
+        const fd = sys.open(self.dir, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch return self.lost(oid);
         defer sys.close(fd);
-        const st = sys.fstat(fd) catch return false;
+        const st = sys.fstat(fd) catch return self.lost(oid);
         const size: u64 = @intCast(@max(st.size, 0));
         var h = std.crypto.hash.Sha1.init(.{});
         var chunk: [64 * 1024]u8 = undefined;
@@ -223,7 +232,7 @@ pub const BlobCache = struct {
         var off: u64 = 0;
         while (off < size) {
             const want: usize = @intCast(@min(chunk.len, size - off));
-            const n = sys.preadAll(fd, chunk[0..want], off) catch return false;
+            const n = sys.preadAll(fd, chunk[0..want], off) catch return self.lost(oid);
             if (n == 0) break;
             h.update(chunk[0..n]);
             off += n;
