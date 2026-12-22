@@ -82,10 +82,15 @@ test("add a checkout without changing it", () => {
   assert.equal(r.data.folder, `${one.mnt}/app`)
   assert.equal(sh("find app -type f -not -path '*/.git/*' -exec shasum {} + ; git -C app status --porcelain -b; git -C app worktree list; git -C app config --local --list"), before)
   assert.equal(one.sfs("add", `${root}/app`).error.code, "name_taken")
+  sh("git clone -q app.git secret; git -C secret remote add far https://ann:hunter2@example.invalid/x.git")
+  const s = one.sfs("add", `${root}/secret`, "--name", "secret")
+  assert.deepEqual(s.data.stripped, ["far"])
+  assert.equal(sh(`grep -rl hunter2 '${one.home}' || true`), "")
+  assert.equal(one.sfs("add", "https://ann:hunter2@example.invalid/y.git").error.code, "credential_in_url")
 })
 
 test("read, run and list main", () => {
-  assert.equal(one.sh("ls; ls app; cat app/main/a.txt app/main/link; app/main/run.sh; ls -a app/main | tr '\\n' ' '"), "app\nmain\none\none\nran\n. .. .git .gitignore a.txt docs link package.json run.sh src".replace(" docs", ""))
+  assert.equal(one.sh("ls; ls app; cat app/main/a.txt app/main/link; app/main/run.sh; ls -a app/main | tr '\\n' ' '"), "app\nsecret\nmain\none\none\nran\n. .. .git .gitignore a.txt docs link package.json run.sh src".replace(" docs", ""))
   assert.equal(one.sh("git -C app/main status --porcelain"), "")
   assert.equal(one.sh("git -C app/main log --oneline | wc -l").trim(), "1")
   assert.equal(one.sh("git -C app/main ls-files | wc -l").trim(), "7")

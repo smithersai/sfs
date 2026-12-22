@@ -170,8 +170,9 @@ fn command(a: std.mem.Allocator, args: []const []const u8) !u8 {
     switch (op) {
         .status => try showStatus(a, (try std.json.parseFromSliceLeaky(struct { data: workspace.Workspace.Status }, a, reply, .{ .ignore_unknown_fields = true })).data),
         .add => {
-            const d = (try std.json.parseFromSliceLeaky(struct { data: struct { folder: []const u8 } }, a, reply, .{ .ignore_unknown_fields = true })).data;
+            const d = (try std.json.parseFromSliceLeaky(struct { data: struct { folder: []const u8, stripped: []const []const u8 } }, a, reply, .{ .ignore_unknown_fields = true })).data;
             Out.text("{s}\nNew branch: mkdir {s}/<branch>\n", .{ d.folder, d.folder });
+            for (d.stripped) |x| Out.text("The address of remote {s} had a password, which was left out. Git asks your credential helper instead.\n", .{x});
             if (!workspace.isUrl(q.target)) offerNote(a, q.target);
         },
         .restore => Out.text("{s}\n", .{(try std.json.parseFromSliceLeaky(struct { data: struct { folder: []const u8 } }, a, reply, .{ .ignore_unknown_fields = true })).data.folder}),

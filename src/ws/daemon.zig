@@ -185,7 +185,7 @@ const Daemon = struct {
                 try self.ensureMounted(fault);
                 const r = try self.ws.add(q.target, q.name, fault);
                 const p = self.ws.find(r.folder).?;
-                return std.json.Stringify.valueAlloc(a, .{ .ok = true, .data = .{ .project = r.folder, .folder = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.paths.mount, r.folder }), .main = p.main } }, opts);
+                return std.json.Stringify.valueAlloc(a, .{ .ok = true, .data = .{ .project = r.folder, .folder = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.paths.mount, r.folder }), .main = p.main, .stripped = r.stripped } }, opts);
             },
             .restore => {
                 const i = std.mem.indexOfScalar(u8, q.target, '/') orelse q.target.len;

@@ -606,7 +606,8 @@ pub const Workspace = struct {
         return own;
     }
 
-    pub const Added = struct { folder: []const u8 };
+    /// `stripped` names the remotes whose address had a password, which was left out.
+    pub const Added = struct { folder: []const u8, stripped: []const []const u8 = &.{} };
 
     /// Make a project from a checkout on this machine or from a URL. The checkout is only read.
     pub fn add(self: *Workspace, target: []const u8, name: ?[]const u8, fault: *Fault) !Added {
@@ -654,7 +655,8 @@ pub const Workspace = struct {
         try sys.mkdir(self.home, tmp, 0o700);
         errdefer sys.removeTree(self.home, tmp) catch {};
         const repo = git.Repo{ .gpa = self.gpa, .dir = try std.fmt.allocPrint(a, "{s}/{s}/git", .{ self.o.home, tmp }) };
-        const main = self.importRepo(a, repo, source, top, origin, url) catch |e| switch (e) {
+        var stripped: std.ArrayListUnmanaged([]const u8) = .empty;
+        const main = self.importRepo(a, repo, source, top, origin, url, &stripped) catch |e| switch (e) {
             error.GitFailed, error.TimedOut => {
                 fault.* = if (url) .{ .code = "clone_failed", .message = "Git could not read that address without asking for a password.", .fix = "gh auth login" } else .{ .code = "clone_failed", .message = "Git could not read that repository." };
                 return error.Reported;
@@ -674,7 +676,12 @@ pub const Workspace = struct {
         p.want_save = true;
         self.mu.unlock();
         self.ring();
-        return .{ .folder = p.folder };
+        const names = blk: {
+            self.arena_mu.lock();
+            defer self.arena_mu.unlock();
+            break :blk try self.arena.allocator().dupe([]const u8, stripped.items);
+        };
+        return .{ .folder = p.folder, .stripped = names };
     }
 
     fn originName(self: *Workspace, a: std.mem.Allocator, git_dir: []const u8) ?[]const u8 {
@@ -684,7 +691,7 @@ pub const Workspace = struct {
     }
 
     /// Returns the main branch's name.
-    fn importRepo(self: *Workspace, a: std.mem.Allocator, repo: git.Repo, source: []const u8, top: []const u8, origin: ?[]const u8, url: bool) ![]const u8 {
+    fn importRepo(self: *Workspace, a: std.mem.Allocator, repo: git.Repo, source: []const u8, top: []const u8, origin: ?[]const u8, url: bool, stripped: *std.ArrayListUnmanaged([]const u8)) ![]const u8 {
         const env = [_][2][]const u8{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GCM_INTERACTIVE", "never" }, .{ "GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10" }, .{ "SSH_AUTH_SOCK", if (c.getenv("SSH_AUTH_SOCK")) |v| std.mem.sliceTo(v, 0) else "" }, .{ "LC_ALL", "C" } };
         // A clone on the same volume links Git's object files instead of copying them.
         const kind: []const u8 = if (url) "--bare" else "--mirror";
@@ -724,7 +731,7 @@ pub const Workspace = struct {
         if (url) {
             try repo.do(&.{ "config", "--local", "remote.origin.url", origin.? });
             try repo.do(&.{ "config", "--local", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*" });
-        } else try self.copySettings(a, repo, source, top);
+        } else try self.copySettings(a, repo, source, top, stripped);
 
         const own = std.mem.trimEnd(u8, head.stdout, "\n");
         if (main == null and url and own.len > 0) main = own;
@@ -741,7 +748,7 @@ pub const Workspace = struct {
     }
 
     /// Remotes and identity, so that `git push origin`, `gh` and commits work as in the checkout.
-    fn copySettings(self: *Workspace, a: std.mem.Allocator, to: git.Repo, source: []const u8, top: []const u8) !void {
+    fn copySettings(self: *Workspace, a: std.mem.Allocator, to: git.Repo, source: []const u8, top: []const u8, stripped: *std.ArrayListUnmanaged([]const u8)) !void {
         const out = (git.Repo{ .gpa = self.gpa, .dir = source }).run(&.{ "config", "--local", "--list", "-z" }, "") catch return;
         defer self.gpa.free(out);
         var it = std.mem.splitScalar(u8, out, 0);
@@ -756,7 +763,13 @@ pub const Workspace = struct {
             if (!remote and !own) continue;
             var cb: [4000]u8 = undefined;
             if (remote and !std.mem.endsWith(u8, key, ".fetch")) {
-                if (git.withoutCredential(&cb, value)) |clean| value = clean;
+                if (git.withoutCredential(&cb, value)) |clean| {
+                    value = clean;
+                    const name = key["remote.".len..std.mem.lastIndexOfScalar(u8, key, '.').?];
+                    for (stripped.items) |x| {
+                        if (streql(x, name)) break;
+                    } else try stripped.append(a, try self.keep(name));
+                }
                 // Git reads a relative path from the checkout, which is not where this repository is.
                 if (value.len > 0 and value[0] == '.') value = try std.fmt.allocPrint(a, "{s}/{s}", .{ top, value });
             }
@@ -899,16 +912,20 @@ pub const Workspace = struct {
             if (!git.validBranch(folder)) return error.Invalid;
             self.freshenMain(p);
         }
+        self.mu.lock();
+        const named = if (p.snap.folders.get(folder)) |n| try self.gpa.dupe(u8, n) else null;
+        self.mu.unlock();
+        defer if (named) |n| self.gpa.free(n);
+        // Outside `op`: a large branch takes a while, and others in the project need not wait.
+        if (!create_it) try self.bringNewest(p, named orelse return error.NotFound);
         p.op.lock();
         defer p.op.unlock();
         var nb: [600]u8 = undefined;
         self.mu.lock();
-        const named = if (p.snap.folders.get(folder)) |n| try self.gpa.dupe(u8, n) else null;
         const is_open = for (p.open.items) |f| {
             if (std.ascii.eqlIgnoreCase(f.folder, folder)) break true;
         } else false;
         self.mu.unlock();
-        defer if (named) |n| self.gpa.free(n);
         if (is_open) return if (create_it) error.Exists else {};
         const at = if (create_it) blk: {
             const k = p.known(folder);
@@ -922,7 +939,7 @@ pub const Workspace = struct {
             defer self.gpa.free(tx);
             self.gpa.free(p.repo.run(&.{ "update-ref", "--stdin" }, tx) catch |e| return if (e == error.GitFailed) error.Exists else e);
             break :blk from;
-        } else try self.bringHead(p, named orelse return error.NotFound);
+        } else try self.bringHead(p, named.?);
         const name = if (create_it) folder else named.?;
 
         const id = try std.fmt.bufPrint(nb[0..300], "{s}-{x:0>8}", .{ folder[0..@min(folder.len, 100)], @as(u32, @truncate(sys.randomU64())) });
@@ -945,15 +962,17 @@ pub const Workspace = struct {
         self.ring();
     }
 
+    /// Fetch what the cloud's branch has and this machine lacks.
+    fn bringNewest(self: *Workspace, p: *Proj, name: []const u8) !void {
+        const k = p.known(name);
+        if (k.cloud == null or same(if (k.ahead) |r| r.oid else null, k.cloud)) return;
+        self.fetchCloud(p, name) catch |e| if (k.head == null and k.ahead == null) return e;
+        try self.loadRefs(p);
+    }
+
     /// The commit an existing branch opens at, with `refs/heads` pointing to it. Needs `p.op`.
     fn bringHead(self: *Workspace, p: *Proj, name: []const u8) !?Ref {
-        var k = p.known(name);
-        const stale = k.cloud != null and (k.ahead == null or !eql(k.ahead.?.oid, k.cloud.?));
-        if (stale) {
-            self.fetchCloud(p, name) catch |e| if (k.head == null) return e;
-            try self.loadRefs(p);
-            k = p.known(name);
-        }
+        const k = p.known(name);
         const theirs = k.ahead orelse k.checkout orelse k.origin;
         if (k.head) |h| {
             // Someone added to the cloud's branch, and there is nothing here it lacks.
