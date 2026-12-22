@@ -71,6 +71,9 @@ zig build bench
 # Native CLI framed HTTP completion & verified-commit tests
 node scripts/test-http-completion.mjs zig-out/bin/sfs
 node scripts/test-verified-commit.mjs zig-out/bin/sfs
+
+# The real daemon against a fake Hub, spoken to in NFS over plain TCP (mounts nothing)
+node scripts/test-daemon.mjs zig-out/bin/sfs
 ```
 
 ### Effect SDK (`sdk/effect`)
@@ -117,6 +120,19 @@ sfs prefetch            --ctl <url> [--ctl-token <secret>] <org/repo> [dir]
 sfs stats               --ctl <url> [--ctl-token <secret>]
 sfs fsmonitor           --ctl <url> [--ctl-token <secret>] <org/repo> <version> <token>
 ```
+
+### NFS export path
+
+In NFS mode the ready line on standard output carries `nfsPort` and `nfsExport`, a path that is
+random in each run. MOUNT answers that path only, and its export list is empty:
+
+```bash
+mount_nfs -o nolocks,vers=3,tcp,port=<nfsPort>,mountport=<nfsPort> 127.0.0.1:<nfsExport> <mountpoint>
+```
+
+NFS requests name a user without proving it, so the path is what keeps other users of the machine
+out. It stops being a secret once something is mounted: `mount` prints it to everyone. Every NFS
+file procedure refuses callers that do not name the daemon's owner. MOUNT also accepts root.
 
 ### Non-root Linux helper verification
 
@@ -194,6 +210,6 @@ MIT — see [`LICENSE`](LICENSE).
 Run `sfs doctor --json` to check platform prerequisites. A successful probe still requires a real mount and read test. Use a short-lived daemon per trusted session with its own cache directory and a fresh, nonempty `--ctl-token`. Keep controller access separate from the commands under test. These views isolate file changes. Untrusted processes also require a process sandbox.
 
 1. With `daemon --local`, send an authenticated `POST /ctl/snapshots/local` with an absolute `sourceDir` pointing at a stable, staged directory. Capture eagerly reads regular files and pins their contents in the cache. A retry with the same snapshot ID must describe the same tree. HTTP 413 means the base could not be pinned. Size the cache for the session or use an isolated native checkout.
-2. Send `POST /ctl/views` with a fresh `viewId` and the returned `snapshotId`. Alternatively fork a `parentViewId`, or use a mounted `repoId` on a Hub daemon. Use only one source. Linux exposes `/.views/<viewId>` under the FUSE mount. macOS can mount a specific NFS export where permitted.
+2. Send `POST /ctl/views` with a fresh `viewId` and the returned `snapshotId`. Alternatively fork a `parentViewId`, or use a mounted `repoId` on a Hub daemon. Use only one source. Linux exposes `/.views/<viewId>` under the FUSE mount. macOS can mount `<nfsExport>/.views/<viewId>`, with `nfsExport` from the ready line, where permitted.
 3. For diagnostics, request `observed: true` at creation, stop all writers, then `POST /ctl/views/<viewId>/seal` and `GET /ctl/views/<viewId>/journal`. Kernel caching and reads outside the mount can hide dependencies. Never authorize a CI cache hit from this journal alone.
 4. Export any wanted output with `GET /ctl/views/<viewId>/delta` before `DELETE /ctl/views/<viewId>`. Forked dirty blobs stay pinned until the last view is discarded. Local snapshot pins remain until daemon shutdown. Stop the daemon at session end. Private changes are ephemeral and do not participate in the normal repository recovery log.

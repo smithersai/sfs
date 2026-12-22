@@ -1,7 +1,8 @@
 //! Pure Zig RFC 1813 NFSv3 + MOUNTv3 TCP Server (localhost macOS & Linux mount).
 //!
 //! Zero kernel extensions (`macFUSE` not required): macOS mounts this daemon natively via
-//! `mount_nfs -o nolocks,vers=3,tcp,port=<P>,mountport=<P> 127.0.0.1:/s <mountpoint>`.
+//! `mount_nfs -o nolocks,vers=3,tcp,port=<nfsPort>,mountport=<nfsPort> 127.0.0.1:<nfsExport> <mountpoint>`,
+//! with both values from the daemon's ready line.
 //!
 //! Handles both MOUNT (program 100005 v3) and NFS (program 100003 v3) on one TCP socket.
 
@@ -39,6 +40,17 @@ const NFS3ERR_TOOSMALL: u32 = 10006;
 const NF3REG: u32 = 1;
 const NF3DIR: u32 = 2;
 const NF3LNK: u32 = 5;
+
+/// "/" and 128 random bits in hex. AUTH_SYS lets any local user claim to be the owner, so knowing
+/// this path is what separates the owner from everyone else. After a mount it is no secret:
+/// `mount` prints it to every user of the machine.
+pub const ExportPath = [33]u8;
+
+pub fn randomExportPath(io: std.Io) std.Io.RandomSecureError!ExportPath {
+    var secret: [16]u8 = undefined;
+    try io.randomSecure(&secret);
+    return "/".* ++ std.fmt.bytesToHex(secret, .lower);
+}
 
 fn errToNfs3(err: overlay_mod.FsError) u32 {
     return switch (err) {
@@ -84,11 +96,11 @@ pub const XdrReader = struct {
         return slice;
     }
 
-    pub fn readFhInoFor(self: *XdrReader, expected_instance: u64) error{ Truncated, BadFh }!u64 {
+    pub fn readFhInoFor(self: *XdrReader, key: u64) error{ Truncated, BadFh }!u64 {
         const fh = try self.readOpaque();
         if (fh.len == 16) {
             const inst = std.mem.readInt(u64, fh[0..8], .big);
-            if (inst != expected_instance) return error.BadFh;
+            if (inst != key) return error.BadFh;
             return std.mem.readInt(u64, fh[8..16], .big);
         }
         return error.BadFh;
@@ -134,9 +146,9 @@ pub const XdrWriter = struct {
         for (0..pad) |_| try self.buf.append(self.allocator, 0);
     }
 
-    pub fn writeFhInoFor(self: *XdrWriter, instance_id: u64, ino: u64) !void {
+    pub fn writeFhInoFor(self: *XdrWriter, key: u64, ino: u64) !void {
         var fh: [16]u8 = undefined;
-        std.mem.writeInt(u64, fh[0..8], instance_id, .big);
+        std.mem.writeInt(u64, fh[0..8], key, .big);
         std.mem.writeInt(u64, fh[8..16], ino, .big);
         try self.writeOpaque(&fh);
     }
@@ -233,7 +245,7 @@ fn readAuthCredUid(r: *XdrReader) !?u32 {
 
 /// Pure RPC dispatcher: decodes one Sun RPC call packet, executes against `vfs`,
 /// and returns the encoded Sun RPC reply body (without the 4-byte TCP record-mark).
-pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_bytes: []const u8) ![]u8 {
+pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, export_path: *const ExportPath, call_bytes: []const u8) ![]u8 {
     var r = XdrReader{ .buf = call_bytes };
     const xid = try r.readU32();
     const msg_type = try r.readU32();
@@ -261,7 +273,7 @@ pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_byt
     try writeRpcReplyHeader(&w, xid, 0);
 
     if (prog == PROG_MOUNT and vers == 3) {
-        try handleMount3(allocator, vfs, proc, &r, &w);
+        try handleMount3(vfs, export_path, proc, &r, &w);
         return w.buf.toOwnedSlice(allocator);
     }
 
@@ -276,50 +288,40 @@ pub fn dispatchRpcCall(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, call_byt
     return w.buf.toOwnedSlice(allocator);
 }
 
-fn handleMount3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *XdrReader, w: *XdrWriter) !void {
-    _ = allocator;
+fn handleMount3(vfs: *vfs_mod.Vfs, export_path: *const ExportPath, proc: u32, r: *XdrReader, w: *XdrWriter) !void {
     switch (proc) {
         0 => {}, // MOUNTPROC3_NULL
         1 => {
-            // MOUNTPROC3_MNT — validate export path strictly ("/s", "/", or "/.views/<viewId>")
+            // MOUNTPROC3_MNT: this run's export path, or "<export path>/.views/<viewId>".
             const dirpath = try r.readOpaque();
-            if (std.mem.eql(u8, dirpath, "/s") or std.mem.eql(u8, dirpath, "/")) {
-                const root_ino = vfs.internInode("") catch 1;
-                try w.writeU32(0); // MNT3_OK
-                try w.writeFhInoFor(vfs.instance_id, root_ino);
-                try w.writeU32(2); // 2 auth flavors: AUTH_SYS + AUTH_NONE
-                try w.writeU32(1); // AUTH_SYS
-                try w.writeU32(0); // AUTH_NONE
+            if (dirpath.len < export_path.len or
+                !std.crypto.timing_safe.eql(ExportPath, dirpath[0..export_path.len].*, export_path.*))
+            {
+                try w.writeU32(NFS3ERR_NOENT);
                 return;
             }
-            if (std.mem.startsWith(u8, dirpath, "/.views/")) {
-                const view_id = dirpath["/.views/".len..];
-                if (!manifest_mod.isSafeIdentifier(view_id) or vfs.getView(view_id) == null) {
+            const below = dirpath[export_path.len..];
+            const views = "/.views/";
+            if (below.len > 0) {
+                const known = std.mem.startsWith(u8, below, views) and
+                    manifest_mod.isSafeIdentifier(below[views.len..]) and vfs.getView(below[views.len..]) != null;
+                if (!known) {
                     try w.writeU32(NFS3ERR_NOENT);
                     return;
                 }
-                const vpath = dirpath[1..]; // ".views/<viewId>"
-                const view_ino = vfs.internInode(vpath) catch {
-                    try w.writeU32(NFS3ERR_IO);
-                    return;
-                };
-                try w.writeU32(0); // MNT3_OK
-                try w.writeFhInoFor(vfs.instance_id, view_ino);
-                try w.writeU32(2); // 2 auth flavors: AUTH_SYS + AUTH_NONE
-                try w.writeU32(1); // AUTH_SYS
-                try w.writeU32(0); // AUTH_NONE
-                return;
             }
-            try w.writeU32(NFS3ERR_NOENT);
+            const ino = vfs.internInode(if (below.len > 0) below[1..] else "") catch {
+                try w.writeU32(NFS3ERR_IO);
+                return;
+            };
+            try w.writeU32(0); // MNT3_OK
+            try w.writeFhInoFor(vfs.handle_key, ino);
+            try w.writeU32(2); // 2 auth flavors: AUTH_SYS + AUTH_NONE
+            try w.writeU32(1); // AUTH_SYS
+            try w.writeU32(0); // AUTH_NONE
         },
         3, 4 => {}, // UMNT / UMNTALL
-        5 => {
-            // EXPORT: export "/s"
-            try w.writeU32(1); // value follows
-            try w.writeOpaque("/s");
-            try w.writeU32(0); // groups: none (world)
-            try w.writeU32(0); // next: none
-        },
+        5 => try w.writeU32(0), // EXPORT: an empty list. Naming the path here would publish it.
         else => {},
     }
 }
@@ -329,7 +331,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         0 => {}, // NFSPROC3_NULL
         1 => {
             // GETATTR
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 return;
             };
@@ -346,7 +348,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         2 => {
             // SETATTR
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -411,7 +413,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         3 => {
             // LOOKUP
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -452,13 +454,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             };
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
-            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writeFhInoFor(vfs.handle_key, child_ino);
             try w.writePostOpAttrClock(child_ino, attr, vfs.mutationClock(child_path));
             try w.writePostOpAttrClock(dir_ino, dir_attr, vfs.mutationClock(dir_path));
         },
         4 => {
             // ACCESS
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -483,7 +485,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         5 => {
             // READLINK
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -505,7 +507,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         6 => {
             // READ
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -537,7 +539,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         7 => {
             // WRITE
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -579,7 +581,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         8 => {
             // CREATE: RFC 1813 §3.3.8 — UNCHECKED(0), GUARDED(1), EXCLUSIVE(2)
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -701,13 +703,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1); // post_op_fh3 present
-            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writeFhInoFor(vfs.handle_key, child_ino);
             try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
             try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         9 => {
             // MKDIR
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -741,13 +743,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1);
-            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writeFhInoFor(vfs.handle_key, child_ino);
             try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
             try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         10 => {
             // SYMLINK
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -792,13 +794,13 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             const child_ino = try vfs.internInode(child_path);
             try w.writeU32(NFS3_OK);
             try w.writeU32(1);
-            try w.writeFhInoFor(vfs.instance_id, child_ino);
+            try w.writeFhInoFor(vfs.handle_key, child_ino);
             try w.writePostOpAttrClock(child_ino, vfs.getattr(child_path) catch null, vfs.mutationClock(child_path));
             try w.writeWccDataClock(dir_ino, vfs.getattr(dir_path) catch null, vfs.mutationClock(dir_path));
         },
         12 => {
             // REMOVE
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -831,7 +833,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         13 => {
             // RMDIR
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -864,14 +866,14 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         14 => {
             // RENAME
-            const from_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const from_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 try w.writeWccData(0, null);
                 return;
             };
             const from_name = try r.readOpaque();
-            const to_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const to_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 try w.writeWccData(0, null);
@@ -921,8 +923,8 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
             // LINK is refused: the overlay has no hard links, and FSINFO and PATHCONF say so.
             // RFC 1813 §3.3.15: LINK3resfail is the file's post_op_attr, then the directory's
             // wcc_data. Without them the client cannot decode the refusal.
-            const file_ino = r.readFhInoFor(vfs.instance_id) catch 0;
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch 0;
+            const file_ino = r.readFhInoFor(vfs.handle_key) catch 0;
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch 0;
             const file_path = vfs.pathForInode(file_ino);
             const dir_path = vfs.pathForInode(dir_ino);
             try w.writeU32(if (file_path == null or dir_path == null) NFS3ERR_STALE else NFS3ERR_NOTSUPP);
@@ -936,7 +938,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         16, 17 => {
             // READDIR (16) and READDIRPLUS (17) with real `maxcount` pagination & continuation cookies
             const is_plus = proc == 17;
-            const dir_ino = r.readFhInoFor(vfs.instance_id) catch {
+            const dir_ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -1000,7 +1002,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
                     const attr = vfs.getattr(child_path) catch null;
                     try w.writePostOpAttrClock(child_ino, attr, vfs.mutationClock(child_path));
                     try w.writeU32(1); // fh present
-                    try w.writeFhInoFor(vfs.instance_id, child_ino);
+                    try w.writeFhInoFor(vfs.handle_key, child_ino);
                 }
                 emitted += 1;
             }
@@ -1009,7 +1011,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         18 => {
             // FSSTAT — validate handle strictly (NO fallback to root!)
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -1031,7 +1033,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         19 => {
             // FSINFO — validate handle strictly and advertise only implemented capabilities
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -1057,7 +1059,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         20 => {
             // PATHCONF — validate handle strictly
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writePostOpAttr(0, null);
                 return;
@@ -1078,7 +1080,7 @@ fn handleNfs3(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, proc: u32, r: *Xd
         },
         21 => {
             // COMMIT — validate handle strictly, parse RFC 1813 offset+count, fsync WAL2 durably, emit boot-unique verf!
-            const ino = r.readFhInoFor(vfs.instance_id) catch {
+            const ino = r.readFhInoFor(vfs.handle_key) catch {
                 try w.writeU32(NFS3ERR_STALE);
                 try w.writeWccData(0, null);
                 return;
@@ -1126,7 +1128,7 @@ fn writeExact(fd: posix.fd_t, src: []const u8) bool {
 }
 
 /// Serve one TCP connection carrying Sun RPC record-marked NFSv3 / MOUNTv3 frames.
-pub fn serveConnection(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, client_fd: posix.fd_t) void {
+pub fn serveConnection(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, export_path: *const ExportPath, client_fd: posix.fd_t) void {
     defer _ = c.close(client_fd);
     while (true) {
         var full_msg: std.ArrayListUnmanaged(u8) = .empty;
@@ -1145,7 +1147,7 @@ pub fn serveConnection(allocator: std.mem.Allocator, vfs: *vfs_mod.Vfs, client_f
             if (!readExact(client_fd, full_msg.items[old_len .. old_len + frag_len])) return;
         }
 
-        const reply = dispatchRpcCall(allocator, vfs, full_msg.items) catch return;
+        const reply = dispatchRpcCall(allocator, vfs, export_path, full_msg.items) catch return;
         defer allocator.free(reply);
 
         var rm: [4]u8 = undefined;
@@ -1212,7 +1214,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     );
     defer vfs.deinit();
 
-    // 1. MOUNT /s
+    // 1. MOUNT the export path
     var call = XdrWriter{ .allocator = alloc };
     defer call.deinit();
     try call.writeU32(1); // xid
@@ -1225,9 +1227,9 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeOpaque("/s");
+    try call.writeOpaque(&test_export);
 
-    const rep1 = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+    const rep1 = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
     defer alloc.free(rep1);
     var rr1 = XdrReader{ .buf = rep1 };
     try std.testing.expectEqual(@as(u32, 1), try rr1.readU32()); // xid
@@ -1254,7 +1256,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
         try call.writeOpaque("");
         try call.writeFhIno(root_ino);
         try call.writeOpaque("smithersai");
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1277,7 +1279,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
         try call.writeOpaque("");
         try call.writeFhIno(org_ino);
         try call.writeOpaque("demo");
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1300,7 +1302,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
         try call.writeOpaque("");
         try call.writeFhIno(repo_ino);
         try call.writeOpaque("hello.txt");
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1325,7 +1327,7 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeFhIno(file_ino);
     try call.writeU64(0);
     try call.writeU32(4096);
-    const rep_read = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+    const rep_read = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
     defer alloc.free(rep_read);
     var rr_read = XdrReader{ .buf = rep_read };
     for (0..3) |_| _ = try rr_read.readU32();
@@ -1364,12 +1366,12 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeFhInoFor(vfs.handle_key, repo_ino);
     try call.writeOpaque("lock.pid");
     try call.writeU32(2); // EXCLUSIVE
     try call.writeU64(0x1111_2222_3333_4444);
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1391,12 +1393,12 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeFhInoFor(vfs.handle_key, repo_ino);
     try call.writeOpaque("lock.pid");
     try call.writeU32(2); // EXCLUSIVE
     try call.writeU64(0x9999_8888_7777_6666);
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1417,12 +1419,12 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeFhInoFor(vfs.handle_key, repo_ino);
     try call.writeU64(1); // non-zero cookie
     try call.writeU64(vfs.instance_id ^ 0xff); // wrong cookieverf
     try call.writeU32(4096);
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1443,12 +1445,12 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeFhInoFor(vfs.handle_key, repo_ino);
     try call.writeU64(0);
     try call.writeU64(0);
     try call.writeU32(32); // too small even for entry 0!
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1478,9 +1480,9 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque(auth_body.buf.items);
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, repo_ino);
+    try call.writeFhInoFor(vfs.handle_key, repo_ino);
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         _ = try rr.readU32(); // xid
@@ -1507,10 +1509,10 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, root_ino);
+    try call.writeFhInoFor(vfs.handle_key, root_ino);
     try call.writeOpaque("smithersai/demo/hello.txt");
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1530,10 +1532,10 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
     try call.writeOpaque("");
     try call.writeU32(0);
     try call.writeOpaque("");
-    try call.writeFhInoFor(vfs.instance_id, file_ino);
+    try call.writeFhInoFor(vfs.handle_key, file_ino);
     try call.writeOpaque("..");
     {
-        const rep = try dispatchRpcCall(alloc, &vfs, call.buf.items);
+        const rep = try dispatchRpcCall(alloc, &vfs, &test_export, call.buf.items);
         defer alloc.free(rep);
         var rr = XdrReader{ .buf = rep };
         for (0..3) |_| _ = try rr.readU32();
@@ -1542,6 +1544,8 @@ test "NFSv3 + MOUNTv3 wire round-trip (MNT -> LOOKUP -> CREATE -> WRITE -> READ 
         try std.testing.expectEqual(NFS3ERR_NOTDIR, try rr.readU32());
     }
 }
+
+const test_export: ExportPath = "/0123456789abcdef0123456789abcdef".*;
 
 /// One call as `uid` (AUTH_SYS), or without a credential. Returns the reply after the xid.
 fn testCall(vfs: *vfs_mod.Vfs, prog: u32, proc: u32, uid: ?u32, args: []const u8) !struct { denied: bool, status: u32, reply: []u8, rest: usize } {
@@ -1560,7 +1564,7 @@ fn testCall(vfs: *vfs_mod.Vfs, prog: u32, proc: u32, uid: ?u32, args: []const u8
     try call.writeU32(0);
     try call.writeOpaque("");
     try call.buf.appendSlice(alloc, args);
-    const reply = try dispatchRpcCall(alloc, vfs, call.buf.items);
+    const reply = try dispatchRpcCall(alloc, vfs, &test_export, call.buf.items);
     var r = XdrReader{ .buf = reply };
     _ = try r.readU32(); // xid
     _ = try r.readU32(); // REPLY
@@ -1608,7 +1612,7 @@ test "root may call MOUNT and no NFS file procedure" {
     vfs.expected_uid = 501;
     var path = XdrWriter{ .allocator = alloc };
     defer path.deinit();
-    try path.writeOpaque("/s");
+    try path.writeOpaque(&test_export);
     for ([_]struct { uid: ?u32, denied: bool }{
         .{ .uid = 0, .denied = false },
         .{ .uid = 501, .denied = false },
@@ -1621,7 +1625,7 @@ test "root may call MOUNT and no NFS file procedure" {
     }
     var root = XdrWriter{ .allocator = alloc };
     defer root.deinit();
-    try root.writeFhInoFor(vfs.instance_id, 1);
+    try root.writeFhInoFor(vfs.handle_key, 1);
     for (1..22) |proc| {
         const got = try testCall(&vfs, PROG_NFS, @intCast(proc), 0, root.buf.items);
         defer alloc.free(got.reply);
@@ -1647,8 +1651,8 @@ test "LINK is refused with the attributes of the file, then of the directory" {
     }) |case| {
         var args = XdrWriter{ .allocator = alloc };
         defer args.deinit();
-        try args.writeFhInoFor(vfs.instance_id, case.file);
-        try args.writeFhInoFor(vfs.instance_id, case.dir);
+        try args.writeFhInoFor(vfs.handle_key, case.file);
+        try args.writeFhInoFor(vfs.handle_key, case.dir);
         try args.writeOpaque("again.txt");
         const got = try testCall(&vfs, PROG_NFS, 15, null, args.buf.items);
         defer alloc.free(got.reply);
@@ -1670,4 +1674,64 @@ fn expectPostOpAttr(r: *XdrReader, kind: u32, ino: ?u64) !void {
     r.pos = attr + 52; // type, mode, nlink, uid, gid, size, used, rdev and fsid come first
     try std.testing.expectEqual(expected, try r.readU64()); // fattr3.fileid
     r.pos = attr + 84;
+}
+
+test "MNT answers this run's export path and its views, and EXPORT names nothing" {
+    const alloc = std.testing.allocator;
+    var ctx: u8 = 0;
+    var vfs = try TestSource.vfs(&ctx);
+    defer vfs.deinit();
+    _ = try vfs.createView("job-1", manifest_mod.Manifest.initEmpty(alloc), manifest_mod.zero_sha256, null, .{});
+    const root = test_export;
+    var wrong = root;
+    wrong[wrong.len - 1] ^= 1;
+    for ([_]struct { path: []const u8, ok: bool }{
+        .{ .path = &root, .ok = true },
+        .{ .path = root ++ "/.views/job-1", .ok = true },
+        .{ .path = root ++ "/.views/job-2", .ok = false },
+        .{ .path = root ++ "/.views/../job-1", .ok = false },
+        .{ .path = root ++ "/smithersai", .ok = false },
+        .{ .path = root ++ "/", .ok = false },
+        .{ .path = root ++ "0", .ok = false },
+        .{ .path = root[0..32], .ok = false },
+        .{ .path = &wrong, .ok = false },
+        .{ .path = "/.views/job-1", .ok = false },
+        .{ .path = "/s", .ok = false },
+        .{ .path = "/", .ok = false },
+        .{ .path = "", .ok = false },
+    }) |case| {
+        var args = XdrWriter{ .allocator = alloc };
+        defer args.deinit();
+        try args.writeOpaque(case.path);
+        const got = try testCall(&vfs, PROG_MOUNT, 1, null, args.buf.items);
+        defer alloc.free(got.reply);
+        try std.testing.expectEqual(if (case.ok) 0 else NFS3ERR_NOENT, got.status);
+        // A refusal carries no handle.
+        try std.testing.expectEqual(!case.ok, got.rest == got.reply.len);
+    }
+    const listed = try testCall(&vfs, PROG_MOUNT, 5, null, "");
+    defer alloc.free(listed.reply);
+    try std.testing.expectEqual(@as(u32, 0), listed.status); // no entry follows
+    try std.testing.expectEqual(listed.reply.len, listed.rest);
+
+    const io = std.testing.io;
+    const first = try randomExportPath(io);
+    const second = try randomExportPath(io);
+    try std.testing.expect(first[0] == '/' and !std.mem.eql(u8, &first, &second));
+}
+
+test "a file handle does not survive a rebind" {
+    const alloc = std.testing.allocator;
+    var ctx: u8 = 0;
+    var vfs = try TestSource.vfs(&ctx);
+    defer vfs.deinit();
+    var root = XdrWriter{ .allocator = alloc };
+    defer root.deinit();
+    try root.writeFhInoFor(vfs.handle_key, 1);
+    for ([_]u32{ NFS3_OK, NFS3ERR_STALE }) |status| {
+        const got = try testCall(&vfs, PROG_NFS, 1, null, root.buf.items);
+        defer alloc.free(got.reply);
+        try std.testing.expectEqual(status, got.status);
+        vfs.clearInodesExceptRoot();
+    }
 }

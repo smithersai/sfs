@@ -25,7 +25,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `src/fuse/mount_helper.zig` Child pidfd controls kill and reap. Reject paths close received rights. Only a proven source and mount ID authorize unmount. Close probe descriptors after statx.
 - [FUZZ] `src/http_client.zig` Framing views borrow response bytes. Decoded body ownership crosses the client boundary and sockets must close on parse errors.
 - [TEST] `src/hub_http.zig` Each request owns its head buffer, framer and connection. The connection closes or enters the pool on every exit, and only the decoded body transfers to the caller. The testing allocator covers loopback success, retry, timeout and cancel paths. Handshake secrets and the head buffer are wiped. By inspection only: a name lookup that outlives its caller frees its own C-allocated record, and system roots stay loaded until client teardown.
-- [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown must stop serving before destroying shared VFS state. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache.
+- [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown must stop serving before destroying shared VFS state. Workers borrow the export path from the daemon's frame. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache.
 - [FUZZ] `src/nfs/server.zig` RPC fields borrow record bytes. Reply storage must remain live through TCP writes and be reclaimed per request, including the denial written before dispatch. View exports validate a borrowed mount path and return handles backed by the inode table.
 - [ARG] `src/root.zig` Exporting server modules does not transfer ownership of daemon state or descriptors. Snapshot test imports own no persistent buffers. The workspace is compiled on macOS only.
 - [ARG] `src/wasm.zig` Guest linear memory backs exported pointers. Host must respect release boundaries and reacquire views after memory growth.
@@ -58,18 +58,18 @@ src/core/mod.zig 9ee7344f6fa2c4b70f9cafb917a28be54520fce14fda9503049ea444d22347f
 src/core/overlay.zig 36a7eddef4b2569e8b8b264407003e539571d6cd510f2b21eb59d35394207900
 src/core/sim.zig d4a38210efbc38b4cee8e18cf965c0a22b948702530ff9c569f209f2f8f0c8e3
 src/core/unit_tests.zig 36c34c2374f925645c7494e45b922c446bd68ad29dd69f76af72812e4e35af1d
-src/core/vfs.zig a8b26eefeade03ec3927a3cf73ca2295ea35af1e0b042c24a7ec57db536961bd
+src/core/vfs.zig e2759f80d85865bc4096d0089a7442ced0ea78bca14ecd6d8d19f8f2db7623ea
 src/ctl/server.zig b3fbdbdb91fcaea12c61f861edcd582d93eb9fee0ec0357fbf9076e2ae51cf61
 src/disk_store.zig 0982d730e13427b9400e158f368e06f8d948c57a0ddd6fac4e786bb5f3b5bc71
 src/fuse/linux.zig 53b1b2e587529aa8fa5790521ad84024605fd75b4961e49236c62c3844822d5c
 src/fuse/mount_helper.zig 1b18da130bc36c9b144ff490255d0b4215a33666facd68eeecf1aec3b875eb96
-src/fuzz.zig dec3593789f8cf8bbeb0fab5b066d27b9e56fbcb98e0d9168d2139dd5dd22caa
+src/fuzz.zig 1706dbacdcc832de26a20ad991d110c0557efd6ab67faafdd65bf24f7ae5ebcf
 src/http_client.zig 839d526f9be006bd760ac1e78b65c5c1df8d0a9b0e3de37284605b4362444bc4
 src/hub_http.zig 31ae4e2055e2a6db76d6cf4dc5b1bcfc4a1f2d602ce62f8d4ddedcd2eaba61cf
 src/ignore_oracle.zig 2dea66c938997f4493e44e630eba713bdd4755dbcc3ab479ca3fb5ae66efb7cf
 src/local_snapshot.zig f84f5867c2afb0550d0884e88b92db07ed7d1bf00cce213ba24f3fc4b5ce60da
-src/main.zig 9e366ebfd48a38d28d094a60b998c24c11bfa6b2b9a11e5514c0781890c33a4f
-src/nfs/server.zig c5e47eeacd685ac0fb34c236cafc1597c96ecbc781cb565ac02a38c39a48d7d0
+src/main.zig 82e340e55f7a49ad1d01cdc49028668ce9a8327e0c63b71b058722bd9e1877a4
+src/nfs/server.zig c7dc6ff770ffabb38773404e63d9999528569c552902f5f5469dae4a6f82727d
 src/root.zig 22789b5c072367d657d300e8725837c4a7a87bd5af833cd099377ad6b9d45cc2
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
 src/ws/cache.zig 68256ca9b983bf2d4bd9616ed3681f4ac74479dcf24cd4de8d46e18486252467

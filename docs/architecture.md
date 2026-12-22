@@ -93,6 +93,8 @@ This guarantees zero "ghost" lower files can ever bleed through a deleted direct
 ### macOS Zero-Kext NFSv3 (`src/nfs/server.zig`)
 
 - Implements RFC 1813 NFSv3 + MOUNTv3 over localhost TCP, allowing native macOS mounting with zero kernel extensions (`macFUSE` not required).
+- MOUNT answers one export path, made of 128 random bits in each run and named in the daemon's ready line (`nfsExport`). The export list is empty.
+- The daemon's owner may call every procedure. Root may call MOUNT and nothing else.
 
 ### macOS `~/s` workspace (`src/ws/`)
 

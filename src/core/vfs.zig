@@ -102,9 +102,12 @@ pub const Vfs = struct {
     wal_hook: ?WalSyncHook = null,
     /// Optional local owner UID for NFSv3 AUTH_SYS caller authorization (prevents cross-user loopback access).
     expected_uid: ?u32 = null,
-    /// Boot-unique instance ID (embedded in NFS filehandles & fsmonitor tokens so
-    /// stale handles/tokens across daemon restarts or rebinds are cleanly rejected).
+    /// Boot-unique instance ID (embedded in fsmonitor tokens and NFS verifiers so stale ones
+    /// across daemon restarts or rebinds are cleanly rejected). Public: the control plane prints it.
     instance_id: u64 = 1,
+    /// Part of every NFS file handle. Secret and random in each run, so that a handle can only come
+    /// from MOUNT, and one from an earlier run is stale.
+    handle_key: u64 = 1,
     next_view_instance: u64 = 1,
     repos: std.StringHashMapUnmanaged(*MountedRepo),
     stores: std.StringHashMapUnmanaged(*MountedStore),
@@ -199,7 +202,7 @@ pub const Vfs = struct {
         }
     }
 
-    /// Invalidate EVERY non-root inode & bump `instance_id` on sandbox rebind so no open
+    /// Invalidate EVERY non-root inode & bump `instance_id` and `handle_key` on sandbox rebind so no open
     /// FUSE descriptor or NFS filehandle from Sandbox A can ever read or write Sandbox B!
     pub fn clearInodesExceptRoot(self: *Vfs) void {
         var pit = self.path_to_ino.iterator();
@@ -218,6 +221,7 @@ pub const Vfs = struct {
         self.exclusive_verfs.clearRetainingCapacity();
         self.instance_id +%= 1;
         if (self.instance_id == 0) self.instance_id = 1;
+        self.handle_key +%= 1;
     }
 
     pub fn setSpillStore(self: *Vfs, store: overlay_mod.SpillStore, threshold: usize) void {

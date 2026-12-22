@@ -191,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var vfs = try vfs_mod.Vfs.init(alloc, bs, .{ .ctx = &dummy, .loadRepoFn = Dummy.loadRepo, .loadStoreFn = Dummy.loadStore });
         defer vfs.deinit();
+        const export_path: sfs.nfs.ExportPath = "/0123456789abcdef0123456789abcdef".*;
         for (0..5000) |i| {
             const len = rng.uintLessThan(usize, 512);
             rng.bytes(buf[0..len]);
@@ -205,7 +206,7 @@ pub fn main(init: std.process.Init) !void {
                 std.mem.writeInt(u32, buf[32..36], 0, .big);
                 std.mem.writeInt(u32, buf[36..40], 0, .big);
             }
-            if (sfs.nfs.dispatchRpcCall(alloc, &vfs, buf[0..len])) |rep| {
+            if (sfs.nfs.dispatchRpcCall(alloc, &vfs, &export_path, buf[0..len])) |rep| {
                 alloc.free(rep);
             } else |_| {}
         }

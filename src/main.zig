@@ -160,6 +160,7 @@ const NfsWorkerSlot = struct {
     thread: std.Thread = undefined,
     allocator: std.mem.Allocator = undefined,
     vfs: *core.vfs.Vfs = undefined,
+    export_path: *const sfs.nfs.ExportPath = undefined,
     mutex: *OsMutex = undefined,
 };
 
@@ -236,7 +237,7 @@ fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
             slot.mutex.unlock();
             return;
         }
-        const reply = sfs.nfs.dispatchRpcCall(slot.allocator, slot.vfs, full_msg.items) catch {
+        const reply = sfs.nfs.dispatchRpcCall(slot.allocator, slot.vfs, slot.export_path, full_msg.items) catch {
             slot.mutex.unlock();
             return;
         };
@@ -582,6 +583,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
+        const export_path = try sfs.nfs.randomExportPath(init.io);
+        try init.io.randomSecure(std.mem.asBytes(&vfs.handle_key));
         const nfs_bound = try sfs.nfs.bindLoopbackTcp(nfs_port);
         defer _ = c.close(nfs_bound.fd);
         _ = c.setsockopt(nfs_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
@@ -592,8 +595,8 @@ pub fn main(init: std.process.Init) !void {
         try sfs.http_client.appendJsonString(allocator, &ready_buf, sandbox_id);
         const ready_tail = try std.fmt.allocPrint(
             allocator,
-            ",\"nfsPort\":{d},\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
-            .{ nfs_bound.port, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
+            ",\"nfsPort\":{d},\"nfsExport\":\"{s}\",\"ctlPort\":{d},\"instanceId\":{d},\"generation\":{d},\"hydratedOverlayEntries\":{d}}}\n",
+            .{ nfs_bound.port, &export_path, ctl_bound.port, vfs.instance_id, state.sandbox_generation, hydrated },
         );
         defer allocator.free(ready_tail);
         try ready_buf.appendSlice(allocator, ready_tail);
@@ -624,6 +627,7 @@ pub fn main(init: std.process.Init) !void {
                 .client_fd = @intCast(client),
                 .allocator = allocator,
                 .vfs = &vfs,
+                .export_path = &export_path,
                 .mutex = &mutex,
             };
             slot.thread = std.Thread.spawn(.{}, serveNfsConnLocked, .{slot}) catch {

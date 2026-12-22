@@ -58,6 +58,7 @@ jobs:
         run: |
           node scripts/test-http-completion.mjs zig-out/bin/sfs
           node scripts/test-verified-commit.mjs zig-out/bin/sfs
+          node scripts/test-daemon.mjs zig-out/bin/sfs
 
       - name: "@smithers/sfs SDK check, build, and WASM unit tests"
         working-directory: sdk/effect

@@ -56,12 +56,14 @@ function rpcCall(xid: number, prog: number, vers: number, proc: number, args: Bu
 
 export class LiveNfsClient {
   private readonly sock: nodeNet.Socket
+  private readonly nfsExport: string
   private buf: Buffer = Buffer.alloc(0)
   private xid = 1
   private pending: ((pkt: Buffer) => void) | null = null
 
-  private constructor(sock: nodeNet.Socket) {
+  private constructor(sock: nodeNet.Socket, nfsExport: string) {
     this.sock = sock
+    this.nfsExport = nfsExport
     sock.on("data", (chunk: Buffer) => {
       this.buf = Buffer.concat([this.buf, chunk])
       if (this.buf.length >= 4) {
@@ -78,9 +80,9 @@ export class LiveNfsClient {
     })
   }
 
-  static connect(port: number): Promise<LiveNfsClient> {
+  static connect(daemon: Pick<SpawnedSfsd, "nfsPort" | "nfsExport">): Promise<LiveNfsClient> {
     return new Promise((resolve, reject) => {
-      const sock = nodeNet.createConnection({ host: "127.0.0.1", port }, () => resolve(new LiveNfsClient(sock)))
+      const sock = nodeNet.createConnection({ host: "127.0.0.1", port: daemon.nfsPort }, () => resolve(new LiveNfsClient(sock, daemon.nfsExport)))
       sock.once("error", reject)
     })
   }
@@ -98,7 +100,7 @@ export class LiveNfsClient {
   }
 
   async mountRoot(): Promise<Buffer> {
-    const rep = await this.call(100005, 3, 1, [xdrOpaque("/s")])
+    const rep = await this.call(100005, 3, 1, [xdrOpaque(this.nfsExport)])
     const status = rep.readUInt32BE(24)
     if (status !== 0) throw new Error(`MOUNT failed: ${status}`)
     const fhLen = rep.readUInt32BE(28)
@@ -207,6 +209,8 @@ export class LiveNfsClient {
 export interface SpawnedSfsd {
   readonly proc: nodeChild.ChildProcess
   readonly nfsPort: number
+  /** The path to ask MOUNT for. Random in each run. */
+  readonly nfsExport: string
   readonly ctlPort: number
   readonly ctlUrl: string
   readonly hydratedOverlayEntries: number
@@ -252,12 +256,14 @@ export function spawnSfsd(opts: {
         settled = true
         const ready = JSON.parse(stdout.slice(0, nl)) as {
           nfsPort: number
+          nfsExport: string
           ctlPort: number
           hydratedOverlayEntries: number
         }
         resolve({
           proc,
           nfsPort: ready.nfsPort,
+          nfsExport: ready.nfsExport,
           ctlPort: ready.ctlPort,
           ctlUrl: `http://127.0.0.1:${ready.ctlPort}`,
           hydratedOverlayEntries: ready.hydratedOverlayEntries,

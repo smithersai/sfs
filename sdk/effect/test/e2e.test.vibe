@@ -213,8 +213,8 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
         try {
           // 4. Talk real TCP NFSv3/MOUNTv3 to `sfsd` #1!
           const nfsResult = try(
-            async (port) => {
-              const nfs = await LiveNfsClient.connect(port)
+            async (daemon) => {
+              const nfs = await LiveNfsClient.connect(daemon)
               try {
                 const rootFh = await nfs.mountRoot()
                 const rootEntries = await nfs.readdir(rootFh)
@@ -258,7 +258,7 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
               }
             },
             (cause) => new SfsProtocolError({ operation: "e2e.nfs1", message: String(cause), cause }),
-            sfsd1.nfsPort
+            sfsd1
           )
 
           expect(nfsResult.rootEntries).toContain(".stores")
@@ -314,8 +314,8 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
         try {
           expect(sfsd2.hydratedOverlayEntries).toBe(2)
           const afterWake = try(
-            async (port) => {
-              const nfs = await LiveNfsClient.connect(port)
+            async (daemon) => {
+              const nfs = await LiveNfsClient.connect(daemon)
               try {
                 const rootFh = await nfs.mountRoot()
                 const orgFh = (await nfs.lookup(rootFh, "smithersai")).fh
@@ -332,7 +332,7 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
               }
             },
             (cause) => new SfsProtocolError({ operation: "e2e.nfs2", message: String(cause), cause }),
-            sfsd2.nfsPort
+            sfsd2
           )
           expect(afterWake.app).toBe("export const version = 2\n")
           expect(afterWake.bigLen).toBe(6000)
@@ -360,8 +360,8 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
         )
         try {
           const guestWriteStatus = try(
-            async (port) => {
-              const nfs = await LiveNfsClient.connect(port)
+            async (daemon) => {
+              const nfs = await LiveNfsClient.connect(daemon)
               try {
                 const rootFh = await nfs.mountRoot()
                 const orgFh = (await nfs.lookup(rootFh, "smithersai")).fh
@@ -374,7 +374,7 @@ describe("CitC Virtual Monorepo Full E2E (Hub + Zig sfsd + Signed Auth + Disk Sp
               }
             },
             (cause) => new SfsProtocolError({ operation: "e2e.nfsGuest", message: String(cause), cause }),
-            sfsdGuest.nfsPort
+            sfsdGuest
           )
           expect(guestWriteStatus).toBe(13) // NFS3ERR_ACCES!
         } finally {
