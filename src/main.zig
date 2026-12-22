@@ -349,6 +349,9 @@ fn saveOverlay(allocator: std.mem.Allocator, state: *sfs.ctl.DaemonState, mutex:
         sleepMs(10);
     }
     defer mutex.unlock();
+    // Local files first: whoever ends this process during a slow upload then loses nothing.
+    // A flush that succeeds replaces them with the next generation.
+    _ = state.persistAllLocalWalsStrict();
     state.backend.cancel = null;
     state.backend.deadline_ms = sfs.hub_http.nowMs() + final_flush_ms;
     _ = state.flushOverlayToHub() catch |err| {
@@ -387,7 +390,7 @@ fn readSecret(init: std.process.Init, file: ?[]const u8, comptime env: []const u
             error.SecretEmpty => ": holds no secret\n",
             error.SecretMalformed => ": must hold one line without spaces\n",
             error.SecretFileUnreadable => ": not a file this user can read\n",
-            error.SecretFileNotPrivate => ": other users have access to this file; run chmod 600 on it\n",
+            error.SecretFileNotPrivate => ": other users have access to this file; run chmod 600 on it, and chmod -N if it has an access list\n",
             error.OutOfMemory => ": out of memory\n",
         });
         std.process.exit(2);

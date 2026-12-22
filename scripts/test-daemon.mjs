@@ -281,12 +281,15 @@ test("tokens come from the environment or a private file, and stay out of ps", a
     await cli([...ctl, "--ctl-token-file", files.ctl], { SFS_CTL_TOKEN: "stale" })
   }
   const daemon = ["daemon", "--hub", hub.url, "--cache", join(dir, "refused")]
+  const listed = file("listed", secrets.hub)
+  if (process.platform === "darwin") execFileSync("/bin/chmod", ["+a", "everyone allow read", listed])
   for (const [args, env, message] of [
     [[...daemon, "--token", secrets.hub], {}, /--token is refused.*SFS_TOKEN.*--token-file/],
     [[...daemon, `--token=${secrets.hub}`], {}, /--token is refused/],
     [[...daemon, "--ctl-token", secrets.ctl], {}, /--ctl-token is refused.*SFS_CTL_TOKEN.*--ctl-token-file/],
     [["stats", "--ctl-token", secrets.ctl], {}, /--ctl-token is refused/],
     [[...daemon, "--token-file", file("open", secrets.hub, 0o644)], {}, /chmod 600/],
+    ...(process.platform === "darwin" ? [[[...daemon, "--token-file", listed], {}, /chmod -N/]] : []),
     [[...daemon, "--token-file", join(dir, "missing")], { SFS_TOKEN: secrets.hub }, /not a file this user can read/],
     [[...daemon, "--token-file"], {}, /take a path/],
     [[...daemon, `--token-file=${files.hub}`], {}, /take a path/],
@@ -437,6 +440,21 @@ test("SIGTERM gives up on a silent Hub, and the next daemon has the files", asyn
   assert.equal(exit.code, 0)
   assert.deepEqual(JSON.parse(daemon.stderr), { stage: "shutdown_flush", error: "Timeout", localWalsSaved: 1, localWalsFailed: 0 })
 
+  hub.fault = () => undefined
+  const next = await openRepo(await startDaemon(["--hub", hub.url], { home: daemon.home }))
+  const file = await lookup(next.nfs, next.folder, "new.txt")
+  assert((await next.nfs.call(NFS, 6, [file, u32(0, 0, 4096)])).includes("kept"))
+})
+
+test("SIGKILL during the last upload loses nothing", async () => {
+  const hub = await startHub()
+  const daemon = await startDaemon(["--hub", hub.url])
+  await writeFile(await openRepo(daemon), "new.txt", "kept")
+  hub.fault = ({ url }) => (url.startsWith("/v1/blobs") ? "stall" : undefined)
+  const exit = stop(daemon)
+  await until(() => hub.requests.some(hub.fault))
+  daemon.child.kill("SIGKILL")
+  await exit
   hub.fault = () => undefined
   const next = await openRepo(await startDaemon(["--hub", hub.url], { home: daemon.home }))
   const file = await lookup(next.nfs, next.folder, "new.txt")

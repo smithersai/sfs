@@ -165,9 +165,10 @@ that stay connected do not delay it. Its limits:
 | Requests to the Hub are aborted and the rest return | 1 s |
 | The overlay goes to the Hub | 4 s |
 
-If the Hub does not take the overlay in time, the daemon saves it in `--overlay-dir` and says so on
-standard error; the next daemon with that directory restores it. Exit status 0 means the overlay is
-in one of the two places. Give the daemon 10 seconds before SIGKILL. In FUSE mode unmounting comes on
+The daemon first saves the overlay in `--overlay-dir`, which takes as long as that disk needs, and
+then sends it. If the Hub does not take it in time, the daemon says so on standard error; the next
+daemon with that directory restores it. Exit status 0 means the overlay is in one of the two places.
+Give the daemon 10 seconds before SIGKILL, and more if the overlay holds gigabytes. In FUSE mode unmounting comes on
 top.
 
 ### Non-root Linux helper verification
