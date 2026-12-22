@@ -470,6 +470,27 @@ test("SIGTERM ends a daemon that is still waiting for the Hub to start", async (
   assert(Date.now() - start < 1000)
 })
 
+test("doctor reports what it can see and claims no more", async () => {
+  const doctor = async (...args) => JSON.parse((await promisify(execFile)(binary, ["doctor", ...args])).stdout)
+  const report = await doctor("--json")
+  assert.equal("macUsermount" in report, false)
+  if (process.platform !== "darwin") return assert.deepEqual([report.nfsUsable, report.nfsReason], [false, "NFS mode is for macOS"])
+  assert.deepEqual([report.mountNfs, report.nfsUsable, report.recommendedBackend], [true, null, "clone-fallback"])
+  assert.match(report.nfsReason, /only a mount can tell/)
+  const file = join(dir, "a-file")
+  writeFileSync(file, "")
+  for (const [path, usable, reason] of [
+    [dir, null, /only a mount can tell/],
+    [join(dir, "missing"), false, /does not exist/],
+    [file, false, /not a directory/],
+    ...(uid === 0 ? [] : [["/usr", false, /belongs to another user/]])
+  ]) {
+    const { nfsUsable, nfsReason } = await doctor("--mount", path)
+    assert.equal(nfsUsable, usable, path)
+    assert.match(nfsReason, reason)
+  }
+})
+
 let failed = 0
 for (const [name, body] of tests) {
   try {

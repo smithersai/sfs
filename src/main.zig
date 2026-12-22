@@ -5,6 +5,7 @@
 //!   sfs daemon --hub <url> --actor <user> [--token-file <path>] [--ctl-token-file <path>] --sandbox <id>
 //!              --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>]
 //!              [--ca-file <pem>] [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
+//!   sfs doctor [--mount <dir>]
 //!   sfs status --ctl <url> <org/repo>
 //!   sfs commit --ctl <url> <org/repo> -m <message>
 //!   sfs flush --ctl <url>
@@ -393,6 +394,22 @@ fn readSecret(init: std.process.Init, file: ?[]const u8, comptime env: []const u
     };
 }
 
+/// Why an NFS mount by this user cannot work, or null when nothing visible rules it out.
+///
+/// macOS has no setting for mounts by ordinary users. Its kernel asks two questions (prepare_coveredvp
+/// in XNU's vfs_syscalls.c): does the caller own the directory, or is it root; and does the system's
+/// security policy allow the mount. Only the first can be answered without mounting.
+fn nfsBlocker(mount_nfs: bool, mountpoint: ?[:0]const u8) ?[]const u8 {
+    if (builtin.os.tag != .macos) return "NFS mode is for macOS";
+    if (!mount_nfs) return "/sbin/mount_nfs is missing";
+    const path = mountpoint orelse return null;
+    var st: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path.ptr, &st, 0) != 0) return "the mount point does not exist or cannot be reached";
+    if (st.mode & c.S.IFMT != c.S.IFDIR) return "the mount point is not a directory";
+    if (st.uid != c.getuid() and c.getuid() != 0) return "the mount point belongs to another user";
+    return null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const argv = try parseArgSlices(allocator, init.minimal.args);
@@ -426,21 +443,14 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         const mount_nfs = if (builtin.os.tag == .macos) (c.access("/sbin/mount_nfs", 1) == 0) else false;
-        var mac_usermount: i32 = -1;
-        if (builtin.os.tag == .macos) {
-            var val: c_int = 0;
-            var sz: usize = @sizeOf(c_int);
-            const rc = std.c.sysctlbyname("vfs.generic.usermount", &val, &sz, null, 0);
-            if (rc == 0) mac_usermount = @intCast(val);
-        }
+        const mountpoint: ?[:0]const u8 = for (argv[2..], 3..) |arg, next| {
+            if (std.mem.eql(u8, arg, "--mount") and next < argv.len) break try allocator.dupeSentinel(u8, argv[next], 0);
+        } else null;
+        defer if (mountpoint) |path| allocator.free(path);
+        const nfs_blocker = nfsBlocker(mount_nfs, mountpoint);
         const fuse_usable = dev_fuse_rw and (fusermount3 and !no_new_privs or c.getuid() == 0);
-        const nfs_usable = builtin.os.tag == .macos and mount_nfs and (mac_usermount == 1 or c.getuid() == 0);
-        const recommended: []const u8 = if (fuse_usable)
-            "fuse"
-        else if (nfs_usable)
-            "nfs"
-        else
-            "clone-fallback";
+        // Never "nfs": no check short of a mount proves that one works.
+        const recommended: []const u8 = if (fuse_usable) "fuse" else "clone-fallback";
 
         var self_hex: [64]u8 = @splat('0');
         if (argv.len > 0) {
@@ -455,7 +465,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const doc = try std.fmt.allocPrint(
             allocator,
-            "{{\"platform\":\"{s}\",\"arch\":\"{s}\",\"uid\":{d},\"binarySha256\":\"{s}\",\"devFuseRw\":{s},\"fusermount3\":{s},\"noNewPrivs\":{s},\"mountNfs\":{s},\"macUsermount\":{d},\"fuseUsable\":{s},\"nfsUsable\":{s},\"recommendedBackend\":\"{s}\",\"shadowEvidenceOnly\":true}}\n",
+            "{{\"platform\":\"{s}\",\"arch\":\"{s}\",\"uid\":{d},\"binarySha256\":\"{s}\",\"devFuseRw\":{s},\"fusermount3\":{s},\"noNewPrivs\":{s},\"mountNfs\":{s},\"fuseUsable\":{s},\"nfsUsable\":{s},\"nfsReason\":\"{s}\",\"recommendedBackend\":\"{s}\",\"shadowEvidenceOnly\":true}}\n",
             .{
                 plat,
                 arch,
@@ -465,9 +475,9 @@ pub fn main(init: std.process.Init) !void {
                 if (fusermount3) "true" else "false",
                 if (no_new_privs) "true" else "false",
                 if (mount_nfs) "true" else "false",
-                mac_usermount,
                 if (fuse_usable) "true" else "false",
-                if (nfs_usable) "true" else "false",
+                if (nfs_blocker == null) "null" else "false",
+                nfs_blocker orelse "only a mount can tell, since system policy may still refuse one",
                 recommended,
             },
         );

@@ -112,6 +112,7 @@ sfs daemon --hub <url> [--ca-file <pem>] --actor <user> [--token-file <path>] [-
            --sandbox <id> --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>] \
            [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 
+sfs doctor              [--mount <dir>]
 sfs status              --ctl <url> [--ctl-token-file <path>] <org/repo>
 sfs commit              --ctl <url> [--ctl-token-file <path>] <org/repo> -m <message> [--expected-git-tree-oid <40-hex>]
 sfs commit-capabilities
@@ -242,7 +243,7 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Experimental private CI views
 
-Run `sfs doctor --json` to check platform prerequisites. A successful probe still requires a real mount and read test. Use a short-lived daemon per trusted session with its own cache directory and a fresh control token (`SFS_CTL_TOKEN` or `--ctl-token-file`). Keep controller access separate from the commands under test. These views isolate file changes. Untrusted processes also require a process sandbox.
+Run `sfs doctor [--mount <dir>]` to check platform prerequisites. It prints JSON and mounts nothing. On macOS `nfsUsable` is `false` when something rules a mount out, such as a mount point that another user owns, and otherwise `null`: the security policy of the system also decides, and only a mount shows how. `nfsReason` says which. `recommendedBackend` therefore stays `clone-fallback` on macOS. A successful probe still requires a real mount and read test. Use a short-lived daemon per trusted session with its own cache directory and a fresh control token (`SFS_CTL_TOKEN` or `--ctl-token-file`). Keep controller access separate from the commands under test. These views isolate file changes. Untrusted processes also require a process sandbox.
 
 1. With `daemon --local`, send an authenticated `POST /ctl/snapshots/local` with an absolute `sourceDir` pointing at a stable, staged directory. Capture eagerly reads regular files and pins their contents in the cache. A retry with the same snapshot ID must describe the same tree. HTTP 413 means the base could not be pinned. Size the cache for the session or use an isolated native checkout.
 2. Send `POST /ctl/views` with a fresh `viewId` and the returned `snapshotId`. Alternatively fork a `parentViewId`, or use a mounted `repoId` on a Hub daemon. Use only one source. Linux exposes `/.views/<viewId>` under the FUSE mount. macOS can mount `<nfsExport>/.views/<viewId>`, with `nfsExport` from the ready line, where permitted.
