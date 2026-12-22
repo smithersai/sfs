@@ -92,6 +92,7 @@ pub const LocalGit = struct {
                 healthy = false;
             };
             self.mu.unlock();
+            if (!healthy) p.kill();
             if (!keep or !healthy) _ = p.wait();
         }
         var missing = false;
@@ -138,9 +139,14 @@ pub const LocalGit = struct {
         if (missing) return error.NotFound;
     }
 
+    /// Git answers from local files. One that says nothing for this long never will, and somebody
+    /// waits for it with a lock in hand.
+    const patience_ms = 120_000;
+
     fn readLine(fd: sys.Fd, buf: []u8) ?[]const u8 {
         var n: usize = 0;
         while (n < buf.len) {
+            if (n == 0 and !sys.waitReadable(fd, patience_ms)) return null;
             if (c.read(fd, buf.ptr + n, 1) != 1) return null;
             if (buf[n] == '\n') return buf[0..n];
             n += 1;
@@ -151,6 +157,7 @@ pub const LocalGit = struct {
     fn readFull(fd: sys.Fd, buf: []u8) bool {
         var n: usize = 0;
         while (n < buf.len) {
+            if (!sys.waitReadable(fd, patience_ms)) return false;
             const r = c.read(fd, buf.ptr + n, buf.len - n);
             if (r <= 0) return false;
             n += @intCast(r);

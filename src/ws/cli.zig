@@ -231,16 +231,19 @@ fn changes(a: std.mem.Allocator, args: []const []const u8) !u8 {
     defer sys.close(fd);
     try sys.writeAll(fd, try std.json.Stringify.valueAlloc(a, daemon.Request{ .op = .changes, .target = cwd, .token = args[1] }, .{}));
     try sys.writeAll(fd, "\n");
-    var any = false;
-    var room: [64 << 10]u8 = undefined;
+    var got: std.ArrayListUnmanaged(u8) = .empty;
     while (sys.waitReadable(fd, 10_000)) {
-        const n = c.read(fd, &room, room.len);
-        if (n < 0) return 1;
-        if (n == 0) return if (any) 0 else 1;
-        any = true;
-        try sys.writeAll(1, room[0..@intCast(n)]);
+        const room = try got.addManyAsSlice(a, 64 << 10);
+        const n = c.read(fd, room.ptr, room.len);
+        got.items.len -= room.len - @as(usize, @intCast(@max(n, 0)));
+        if (n <= 0) break;
     }
-    return 1;
+    // The length, a line end, and that many bytes. Anything less makes Git look for itself.
+    const line = std.mem.indexOfScalar(u8, got.items, '\n') orelse return 1;
+    const len = std.fmt.parseInt(usize, got.items[0..line], 10) catch return 1;
+    if (got.items.len - line - 1 != len) return 1;
+    try sys.writeAll(1, got.items[line + 1 ..]);
+    return 0;
 }
 
 fn askToken(a: std.mem.Allocator) ![]const u8 {

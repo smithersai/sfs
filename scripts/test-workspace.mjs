@@ -8,7 +8,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 const exe = path.resolve(process.argv[2] ?? "zig-out/bin/sfs")
@@ -66,6 +66,7 @@ let group = "local"
 const test = (name, f) => (only === null || only === group) && tests.push([name, f])
 const one = machine("one")
 const two = machine("two")
+const all = [one, two]
 let hub
 
 const makeRepo = () =>
@@ -221,6 +222,33 @@ test("a killed daemon loses nothing", async () => {
   assert.equal(one.sh("cat app/fix/p; git -C app/fix status --porcelain"), "precious\n?? p")
 })
 
+test("status after a restart knows what is gone, in folders with a tool's name too", async () => {
+  one.sh(`mkdir app/seen; cd app/seen; mkdir -p d src/target __pycache__/in; echo x > d/x; echo n > n; echo t > src/target/t; echo p > __pycache__/in/p
+    git add n src/target __pycache__; git commit -qm tool -- src __pycache__; git status -uall --porcelain >/dev/null`)
+  const both = (what) => {
+    const args = "status --porcelain -uall"
+    assert.equal(one.sh(`git -C app/seen ${args}`), one.sh(`git -C app/seen -c core.fsmonitor=false -c core.untrackedCache=false ${args}`), what)
+  }
+  both("before")
+  one.sh("cd app/seen; echo t2 > src/target/t2; echo p2 > __pycache__/in/p2")
+  assert.match(one.sh("git -C app/seen status --porcelain -uall"), /__pycache__\/in\/p2[^]*src\/target\/t2/)
+  one.sh("cd app/seen; rm d/x n")
+  process.kill(Number(readFileSync(path.join(one.home, "lock"), "utf8")), "SIGKILL")
+  // Started from a folder that is then deleted, it still works.
+  mkdirSync(path.join(root, "passing"))
+  spawnSync(exe, ["--json"], { env: one.env, cwd: path.join(root, "passing"), timeout: 60_000 })
+  rmSync(path.join(root, "passing"), { recursive: true })
+  both("after")
+  assert.equal(one.sh("mkdir app/later; git -C app/later log -1 --format=%s; mkdir -m 775 app/later/wide; stat -f %Lp app/later/wide").split("\n")[1], "775")
+})
+
+test("commits made beside any branch are kept", async () => {
+  one.sh("mkdir app/loose; cd app/loose; git checkout -q --detach; git commit -q --allow-empty -m adrift; cd ../..; rm -rf app/loose")
+  await until("the trash names it", () => one.sfs().data.removed.find((r) => r.branch === "loose"))
+  assert.equal(one.sfs("restore", "app/loose").ok, true)
+  assert.equal(one.sh("git -C app/loose log -1 --format=%s; git -C app/loose status --porcelain"), "adrift")
+})
+
 test("stop and start", async () => {
   const holder = spawn("/bin/sh", ["-c", `cd '${one.mnt}/app/fix' && echo in && exec sleep 30`], { stdio: ["ignore", "pipe", "ignore"] })
   await new Promise((r) => holder.stdout.once("data", r))
@@ -328,6 +356,15 @@ if (hubServer) {
     assert.match(one.sh("mkdir app/long", { fails: true }), /File exists/)
     assert.equal(one.sh("git -C app/long log -1 --format=%s"), "rewritten")
   })
+  test("another project of the same name is not mixed in", async () => {
+    const three = machine("three")
+    all.push(three)
+    sh("git init -q -b main other/app; cd other/app; echo o > o; git add o; git commit -qm other")
+    assert.equal(three.sfs("add", `${root}/other/app`).ok, true)
+    assert.equal(three.sfs("login", "--hub", hub.url, { SFS_TOKEN: token("ada") }).ok, true)
+    await until("the issue", () => issue(three, "project_name_taken"), 40_000)
+    assert.equal(branch(three, "main").cloudHead, null)
+  })
   test("sign out", () => {
     assert.equal(one.sfs("logout").ok, true)
     assert.equal(existsSync(path.join(one.home, "token")), false)
@@ -365,7 +402,7 @@ for (const [name, f] of tests) {
     if (/timed out|did not end/.test(e.message)) break
   }
 }
-for (const m of [one, two]) {
+for (const m of all) {
   if (!existsSync(m.home)) continue
   try {
     if (!m.sfs("stop").ok) throw 0

@@ -78,10 +78,10 @@ const Walk = struct {
                 if (h) |e| {
                     if (e.kind == .submodule) continue;
                     if (ch.up == null and ch.low.?.kind == .dir and std.mem.eql(u8, &ch.low.?.oid, &e.oid)) continue;
-                } else if (fs_mod.isScratchName(name) or w.ignore.isIgnored(p, true)) {
+                } else if (w.ignore.isIgnored(p, true)) {
                     if (ch.up != null and ch.low == null and !ch.in_tree and try rebuildable(fs, dir, name)) try w.r.rebuildable.append(w.a, p) else if (ch.up != null and !fs_mod.isScratchName(name)) try w.r.ignored.append(w.a, p);
                     continue;
-                }
+                } else if (!ch.in_tree and try rebuildable(fs, dir, name)) continue; // forgotten in .gitignore
                 if (ch.up == null and ch.low.?.kind == .submodule) continue;
                 try w.walk(try fs.lookup(dir, name), if (h) |e| if (e.kind == .dir) try fs.getTree(w.b.project, e.oid) else null else null);
                 continue;

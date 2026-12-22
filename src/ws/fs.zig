@@ -221,7 +221,8 @@ fn kindOf(st: sys.Stat) tree.Kind {
     };
 }
 
-/// Regenerated content. It is really deleted, not kept for undo, and it never ends a deletion run.
+/// Names tools give to content they can make again. Whether a folder is one also depends on where it
+/// is; see `Fs.generated`.
 pub fn isScratchName(name: []const u8) bool {
     const names = [_][]const u8{ "node_modules", ".next", ".turbo", ".zig-cache", "zig-cache", "zig-out", "target", "__pycache__", ".venv", ".parcel-cache" };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -248,12 +249,17 @@ pub const Fs = struct {
     /// Distinguishes this run's file handles from an earlier run's.
     session: u64,
     fold_case: bool,
+    /// This engine ends before the fetcher does, so it asks for nothing it does not wait for.
+    brief: bool = false,
     start_ns: i64,
     need: fetch.Need = undefined,
     arena: std.heap.ArenaAllocator,
     nodes: std.ArrayListUnmanaged(*Node) = .empty,
     kids: std.HashMapUnmanaged(KidKey, *Node, KidContext, 80) = .{},
     linked: std.AutoHashMapUnmanaged(u64, u64) = .{},
+    /// Nodes that were given to one local file as further names, by its number. Only a hint: a name
+    /// may be gone or may be another file by now.
+    twins: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(*Node)) = .{},
     projects: std.StringHashMapUnmanaged(*Project) = .{},
     virtual_ns: i64,
     making: std.StringHashMapUnmanaged(*Making) = .{},
@@ -311,16 +317,14 @@ pub const Fs = struct {
             self.gpa.destroy(p);
         }
         self.projects.deinit(self.gpa);
-        var mk = self.making.iterator();
-        while (mk.next()) |kv| {
-            self.gpa.free(kv.key_ptr.*);
-            self.gpa.destroy(kv.value_ptr.*);
-        }
         self.making.deinit(self.gpa);
         self.settling.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
         self.kids.deinit(self.gpa);
         self.linked.deinit(self.gpa);
+        var tw = self.twins.valueIterator();
+        while (tw.next()) |l| l.deinit(self.gpa);
+        self.twins.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.destroy(self);
     }
@@ -425,19 +429,33 @@ pub const Fs = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}{s}", .{ d, if (d.len > 0) "/" else "", prefix, name }, 0) catch error.NameTooLong;
     }
 
+    /// Regenerated content: `dir/name` has a tool's name and the project does not keep it itself. Such
+    /// content is really deleted, not kept for undo, and it never ends a deletion run. Needs the lock.
+    fn generated(dir: *const Node, name: []const u8) bool {
+        if (!isScratchName(name)) return false;
+        const target = std.mem.eql(u8, name, "target");
+        // Not known counts as somebody's work.
+        const ds = dir.ds orelse return false;
+        const t = ds.lower orelse return !target;
+        if (t.get(name, true) != null) return false;
+        // Anyone may call a folder `target`. Beside these files it is a build's.
+        if (target) for ([_][]const u8{ "Cargo.toml", "pom.xml", "build.sbt" }) |x| {
+            if (t.get(x, false) != null) return true;
+        } else return false;
+        return true;
+    }
+
     /// Nothing here needs to survive a power failure, and nothing here is worth an attribute file.
+    /// Needs the lock.
     pub fn isRegenerated(n: *const Node) bool {
         var p = n;
-        while (p.kind == .inner) : (p = p.parent.?) if (isScratchName(p.name)) return true;
+        while (p.kind == .inner) : (p = p.parent.?) if (generated(p.parent.?, p.name)) return true;
         return false;
     }
 
     /// True below a directory of regenerated files, and for noise files.
     fn isScratch(dir: *const Node, name: []const u8) bool {
-        if (isScratchName(name) or isNoiseName(name)) return true;
-        var p = dir;
-        while (p.kind == .inner) : (p = p.parent.?) if (isScratchName(p.name)) return true;
-        return false;
+        return isNoiseName(name) or generated(dir, name) or isRegenerated(dir);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -894,7 +912,7 @@ pub const Fs = struct {
     const scan_file_max = 4 << 20;
 
     fn prefetch(self: *Fs, p: *Project, e: *const tree.Entry) bool {
-        if (e.kind != .file and e.kind != .symlink) return false;
+        if (self.brief or e.kind != .file and e.kind != .symlink) return false;
         if (e.size == 0 or e.size > scan_file_max or self.cache.has(e.oid)) return false;
         self.fetcher.request(.{ .blob = .{ .src = &p.source, .oid = e.oid, .size = e.size } }, null) catch return false;
         return true;
@@ -1008,10 +1026,10 @@ pub const Fs = struct {
         var kb: [600]u8 = undefined;
         const key = std.fmt.bufPrint(&kb, "{s}/{s}", .{ p.folder, folder }) catch return error.NameTooLong;
         const m = self.making.get(key) orelse blk: {
-            const m = try self.gpa.create(Making);
-            errdefer self.gpa.destroy(m);
-            const k = try self.gpa.dupe(u8, key);
-            errdefer self.gpa.free(k);
+            // In the arena: a request that saw this one unfinished may still start it after another
+            // has taken the answer. It then runs once more, for nobody.
+            const m = try self.arena.allocator().create(Making);
+            const k = try self.arena.allocator().dupe(u8, key);
             m.* = .{ .fs = self, .project = p, .folder = k[p.folder.len + 1 ..], .create = create_it };
             try self.making.put(self.gpa, k, m);
             break :blk m;
@@ -1020,14 +1038,10 @@ pub const Fs = struct {
             self.need = .{ .call = .{ .run = Making.run, .ctx = m, .arg = 0 } };
             return error.Pending;
         }
-        const kv = self.making.fetchRemove(key).?;
-        const failure = m.failure;
-        const was_create = m.create;
-        self.gpa.destroy(m);
-        self.gpa.free(kv.key);
-        if (failure) |e| return e;
+        _ = self.making.remove(key);
+        if (m.failure) |e| return e;
         // Someone else's request was answered; this one starts over.
-        if (was_create != create_it) return self.make(p, folder, create_it);
+        if (m.create != create_it) return self.make(p, folder, create_it);
     }
 
     /// Names that programs probe for in every directory. No branch is asked for under these.
@@ -1062,16 +1076,26 @@ pub const Fs = struct {
             const many = if (childPath(dir, "", name, &lb)) |x| (if (sys.stat(b.upper, x)) |st| kindOf(st) == .file and st.nlink > 1 else |_| false) else |_| true;
             if (many) b.forgotten = b.clock;
         };
-        // Everything below a regenerated directory is one change: Git ignores it as a whole.
-        var d = dir;
-        var last = name;
+        // A regenerated directory is noted as a whole, for the files Git may track in it, and once for
+        // each directory in it, because Git remembers what it saw in each. Not once for each file:
+        // an install makes a hundred thousand.
+        var top: ?*Node = null;
         var p = dir;
-        while (p.kind == .inner) : (p = p.parent.?) if (isScratchName(p.name)) {
-            d = p.parent.?;
-            last = p.name;
+        while (p.kind == .inner) : (p = p.parent.?) if (generated(p.parent.?, p.name)) {
+            top = p;
         };
+        if (top) |t| {
+            self.notePath(b, t.parent.?, t.name);
+            self.notePath(b, dir, some_name);
+        } else self.notePath(b, dir, name);
+    }
+
+    /// Stands for any name in a directory. No file can have it.
+    const some_name = ".sfs-n";
+
+    fn notePath(self: *Fs, b: *Branch, dir: *Node, name: []const u8) void {
         var buf: PathBuf = undefined;
-        const path = childPath(d, "", last, &buf) catch {
+        const path = childPath(dir, "", name, &buf) catch {
             b.forgotten = b.clock;
             return;
         };
@@ -1317,7 +1341,7 @@ pub const Fs = struct {
         _ = self.node(n.id) catch return null;
         var pb: PathBuf = undefined;
         const now = sys.stat(n.branch.?.upper, childPath(n.parent.?, "", n.name, &pb) catch return null) catch return null;
-        const same = now.ino == was.ino and now.size == was.size and now.mode == was.mode and now.nlink == 1 and
+        const same = now.ino == was.ino and now.size == was.size and now.mode == was.mode and now.nlink == was.nlink and
             sys.specToNs(now.mtimespec) == sys.specToNs(was.mtimespec);
         return if (same) now else null;
     }
@@ -1328,20 +1352,58 @@ pub const Fs = struct {
         return self.unchanged(t, was) != null;
     }
 
-    /// Put an identical file in its place. False when the file has changed or moved away.
+    /// Every name of a settled file, or null when one of them is not known or was written later.
+    fn namesOf(self: *Fs, t: *const Settled, was: sys.Stat, room: *[8]*Node) ?[]*Node {
+        room[0] = t.node;
+        var k: usize = 1;
+        if (was.nlink > 1) for ((self.twins.get(was.ino) orelse return null).items) |m| {
+            if (std.mem.indexOfScalar(*Node, room[0..k], m) != null) continue;
+            if (m.dead or m.kind != .inner or m.branch != t.node.branch) continue;
+            var pb: PathBuf = undefined;
+            const st = sys.stat(m.branch.?.upper, childPath(m.parent.?, "", m.name, &pb) catch continue) catch continue;
+            if (st.ino != was.ino) continue;
+            if (m.writers > 0 or m.written_ms > t.written_ms or k == room.len) return null;
+            room[k] = m;
+            k += 1;
+        };
+        return if (k == was.nlink) room[0..k] else null;
+    }
+
+    /// Put an identical file in its place, under all its names. False when the file has changed or
+    /// moved away, or has a name nobody knows. `name` is then still there.
     pub fn replaceSettled(self: *Fs, t: Settled, was: sys.Stat, dir: sys.Fd, name: [:0]const u8) Error!bool {
         self.mu.lock();
         defer self.mu.unlock();
         const old = self.unchanged(t, was) orelse return false;
-        const n = t.node;
+        var room: [8]*Node = undefined;
+        const names = self.namesOf(&t, was, &room) orelse return false;
+        const upper = t.node.branch.?.upper;
         const real = sys.specToNs(old.ctimespec);
-        const shown = if (n.ctime.real == real) n.ctime.shown else real;
         var pb: PathBuf = undefined;
-        const path = try childPath(n.parent.?, "", n.name, &pb);
-        try sys.rename(dir, name, n.branch.?.upper, path);
-        const st = try sys.stat(n.branch.?.upper, path);
-        n.st = st;
-        n.ctime = .{ .real = sys.specToNs(st.ctimespec), .shown = shown };
+        // A crash in between leaves the names with one file each, of the same contents.
+        for (names[1..]) |m| {
+            var nb: [64]u8 = undefined;
+            const extra = sys.tmpName(&nb);
+            try sys.link(dir, name, dir, extra);
+            errdefer sys.unlink(dir, extra) catch {};
+            try sys.rename(dir, extra, upper, try childPath(m.parent.?, "", m.name, &pb));
+        }
+        try sys.rename(dir, name, upper, try childPath(t.node.parent.?, "", t.node.name, &pb));
+        const st = try sys.stat(upper, try childPath(t.node.parent.?, "", t.node.name, &pb));
+        for (names) |m| {
+            m.st = st;
+            m.ctime = .{ .real = sys.specToNs(st.ctimespec), .shown = if (m.ctime.real == real) m.ctime.shown else real };
+        }
+        if (self.linked.fetchRemove(was.ino)) |kv| try self.linked.put(self.gpa, st.ino, kv.value);
+        if (self.twins.fetchRemove(was.ino)) |kv| {
+            var l = kv.value;
+            const gop = self.twins.getOrPut(self.gpa, st.ino) catch |e| {
+                l.deinit(self.gpa);
+                return e;
+            };
+            if (gop.found_existing) gop.value_ptr.deinit(self.gpa);
+            gop.value_ptr.* = l;
+        }
         return true;
     }
 
@@ -1509,7 +1571,13 @@ pub const Fs = struct {
         self.changed(src_dir, n.name, false);
         self.changed(dir, name, false);
         n.st = null;
-        _ = try self.fresh(dir, name);
+        const other = try self.fresh(dir, name);
+        const tw = try self.twins.getOrPut(self.gpa, st.ino);
+        if (!tw.found_existing or st.nlink == 1) {
+            if (tw.found_existing) tw.value_ptr.clearRetainingCapacity() else tw.value_ptr.* = .empty;
+            try tw.value_ptr.append(self.gpa, n);
+        }
+        try tw.value_ptr.append(self.gpa, other);
     }
 
     /// Hide whatever the lower layers would still show at `name` once its local entry is gone.
@@ -1748,7 +1816,20 @@ pub const Fs = struct {
         self.epoch += 1 << 32;
         b.clock = self.epoch;
         b.forgotten = self.epoch;
-        // A new run of the daemon does not know what happened in between; start past every old number.
+        // A new run of the daemon does not know what happened in between; start past every old number,
+        // also those only the log still names.
+        if (sys.readFile(self.gpa, dir, "undo.log", 1 << 30)) |text| {
+            defer self.gpa.free(text);
+            const old = try undo.parseAll(self.gpa, text);
+            defer self.gpa.free(old);
+            for (old) |r| if (r.kind == .file) {
+                b.next_removed = @max(b.next_removed, r.n + 1);
+            };
+        } else |e| switch (e) {
+            error.NotFound => {},
+            error.TooBig => return error.Io,
+            else => |k| return k,
+        }
         var it = try sys.DirIter.init(dir, "removed");
         while (it.next()) |e| b.next_removed = @max(b.next_removed, (std.fmt.parseInt(u64, e.name, 10) catch 0) + 1);
         it.deinit();

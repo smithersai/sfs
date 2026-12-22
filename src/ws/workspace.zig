@@ -123,6 +123,10 @@ pub const Folder = struct {
     settled: ?Oid = null,
     measured_clock: u64 = std.math.maxInt(u64),
     bytes: u64 = 0,
+    /// Size of the undo log when everything it could lose was gone.
+    pruned: i64 = -1,
+    /// Under `Proj.op`: the files moved to a new main and Git was not told; see `mend`.
+    broken: bool = false,
     use_noted_ms: i64 = 0,
     seen: struct { clock: u64 = 0, head: ?Oid = null, valid: bool = false, count: usize = 0, first: [3][]const u8 = @splat("") } = .{},
 };
@@ -386,6 +390,10 @@ pub const Workspace = struct {
         const parsed = try std.json.parseFromSlice(ProjectFile, self.gpa, text, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const f = parsed.value;
+        // What a crash left half written.
+        var litter = try sys.DirIter.init(dir, ".");
+        defer litter.deinit();
+        while (litter.next()) |e| if (std.mem.startsWith(u8, e.name, ".sfs-t.") or std.mem.startsWith(u8, e.name, "gone-")) sys.removeTree(dir, e.name) catch {};
         for ([_][:0]const u8{ "branches", "trash" }) |d| sys.mkdir(dir, d, 0o700) catch |e| if (e != error.Exists) return e;
 
         const git_dir = try self.keepf("{s}/git", .{path});
@@ -1119,10 +1127,17 @@ pub const Workspace = struct {
         try out.append(self.gpa, 0);
         const at = out.items.len;
         if (session == self.fs.session and try self.fs.changesSince(b, since, out)) return true;
-        // An index from an earlier run, or a change list that grew too long. Whatever Git checked
-        // before still holds for every file with no local entry, because the base reports each file
-        // with one size and one time until it moves, and moves are written down.
         out.items.len = at;
+        // An index from an earlier run, or a change list that grew too long. It may hold names that
+        // are gone without a trace, so only looking at everything is right.
+        if (!streql(token, first_token)) {
+            _ = try self.fs.changesSince(b, b.clock, out);
+            out.items.len = at;
+            try out.appendSlice(self.gpa, "/\x00");
+            return true;
+        }
+        // An index this daemon wrote and Git has not written since. It holds the base and nothing
+        // else, so what differs has a local entry or a time of its own.
         _ = try self.fs.changesSince(b, b.clock, out);
         out.items.len = at;
         var ti = b.times.keyIterator();
@@ -1309,6 +1324,7 @@ pub const Workspace = struct {
 
     /// Move `main` to the newest known main while it holds no edits or commits of its own.
     pub fn advanceMain(self: *Workspace, p: *Proj) !void {
+        if (self.folderOf(p, p.main)) |f| if (f.broken) try self.mend(p, f);
         const now = p.known(p.main);
         const h = now.head orelse return;
         {
@@ -1337,11 +1353,14 @@ pub const Workspace = struct {
 
         var lb: [600]u8 = undefined;
         const lock = try adminPath(f, &lb, "index.lock");
-        const lfd = sys.open(p.dir, lock, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) catch return; // Git is at work
-        sys.writeAll(lfd, lock_mark) catch {};
-        sys.close(lfd);
+        if (!try takeLock(p, lock)) return; // Git is at work
         var locked = true;
-        defer if (locked) sys.unlink(p.dir, lock) catch {};
+        var moved_files = false;
+        defer if (locked) {
+            // The old index would show the new main's changes as staged the other way round.
+            if (moved_files) self.breakIndex(f);
+            sys.unlink(p.dir, lock) catch {};
+        };
         // Files that were staged differ from the commit even when the folder does not. Nobody can
         // stage more while the lock is ours.
         if (sys.exists(p.dir, try adminPath(f, &pb, "index")) and !try self.stagedNothing(f, head)) return;
@@ -1363,7 +1382,6 @@ pub const Workspace = struct {
         const tx = try self.headUpdate(p.main, target.oid, head, false);
         defer self.gpa.free(tx);
         var refs = p.repo.hold(tx) catch |e| return if (e == error.GitFailed) {} else e;
-        var moved_files = false;
         defer if (!moved_files) refs.finish(false) catch {};
         while (true) {
             self.fs.mu.lock();
@@ -1382,21 +1400,7 @@ pub const Workspace = struct {
         try refs.finish(true);
         // Git may read the old index until the lock's file takes its place.
         const index = try adminPath(f, &pb, "index");
-        while (true) {
-            self.fs.mu.lock();
-            const w = if (f.slot) |b| self.fs.buildIndex(b, first_token) else error.Stale;
-            const need = self.fs.need;
-            self.fs.mu.unlock();
-            if (w) |*x| {
-                var y = x.*;
-                defer y.deinit();
-                try sys.writeFileAtomic(p.dir, lock, y.out.items, 0o600, false);
-                break;
-            } else |e| {
-                if (e != error.Pending) return e;
-                try self.fetcher.await(need);
-            }
-        }
+        try self.writeIndex(f, lock);
         try self.loadRefs(p);
         // Git must not see the new index with files the kernel remembers from before. `op` is let go
         // first: a `mkdir` that waits for it holds the folder these paths go through.
@@ -1405,13 +1409,71 @@ pub const Workspace = struct {
         self.renew(try self.around(a, f, paths.items));
         try sys.rename(p.dir, lock, p.dir, index);
         locked = false;
-        self.fs.mu.lock();
-        f.pending = null;
-        f.settled = target.oid;
-        const saved = self.saveFolder(f);
-        self.fs.mu.unlock();
-        try saved;
+        try self.movedMain(f, target.oid);
         self.wantSave(p);
+    }
+
+    fn movedMain(self: *Workspace, f: *Folder, to: Oid) !void {
+        self.fs.mu.lock();
+        defer self.fs.mu.unlock();
+        f.pending = null;
+        f.settled = to;
+        try self.saveFolder(f);
+    }
+
+    fn writeIndex(self: *Workspace, f: *Folder, path: [:0]const u8) !void {
+        while (true) {
+            self.fs.mu.lock();
+            const w = if (f.slot) |b| self.fs.buildIndex(b, first_token) else error.Stale;
+            const need = self.fs.need;
+            self.fs.mu.unlock();
+            if (w) |x| {
+                var y = x;
+                defer y.deinit();
+                return sys.writeFileAtomic(f.p.dir, path, y.out.items, 0o600, false);
+            } else |e| {
+                if (e != error.Pending) return e;
+                try self.fetcher.await(need);
+            }
+        }
+    }
+
+    /// The files moved to a new main and telling Git failed, on a full disk for example.
+    fn breakIndex(self: *Workspace, f: *Folder) void {
+        f.broken = true;
+        var pb: [600]u8 = undefined;
+        sys.unlink(f.p.dir, adminPath(f, &pb, "index") catch return) catch {};
+        self.fs.mu.lock();
+        f.index_ready = false;
+        self.fs.mu.unlock();
+    }
+
+    /// Finish what `advanceMain` could not: move the branch, then write the index.
+    fn mend(self: *Workspace, p: *Proj, f: *Folder) !void {
+        p.op.lock();
+        defer p.op.unlock();
+        if (!f.broken) return;
+        const to = f.pending orelse {
+            f.broken = false;
+            return;
+        };
+        var lb: [600]u8 = undefined;
+        var ib: [600]u8 = undefined;
+        const lock = try adminPath(f, &lb, "index.lock");
+        if (!try takeLock(p, lock)) return;
+        errdefer sys.unlink(p.dir, lock) catch {};
+        var rb: [300]u8 = undefined;
+        // Refused when the branch is there already, or a person moved it since.
+        p.repo.moveRef(try std.fmt.bufPrint(&rb, "refs/heads/{s}", .{f.name}), to.new, to.old) catch {};
+        try self.loadRefs(p);
+        const index = try adminPath(f, &ib, "index");
+        // Git may have asked for one meanwhile, and a person may have staged into it.
+        if (!sys.exists(p.dir, index)) {
+            try self.writeIndex(f, lock);
+            try sys.rename(p.dir, lock, p.dir, index);
+        } else try sys.unlink(p.dir, lock);
+        f.broken = false;
+        try self.movedMain(f, to.new);
     }
 
     /// The given paths of a folder and every folder above them, each once.
@@ -1438,7 +1500,16 @@ pub const Workspace = struct {
             f.pending = null;
             return e;
         };
-        try self.fs.moveBase(b, to.tree, paths, now);
+        self.fs.moveBase(b, to.tree, paths, now) catch |e| {
+            if (same(b.base, to.tree)) { // all but the list of changed names, for want of memory
+                b.forgotten = b.clock;
+                return true;
+            }
+            // Still on the old tree, so nothing may say otherwise: a later save would.
+            f.pending = null;
+            self.writeFolder(f, b, b.base) catch {};
+            return e;
+        };
         return true;
     }
 
@@ -1452,6 +1523,16 @@ pub const Workspace = struct {
 
     /// In an `index.lock` of ours, to tell it from one of Git's after a crash.
     const lock_mark = "Smithers FS\n";
+
+    /// Take Git's lock with our mark in it from the start. False when somebody has it.
+    fn takeLock(p: *Proj, lock: [:0]const u8) !bool {
+        var nb: [64]u8 = undefined;
+        const mine = sys.tmpName(&nb);
+        try sys.writeFileAtomic(p.dir, mine, lock_mark, 0o600, false);
+        defer sys.unlink(p.dir, mine) catch {};
+        sys.link(p.dir, mine, p.dir, lock) catch |e| return if (e == error.Exists) false else e;
+        return true;
+    }
 
     fn stagedNothing(self: *Workspace, f: *Folder, head: Oid) !bool {
         var ab: [c.PATH_MAX]u8 = undefined;
@@ -1562,6 +1643,7 @@ pub const Workspace = struct {
 
         // The same comparison as for an open folder, on an engine nobody else sees.
         const side = try Fs.init(self.gpa, &self.cache, &self.fetcher, self.fs.hooks, true);
+        side.brief = true;
         defer side.deinit();
         const sp = try side.addProject("p", p.objects.provider());
         const own = try sys.openDir(p.dir, path);
@@ -1587,7 +1669,9 @@ pub const Workspace = struct {
             };
         }
         const edits = seen.edits.items.len + staged + seen.ignored.items.len;
-        if (edits == 0) {
+        // Commits made beside any branch have no other name.
+        const loose = if (head) |h| try self.countNew(p, h, &.{ "--branches", "--tags", "--glob=refs/remotes/*", "--glob=refs/smithers/start/*", "--glob=refs/smithers/saved/*", "--glob=refs/smithers/checkout/*" }) else 0;
+        if (edits == 0 and loose == 0) {
             try self.discard(p, path);
         } else {
             try sys.removeTree(dir, "removed");
@@ -1712,6 +1796,12 @@ pub const Workspace = struct {
             const now = sys.monoMs();
             if (now - weighed > 60_000 or weighed == 0) {
                 self.expireTrash(ps, wallMs() - self.o.trash_ms) catch {};
+                for (ps) |p| {
+                    self.mu.lock();
+                    const open = arena.allocator().dupe(*Folder, p.open.items) catch &.{};
+                    self.mu.unlock();
+                    for (open) |f| self.pruneUndo(f) catch |e| std.log.warn("undo log of {s}/{s}: {t}", .{ p.folder, f.folder, e });
+                }
                 self.keepBudget(ps) catch |e| std.log.warn("disk budget: {t}", .{e});
                 weighed = sys.monoMs();
             }
@@ -1837,8 +1927,10 @@ pub const Workspace = struct {
     }
 
     /// Stay under the budget and leave the disk some room. Clears, in this order and only as far as
-    /// needed: trash, cached contents, copies a commit has, then rebuildable folders of branches
-    /// nobody uses, longest unused first. Edits and commits are never among them.
+    /// needed: cached contents, copies a commit has, rebuildable folders of branches nobody uses,
+    /// longest unused first, and last the oldest trash. Trash holds edits that are nowhere else, so
+    /// it goes only when Smithers FS itself is over its budget, not because others filled the disk.
+    /// Edits in a folder that exists, and commits, are never among them.
     pub fn keepBudget(self: *Workspace, ps: []const *Proj) !void {
         var over = self.excess(self.weighAll(ps).total);
         if (over == 0) return;
@@ -1846,23 +1938,6 @@ pub const Workspace = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const Bin = struct { p: *Proj, e: TrashEntry };
-        var bins: std.ArrayListUnmanaged(Bin) = .empty;
-        for (ps) |p| for (try self.trash(p, a)) |e| try bins.append(a, .{ .p = p, .e = e });
-        std.mem.sort(Bin, bins.items, {}, struct {
-            fn lt(_: void, x: Bin, y: Bin) bool {
-                return x.e.deletedAt < y.e.deletedAt;
-            }
-        }.lt);
-        for (bins.items) |x| {
-            const path = try std.fmt.allocPrintSentinel(a, "trash/{s}", .{x.e.entry}, 0);
-            const n = weigh(x.p.dir, path);
-            x.p.op.lock();
-            defer x.p.op.unlock();
-            try self.discard(x.p, path);
-            over -|= n;
-            if (over == 0) return self.reweigh(ps);
-        }
         over -|= self.cache.shrink(over);
         if (over == 0) return self.reweigh(ps);
 
@@ -1894,7 +1969,63 @@ pub const Workspace = struct {
             self.clearRebuildable(x.f, over) catch |e| if (e != error.Gone) std.log.warn("{s}/{s}: {t}", .{ x.f.p.folder, x.f.folder, e });
             _ = self.dedup.sweep() catch 0;
         }
+        over = self.weighAll(ps).total -| self.budget;
+        if (over == 0) return;
+        const Bin = struct { p: *Proj, e: TrashEntry };
+        var bins: std.ArrayListUnmanaged(Bin) = .empty;
+        for (ps) |p| for (try self.trash(p, a)) |e| try bins.append(a, .{ .p = p, .e = e });
+        std.mem.sort(Bin, bins.items, {}, struct {
+            fn lt(_: void, x: Bin, y: Bin) bool {
+                return x.e.deletedAt < y.e.deletedAt;
+            }
+        }.lt);
+        for (bins.items) |x| {
+            const path = try std.fmt.allocPrintSentinel(a, "trash/{s}", .{x.e.entry}, 0);
+            const n = weigh(x.p.dir, path);
+            x.p.op.lock();
+            defer x.p.op.unlock();
+            try self.discard(x.p, path);
+            over -|= n;
+            if (over == 0) break;
+        }
         self.reweigh(ps);
+    }
+
+    /// Drop what deletions put aside once a later change shows that they were meant. Until then it
+    /// may be the start of an `rm -rf` on the whole folder, which can be taken back.
+    pub fn pruneUndo(self: *Workspace, f: *Folder) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var old: []const u8 = "";
+        const removed = blk: {
+            self.fs.mu.lock();
+            defer self.fs.mu.unlock();
+            const b = f.slot orelse return;
+            const size = (try sys.fstat(b.log)).size;
+            if (size == 0 or size == f.pruned) return;
+            old = try sys.readFile(a, b.dir, "undo.log", 1 << 30);
+            break :blk c.dup(b.removed);
+        };
+        if (removed < 0) return error.Io;
+        defer sys.close(removed);
+        const gone = try undo.prunable(a, old);
+        for (gone.records) |r| if (r.kind == .file) {
+            var nb: [32]u8 = undefined;
+            sys.unlink(removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{r.n}, 0) catch unreachable) catch |e| if (e != error.NotFound) return e;
+        };
+        self.fs.mu.lock();
+        defer self.fs.mu.unlock();
+        const b = f.slot orelse return;
+        const now = try sys.readFile(a, b.dir, "undo.log", 1 << 30);
+        if (!std.mem.startsWith(u8, now, old)) return; // another folder by now
+        if (gone.bytes > 0) {
+            try sys.writeFileAtomic(b.dir, "undo.log", now[gone.bytes..], 0o600, true);
+            const log = try sys.open(b.dir, "undo.log", .{ .ACCMODE = .WRONLY, .APPEND = true }, 0o600);
+            sys.close(b.log);
+            b.log = log;
+        }
+        f.pruned = @intCast(now.len - gone.bytes);
     }
 
     fn reweigh(self: *Workspace, ps: []const *Proj) void {
@@ -2222,9 +2353,19 @@ pub const Workspace = struct {
             const new = try std.fmt.allocPrint(a, "{s}/{s}", .{ k.account, p.folder });
             k.hub.createProject(new, p.main, &no) catch |e| {
                 if (e != error.Refused) return e;
-                // The same project, added on another machine first.
                 if (!no.is("project_exists")) return self.report(p, p.main, "project_refused", no.text(), null, true);
             };
+            // It may have been there: the same project, added on another machine first, or another one
+            // of that name. The Hub answers a second creation like the first.
+            const list_ = try p.repo.run(&.{ "rev-list", "--max-parents=0", "--branches" }, "");
+            defer self.gpa.free(list_);
+            var roots: std.ArrayListUnmanaged([]const u8) = .empty;
+            var lines = std.mem.tokenizeScalar(u8, list_, '\n');
+            while (lines.next()) |x| if (roots.items.len < 1000) try roots.append(a, x);
+            if (!try k.hub.sameHistory(a, new, roots.items, &no)) {
+                const text = try std.fmt.allocPrint(a, "The cloud already has another project named {s}, so this one is not saved. Add it under another name with: sfs add <repository> --name <name>", .{new});
+                return self.report(p, p.main, "project_name_taken", text, null, true);
+            }
             const kept = try self.keep(new);
             self.mu.lock();
             p.hub = kept;

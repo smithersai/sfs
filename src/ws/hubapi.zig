@@ -136,6 +136,7 @@ pub const Hub = struct {
         const h = self.json(Hello, arena.allocator(), "/v1/fs", .{ .open = true }, &no) catch |e| return if (e == error.Offline or e == error.OutOfMemory) e else error.NotSupported;
         if (h.protocol != 1) return error.NotSupported;
         self.limits = h.limits;
+        if (h.limits.partBytes == 0) self.limits.fileBytes = 0; // no way to send one
     }
 
     pub fn projects(self: *Hub, a: std.mem.Allocator, no: *Refusal) Error![]Project {
@@ -190,6 +191,13 @@ pub const Hub = struct {
         var pb: [300]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "/v1/fs/projects/{s}/packs", .{project}) catch return error.Refused;
         self.gpa.free(try self.call(path, .{ .method = "POST", .body = pack, .kind = "application/x-git-packed-objects" }, no));
+    }
+
+    /// Whether the Hub's project holds the same history as the one that starts at `roots`. A project
+    /// with nothing in it does.
+    pub fn sameHistory(self: *Hub, a: std.mem.Allocator, project: []const u8, roots: []const []const u8, no: *Refusal) Error!bool {
+        if ((try self.branches(a, project, 0, no)).branches.len == 0) return true;
+        return (try self.missing(a, project, roots, no)).len < roots.len;
     }
 
     /// Send one file too large for a pack: its zlib stream in pieces, then what they add up to.

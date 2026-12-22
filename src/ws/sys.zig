@@ -125,11 +125,17 @@ pub fn errnoError(e: posix.E) Error {
 /// Tests only: the number of changes to the disk this thread may still make before every further
 /// one fails, which leaves the disk as a crash at that point would.
 pub threadlocal var steps_left: ?u32 = null;
+/// Tests only: how many fail before the disk works again.
+pub threadlocal var failures: u32 = std.math.maxInt(u32);
 
 fn step() Error!void {
     if (!builtin.is_test) return;
     const n = steps_left orelse return;
-    if (n == 0) return error.Io;
+    if (n == 0) {
+        if (failures == 0) return;
+        if (failures != std.math.maxInt(u32)) failures -= 1;
+        return error.Io;
+    }
     steps_left = n - 1;
 }
 

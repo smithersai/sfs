@@ -55,7 +55,7 @@ pub const Dedup = struct {
 
     fn share(self: *Dedup, t: Fs.Settled) !void {
         const st = try sys.fstat(t.fd);
-        if (st.nlink != 1 or st.size == 0) return;
+        if (st.size == 0) return;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         var buf: [128 << 10]u8 = undefined;
         var off: u64 = 0;

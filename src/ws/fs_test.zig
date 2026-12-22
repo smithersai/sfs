@@ -882,6 +882,29 @@ test "identical files share blocks, and nothing else about them changes" {
     try rig.write("one", "different");
     try std.testing.expectEqualSlices(u8, &bytes, try rig.read("two", &buf));
 
+    // A file with two names, as npm makes of a package's program, is shared under both.
+    try rig.write("four", &bytes);
+    const four = try rig.walk("four");
+    try rig.go(Fs.link, .{ rig.fs, four, rig.branch.node, "half" });
+    try rig.rename("half", "five");
+    const was = try sys.stat(rig.branch.upper, "four");
+    const had = try rig.go(Fs.attr, .{ rig.fs, four });
+    while (d.step(later + 50_000)) {}
+    const st4 = try sys.stat(rig.branch.upper, "four");
+    try std.testing.expect(st4.ino != was.ino);
+    try std.testing.expectEqual(st4.ino, (try sys.stat(rig.branch.upper, "five")).ino);
+    try std.testing.expectEqual(had, try rig.go(Fs.attr, .{ rig.fs, four }));
+    try std.testing.expectEqual(had.fileid, (try rig.go(Fs.attr, .{ rig.fs, try rig.walk("five") })).fileid);
+    try rig.write("five", "both");
+    try std.testing.expectEqualStrings("both", (try rig.read("four", &buf))[0..4]);
+    // A name the engine never saw being made: the file stays as it is.
+    try rig.write("six", &bytes);
+    try sys.link(rig.branch.upper, "six", rig.branch.upper, "seven");
+    const six = try sys.stat(rig.branch.upper, "six");
+    while (d.step(later + 60_000)) {}
+    try std.testing.expectEqual(six.ino, (try sys.stat(rig.branch.upper, "six")).ino);
+    for ([_][]const u8{ "four", "five", "six", "seven" }) |p| try rig.go(Fs.unlink, .{ rig.fs, rig.branch.node, p });
+
     // The pool gives up what nobody else holds.
     while (d.step(later + 100_000)) {}
     for ([_][]const u8{ "one", "two", "three" }) |p| try rig.go(Fs.unlink, .{ rig.fs, rig.branch.node, p });

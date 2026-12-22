@@ -37,7 +37,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [FUZZ] `src/ws/tree.zig` A tree owns one block holding its entries, names and index. The decoder owns partial levels until deinit and hands finished trees to the sink, which copies them.
 - [TEST] `src/ws/cache.zig` The cache owns its directory descriptor and in-memory index. Contents cross to the caller as descriptors the caller closes. Restart, corruption and eviction run under the testing allocator.
 - [TEST] `src/ws/fetch.zig` A flight is freed by its completion, or by the background queue when that still names it. Stop joins every thread, then frees what either still names and fails its waiters. Waiters own their own contexts.
-- [FUZZ] `src/ws/fs.zig` Node names live in one arena until teardown. Directory state, listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by dropDir, freeGhost, freeBranch, make or deinit. Every returned descriptor is closed by the caller.
+- [FUZZ] `src/ws/fs.zig` Node names live in one arena until teardown. Directory state, listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by dropDir, freeGhost, freeBranch or deinit. Every returned descriptor is closed by the caller.
 - [FUZZ] `src/ws/fs_test.zig` The model owns every path and contents it holds. Each rig stops its threads and removes its own directory.
 - [FUZZ] `src/ws/undo.zig` Parsed records borrow the log bytes. Undo holds no memory and closes each descriptor in the step that opened it.
 - [ARG] `src/ws/localgit.zig` Idle Git processes are pooled under a lock and waited for at deinit. An unhealthy one is reaped at once. Reply buffers are freed on every exit.
@@ -81,22 +81,22 @@ src/root.zig b1db9b955fc1225d6ae0e309ed74afaccb8f02fa06953870a5164b6037ed4fa7
 src/secret.zig 53ab12eb0a2ad4acd126c3fbb142b4093cbee2326479cdf34b2e4689f40b733b
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
 src/ws/cache.zig ed3b44e77a20134c47653d6c46eb2cbdf6289d01f14baa1e0091bf0cf9b14863
-src/ws/cli.zig 4d195c3eff14b04b9ad46c94aa0212ad8c898acc70702cff877727e25b44e853
-src/ws/daemon.zig ce39b03bd2891e807a5b8f81c360c9f170563d763aa24e8cff2c59799a746792
-src/ws/dedup.zig f4d732ce6b4caa1a97380250f83e9704a0d5d6329c37d60d21846cbbc31bf787
+src/ws/cli.zig c5517806c2c04d30899ce92c6ab37380bf5447f582cc4b72573bbb2cafe15d4b
+src/ws/daemon.zig d158baa6e64f9d28ea2972cf064752b3a40dae11ac4dae92fce67fe4e3b37c64
+src/ws/dedup.zig b75d99c49a03ceefcd7f2ac98e04ac4b7a64bbd613d763357ce14cbcd6c97d4f
 src/ws/fetch.zig 91e7ad75aeec509c62285115027b47813c168a01225a4ea7019e1b82fb080fd3
-src/ws/fs.zig 4b4a9e718c6bf0483600667a0b1735a5495775c68a0c9edb8a903ca3eda8d1ef
-src/ws/fs_test.zig 931dbabe49d2cdaad5f71707b294896725adb8cfc48df7e2c25e396be4ccc38e
+src/ws/fs.zig 79b6415e154351e22032b72e2fbb9ed689eb8d420891915a15af140b56de1c63
+src/ws/fs_test.zig 2c76b7f88a9ce60c0da7403a2ab8ac73e52c7acb41d6d56aa2292ddbb0f19780
 src/ws/git.zig 318e61c9ab6d080cacdb3ad6ff4952e232aee3b0e268eec9df91096ca600682c
-src/ws/hubapi.zig 2e28b570a71714086f81e066a1f89229be68797e0b101932f221a5dfdedff2b0
-src/ws/localgit.zig 35ff30323b37be4d79afa23ecbc5d2aab5d68fc07c573712fa8d358f63e0c36e
+src/ws/hubapi.zig 3b2215c1f996dea809f929082404a3b8d0077da4a8e703157b60f834cd675cdd
+src/ws/localgit.zig ff7bb2494291d3a30e75fefc0cc6b95df3b935faf786b7ea9e28be6360661097
 src/ws/mod.zig d3ef23781bb728d2decfd9239f3eddbc84358d788348b0709ee365f6c49843cc
 src/ws/mount.zig 8d040e6191ee1fbc98ec655d4920b87d1494959ad67c00f9f0ea3a137885e905
 src/ws/nfs.zig e5928cffb5ceeed2ebae7dc63fbf9a331367c9512384ab485db59cb5daf68f1f
-src/ws/scan.zig 9e839fcb2f100f53ff6fb1b4522b67f0cd1762083c8bbf36a5c04968d739793d
-src/ws/sys.zig bb4d010d37b9bfcee89fe8c3e0277ea6d940035a56bd6b05e678a738e4bf24f9
+src/ws/scan.zig 058692a0d6bcd244e6b8589faefedafc642657287f68f8b265e89a81eea17d03
+src/ws/sys.zig 2b42bd184c30e9a94419bd2a7508a839e87cf94d957befcdc9364b25973db13b
 src/ws/tree.zig 50f124645c8d0fe35af3dec9daf27c1ff488550e1bb1268e633e86a913127ec4
-src/ws/undo.zig c5e01904ea6a2170b8cf79d3e9b9aa42a68a5fb6942244c63fa8d8b621835dae
-src/ws/workspace.zig d62f9f40bb23344ac831c3f84c640599afc057f1abc5008f1cff90782ea7b01f
-src/ws/workspace_test.zig 78bfbe29f0ca1ab2c2261e31ce10c8d7847b190f2e6783d7965287d6591683d7
+src/ws/undo.zig 3ff6262d7c373d83b95e41b5de4df770fbc34bc96a6ea12f2ca93aead0695062
+src/ws/workspace.zig ccdc6cbab4d19205cccd956b16f131d41d8df368fb2b812d031af4cf81fdac11
+src/ws/workspace_test.zig c749a01f3849dcff995eaf5fea86fb3e22ec427bdf197359688ec46c7552a944
 ```

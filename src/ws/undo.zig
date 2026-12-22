@@ -115,6 +115,23 @@ pub fn runStart(records: []const Record) usize {
     return start;
 }
 
+pub const Prunable = struct { bytes: usize, records: []Record };
+
+/// The part of the log no undo will ever read: everything before its final deletion run. Later
+/// records cannot bring it back, because whether a run extends over a pause depends only on what
+/// lies before the pause. The records borrow `log`.
+pub fn prunable(gpa: std.mem.Allocator, log: []const u8) error{OutOfMemory}!Prunable {
+    const all = try parseAll(gpa, log);
+    const start = runStart(all);
+    var bytes: usize = 0;
+    var seen: usize = 0;
+    while (seen < start) if (std.mem.indexOfScalarPos(u8, log, bytes, 0)) |end| {
+        if (parse(log[bytes..end]) != null) seen += 1;
+        bytes = end + 1;
+    } else unreachable;
+    return .{ .bytes = bytes, .records = try gpa.realloc(all, start) };
+}
+
 fn control(buf: []u8, prefix: []const u8, path: []const u8) ?[:0]const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     const dir = if (slash) |s| path[0 .. s + 1] else "";

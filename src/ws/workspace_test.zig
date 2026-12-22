@@ -379,6 +379,17 @@ test "the budget clears what can be had again and never an edit" {
     try expectEqual(@as(usize, 0), (try r.ws.trash(p, r.arena.allocator())).len);
     _ = try r.walk("app/old/node_modules/lib");
 
+    // Somebody else filled the disk: edits that are nowhere else stay, whatever that gives back.
+    try r.mkdir("app/bin2");
+    try r.write("app/bin2/a", big);
+    try r.remove("app/bin2");
+    try r.ws.settleTrash(p);
+    r.ws.budget = 1 << 40;
+    r.ws.o.keep_free = 1 << 60;
+    try r.ws.keepBudget(&all);
+    try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
+    r.ws.o.keep_free = 0;
+
     // Far over it, but the branch is in use.
     r.ws.budget = 1;
     try r.ws.keepBudget(&all);
@@ -402,7 +413,8 @@ fn names(r: *Rig, folder: []const u8, token: []const u8, path: []const u8) !bool
     try expect(try r.ws.changes(try std.fmt.bufPrint(&pb, "{s}/s/app/{s}", .{ r.path, folder }), token, &out));
     var it = std.mem.splitScalar(u8, out.items, 0);
     _ = it.next();
-    while (it.next()) |x| if (std.mem.eql(u8, x, path)) return true;
+    // `/` is everything.
+    while (it.next()) |x| if (std.mem.eql(u8, x, path) or std.mem.eql(u8, x, "/")) return true;
     return false;
 }
 fn tokenNow(r: *Rig, folder: []const u8, buf: []u8) ![]const u8 {
@@ -446,53 +458,140 @@ test "the change query never leaves a changed path out" {
     try r.ws.restore(p, "fix", &f);
     try expect(try names(&r, "fix", t4, "late"));
     try expect(try names(&r, "fix", t0, "a"));
+
+    // A new daemon cannot know which names Git saw that are gone without a trace.
+    const t5 = try tokenNow(&r, "fix", &b2);
+    try r.restart();
+    try expect(try names(&r, "fix", t5, "/"));
+    try expect(!try names(&r, "fix", "sfs:0:0", "/"));
 }
 
-test "a copy somebody wrote to is not dropped, whatever its time says" {
-    var r = try Rig.start("ctime");
+test "a folder with a tool's name is work like any other when the project keeps it" {
+    var r = try Rig.start("target");
     defer r.stop();
+    try r.sh("cd work; mkdir -p src/target; echo x86 > src/target/x86; git add -A; git commit -qm target; git push -q");
     const p = try r.add();
     try r.mkdir("app/fix");
-    try r.write("app/fix/a", "one\n");
-    const f = p.open.items[0];
-    const scan = @import("scan.zig");
-    var seen = try scan.run(gpa, r.ws.fs, &f.slot, p.known("fix").head.?.tree, "");
-    defer seen.deinit();
-    try expectEqual(@as(usize, 1), seen.copies.items.len);
-    const s = seen.copies.items[0];
-    const n = try r.walk("app/fix/a");
-    try r.write("app/fix/a", "two\n");
-    try r.go(Fs.setattr, .{ r.ws.fs, n, Fs.Set{ .mtime_ns = sys.specToNs(s.st.mtimespec) } });
-    r.ws.fs.mu.lock();
-    const timed = r.ws.fs.setTime(f.slot.?, "a", sys.specToNs(s.st.mtimespec));
-    r.ws.fs.mu.unlock();
-    try timed;
-    try expect(!try r.go(Fs.dropCopy, .{ r.ws.fs, f.slot.?, s }));
-    try r.expectFile("app/fix/a", "two\n");
-}
-
-test "a removed folder keeps ignored files no tool can make again" {
-    var r = try Rig.start("ignored");
-    defer r.stop();
-    const p = try r.add();
-    try r.mkdir("app/fix");
-    try r.write("app/fix/.gitignore", ".env\n__pycache__\nnode_modules\n");
-    try r.commit("fix", ".gitignore", ".env\n__pycache__\nnode_modules\n");
+    var b1: [64]u8 = undefined;
+    _ = try r.go(Fs.list, .{ r.ws.fs, try r.walk("app/fix/src/target") });
+    var t = try tokenNow(&r, "fix", &b1);
+    try r.write("app/fix/src/target/arm", "new\n");
+    try expect(try names(&r, "fix", t, "src/target/arm"));
+    // One nobody tracks and no build file explains.
+    try r.mkdir("app/fix/target");
+    try r.write("app/fix/target/plan", "mine\n");
+    // A real one is noted by folder: the whole, and each folder in it that changed.
     try r.mkdir("app/fix/node_modules");
-    try r.write("app/fix/node_modules/x", "x");
-    try r.mkdir("app/fix/__pycache__");
-    try r.write("app/fix/__pycache__/x", "x");
-    try r.remove("app/fix");
-    try r.ws.settleTrash(p);
-    try expectEqual(@as(usize, 0), (try r.ws.trash(p, r.arena.allocator())).len);
+    try r.mkdir("app/fix/node_modules/dep");
+    t = try tokenNow(&r, "fix", &b1);
+    try r.write("app/fix/node_modules/dep/x", "x");
+    try expect(try names(&r, "fix", t, "node_modules/"));
+    try expect(try names(&r, "fix", t, "node_modules/dep/.sfs-n"));
+    try expect(!try names(&r, "fix", t, "node_modules/dep/x"));
 
-    _ = try r.walk("app/fix/a");
-    try r.write("app/fix/.env", "KEY=1\n");
-    try expectEqual(@as(usize, 0), (try r.branchStatus("fix")).edits);
+    try expectEqual(@as(usize, 2), (try r.branchStatus("fix")).edits);
     try r.remove("app/fix");
     try r.ws.settleTrash(p);
     try expectEqual(@as(usize, 1), (try r.ws.trash(p, r.arena.allocator())).len);
     var f = ws_mod.Fault{};
     try r.ws.restore(p, "fix", &f);
-    try r.expectFile("app/fix/.env", "KEY=1\n");
+    try r.expectFile("app/fix/src/target/arm", "new\n");
+    try r.expectFile("app/fix/src/target/x86", "x86\n");
+    try r.expectFile("app/fix/target/plan", "mine\n");
+}
+
+test "what deletions put aside goes once they are known to be meant, and an rm -rf is still undone" {
+    var r = try Rig.start("prune");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/fix");
+    const f = p.open.items[0];
+    const kept = struct {
+        fn n(b: *fs_mod.Branch) !usize {
+            var it = try sys.DirIter.init(b.removed, ".");
+            defer it.deinit();
+            var k: usize = 0;
+            while (it.next()) |_| k += 1;
+            return k;
+        }
+    }.n;
+    for (0..3) |_| {
+        try r.write("app/fix/out", "built\n");
+        try r.remove("app/fix/out");
+    }
+    try expectEqual(@as(usize, 3), try kept(f.slot.?));
+    // The last deletion may be the start of an rm -rf.
+    try r.ws.pruneUndo(f);
+    try expectEqual(@as(usize, 1), try kept(f.slot.?));
+    try r.ws.pruneUndo(f);
+    try expectEqual(@as(usize, 1), try kept(f.slot.?));
+    try r.write("app/fix/note", "mine\n");
+    try r.ws.pruneUndo(f);
+    try expectEqual(@as(usize, 0), try kept(f.slot.?));
+    try expectEqual(@as(i64, 0), (try sys.fstat(f.slot.?.log)).size);
+
+    try r.remove("app/fix/a");
+    try r.ws.pruneUndo(f);
+    try r.write("app/fix/more", "too\n");
+    try r.restart();
+    const q = r.ws.find("app").?;
+    try r.remove("app/fix/note");
+    try r.ws.pruneUndo(q.open.items[0]);
+    try r.remove("app/fix");
+    try r.ws.settleTrash(q);
+    var fault = ws_mod.Fault{};
+    try r.ws.restore(q, "fix", &fault);
+    try r.expectFile("app/fix/note", "mine\n");
+    try r.expectFile("app/fix/more", "too\n");
+    try std.testing.expectError(error.NotFound, r.walk("app/fix/a"));
+}
+
+test "moving main can fail or stop at any step and is finished later" {
+    defer sys.steps_left = null;
+    defer sys.failures = std.math.maxInt(u32);
+    var r = try Rig.start("mend");
+    defer r.stop();
+    _ = try r.add();
+    var stopped: usize = 0;
+    var mended: usize = 0;
+    var i: u32 = 0;
+    while (i < 50) : (i += 1) {
+        const p = r.ws.find("app").?;
+        try r.expectFile("app/main/package.json", "{}\n");
+        try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/main")).branch.? });
+        const text = try std.fmt.allocPrint(gpa, "cd work; echo {d} > a; git commit -qam {d}; git push -q", .{ i, i });
+        defer gpa.free(text);
+        try r.sh(text);
+        r.ws.refresh(p);
+        // Even: one change to the disk fails. Odd: every one from there on, as in a crash.
+        const crash = i % 2 == 1;
+        sys.failures = if (crash) std.math.maxInt(u32) else 1;
+        sys.steps_left = i / 2;
+        const failed = if (r.ws.advanceMain(p)) |_| false else |_| true;
+        sys.steps_left = null;
+        if (failed) stopped += 1;
+        if (crash) try r.restart() else {
+            const f = for (p.open.items) |f| {
+                if (std.mem.eql(u8, f.name, "main")) break f;
+            } else unreachable;
+            if (f.broken) mended += 1;
+            // A git command may come before the next try, and asks for an index.
+            if (i % 4 == 0) try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/main")).branch.? });
+        }
+        const q = r.ws.find("app").?;
+        try r.expectFile("app/main/package.json", "{}\n");
+        try r.ws.advanceMain(q);
+        try r.ws.advanceMain(q);
+        errdefer std.debug.print("round {d}, failed {}\n", .{ i, failed });
+        const want = try std.fmt.allocPrint(gpa, "{d}\n", .{i});
+        defer gpa.free(want);
+        try r.expectFile("app/main/a", want);
+        try r.go(Workspace.testGitWanted, .{ r.ws, r.ws.fs, (try r.walk("app/main")).branch.? });
+        const out = try r.out("cd home/projects/app/git/worktrees/main-*; git -C . diff-index --cached --name-only HEAD; ls index.lock 2>/dev/null || true; git log -1 --format=%s");
+        defer gpa.free(out);
+        try expectEqualStrings(want, out);
+        try expectEqual(@as(usize, 0), (try r.branchStatus("main")).edits);
+    }
+    if (stopped < 10 or mended < 3) std.debug.print("stopped {d} mended {d}\n", .{ stopped, mended });
+    try expect(stopped >= 10 and mended >= 3);
 }

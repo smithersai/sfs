@@ -160,8 +160,10 @@ const Daemon = struct {
             var out: std.ArrayListUnmanaged(u8) = .empty;
             defer out.deinit(self.gpa);
             // No answer makes Git look at every file itself, which is slow and right.
-            if (try self.ws.changes(q.target, q.token, &out)) try sys.writeAll(fd, out.items);
-            return;
+            if (!try self.ws.changes(q.target, q.token, &out)) return;
+            // With its length, so that half an answer is not taken for one.
+            try sys.writeAll(fd, try std.fmt.allocPrint(a, "{d}\n", .{out.items.len}));
+            return sys.writeAll(fd, out.items);
         }
         var fault = workspace.Fault{};
         const text = self.act(a, q, &fault) catch |e| blk: {
@@ -289,6 +291,10 @@ pub fn serve(gpa: std.mem.Allocator, paths: Paths, out: sys.Fd) !void {
 }
 
 fn run(gpa: std.mem.Allocator, paths: Paths, out: sys.Fd, fault: *workspace.Fault) !void {
+    // The caller's folder may be deleted, or lie in our own mount, and Git fails without one.
+    if (c.chdir("/") != 0) return error.Io;
+    // Programs apply their own mask before they ask for a mode; ours would be a second one.
+    _ = c.umask(0);
     sys.mkdirp(c.AT.FDCWD, paths.home, 0o700) catch |e| if (e != error.Exists) return e;
     const home = try sys.openDir(c.AT.FDCWD, paths.home);
     const lock = try sys.open(home, "lock", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);

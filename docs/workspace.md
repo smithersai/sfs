@@ -37,7 +37,7 @@ A branch folder is a Git linked worktree of one bare repository in `SFS_HOME/pro
 | `mkdir ~/s/app/x` | New branch from the newest known `main`. `File exists` if the branch exists here or in the cloud |
 | `cd ~/s/app/x` | Opens an existing branch: here, in the cloud, in the original checkout, or on `origin` |
 | `ls ~/s/app` | Branches here and in the cloud. Opens nothing |
-| `rm -rf ~/s/app/x` | Frees the space. Commits stay. Uncommitted and staged edits go to the trash for up to 7 days; the disk budget clears it first |
+| `rm -rf ~/s/app/x` | Frees the space. Commits stay. Uncommitted and staged edits go to the trash for 7 days, and so do commits no branch holds. The disk budget clears it last |
 | `git branch y` | Folder `y` appears |
 | `git switch y` inside `x` | Allowed. `sfs` reports `branch_switched` with the command that goes back |
 
@@ -48,6 +48,10 @@ A branch folder is a Git linked worktree of one bare repository in `SFS_HOME/pro
 ### Removing a folder
 
 `rm -rf` deletes every file before it removes the folder, and a deletion does not say why it happens. Each deletion is therefore recorded first and the bytes move aside. The final `rmdir` marks the folder as removed: its state is renamed into the trash, the last run of deletions is undone there, and what differs from the commit is kept, with files Git ignores that no known tool makes, such as `.env`. A file deleted by hand less than 10 seconds before `rm -rf` comes back with the rest. If `rm -rf` is interrupted, the folder still exists and shows what is left.
+
+What single deletions put aside is dropped within a minute once a later change shows that they were meant.
+
+Files in the folders of tools, such as `node_modules`, are deleted for good. A folder counts as a tool's only when the base commit has nothing at that path. `target` counts only beside a committed `Cargo.toml`, `pom.xml` or `build.sbt`.
 
 ### `main/`
 
@@ -63,6 +67,7 @@ After `sfs login`, every move of a branch is saved: commit, merge, pull, amend, 
 | Exactly what this machine saved or opened last | Replaced, as after an amend. The same rule as `git push --force-with-lease` |
 | Anything else | Refused. Your commit stays, the cloud's arrives as `smithers/<branch>`, and `sfs` prints the merge command |
 | Lacks a file over the Hub's limit | Refused before anything is sent |
+| Belongs to another project of the same name | Refused as `project_name_taken`. Two projects are the same when they share a first commit |
 
 Uploads ask the Hub what it lacks first, so an interrupted one continues. The token is in `SFS_HOME/token` (`0600`). Git receives it through its environment.
 
@@ -70,9 +75,9 @@ Uploads ask the Hub what it lacks first, so an interrupted one continues. The to
 
 Three things keep the size down:
 
-1. **Same contents, same blocks.** Two seconds after its last write, a file is compared by SHA-256 with every other and becomes an APFS clone of it. This includes `node_modules`.
+1. **Same contents, same blocks.** Two seconds after its last write, a file is compared by SHA-256 with every other and becomes an APFS clone of it. This includes `node_modules`, and files with several names made by `link`.
 2. **Committed files go.** When a folder has been quiet for 30 seconds, local files equal to its commit are dropped and the commit supplies them. Size, time and contents stay the same.
-3. **The budget.** Every minute, if the state is over the budget or the volume has less than 10 GiB free, `sfs` clears in this order until it is not: trash, cached contents, committed copies, then rebuildable folders of branches unused for 15 minutes, longest unused first.
+3. **The budget.** Every minute, if the state is over the budget or the volume has less than 10 GiB free, `sfs` clears in this order until it is not: cached contents, committed copies, then rebuildable folders of branches unused for 15 minutes, longest unused first. The trash follows, oldest first, only while the state itself is over the budget. Edits are not deleted because something else filled the disk.
 
 A branch is in use while a program has a file open in it, runs from it or works in it. Rebuildable folders are exactly these, and only when Git ignores them and tracks nothing in them:
 
@@ -87,7 +92,7 @@ A branch is in use while a program has a file open in it, runs from it or works 
 
 ## How Git stays fast
 
-The index is written by the daemon when a program first reads `.git`, with the sizes and times the folder reports, so the first `git status` reads no file. Later ones ask the daemon what changed, through `core.fsmonitor`. The daemon's answer may name a path that did not change. It never leaves one out: after a restart it names every local entry.
+The index is written by the daemon when a program first reads `.git`, with the sizes and times the folder reports, so the first `git status` reads no file. Later ones ask the daemon what changed, through `core.fsmonitor`. The daemon's answer may name a path that did not change. It never leaves one out. After a restart it cannot know what Git saw before, so the first `git status` in each folder looks at every file.
 
 The kernel remembers names and attributes for 5 to 60 seconds. When the daemon changes a folder itself, a child process touches the changed paths so that the kernel asks again.
 
