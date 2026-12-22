@@ -242,10 +242,11 @@ export function spawnSfsd(opts: {
       "--ctl-port",
       "0"
     ]
-    if (opts.token !== undefined) args.push("--token", opts.token)
     if (opts.overlayDir !== undefined) args.push("--overlay-dir", opts.overlayDir)
     if (opts.cacheMaxBytes !== undefined) args.push("--cache-max-bytes", String(opts.cacheMaxBytes))
-    const proc = nodeChild.spawn(SFSD_BIN, args)
+    const proc = nodeChild.spawn(SFSD_BIN, args, {
+      env: opts.token === undefined ? process.env : { ...process.env, SFS_TOKEN: opts.token }
+    })
     let stdout = ""
     let stderr = ""
     let settled = false

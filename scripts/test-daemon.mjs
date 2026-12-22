@@ -2,13 +2,14 @@
 // Nothing here mounts a file system.
 // usage: zig build && node scripts/test-daemon.mjs [zig-out/bin/sfs]
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import net from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { promisify } from "node:util"
 
 const binary = resolve(process.argv[2] ?? "zig-out/bin/sfs")
 const dir = mkdtempSync(join(tmpdir(), "sfs-daemon-"))
@@ -207,6 +208,43 @@ test("LINK is refused with a reply the client can decode", async () => {
   assert.deepEqual([reply.readUInt32BE(4), reply.readUInt32BE(8)], [1, 1], "attributes of a regular file")
   assert.equal(reply.readUInt32BE(92), 0, "no attributes from before")
   assert.deepEqual([reply.readUInt32BE(96), reply.readUInt32BE(100)], [1, 2], "attributes of a directory")
+})
+
+test("tokens come from the environment or a private file, and stay out of ps", async () => {
+  const hub = await startHub()
+  const secrets = { hub: "hub-secret-5b1f", ctl: "ctl-secret-90ac" }
+  const file = (name, text, mode = 0o600) => { const path = join(dir, name); writeFileSync(path, text, { mode }); return path }
+  const files = { hub: file("hub-token", `${secrets.hub}\n`), ctl: file("ctl-token", `${secrets.ctl}\n`) }
+  const cli = (args, env = {}) => promisify(execFile)(binary, args, { env, timeout: 5000, killSignal: "SIGKILL" })
+  for (const { args = [], env = {} } of [
+    { env: { SFS_TOKEN: secrets.hub, SFS_CTL_TOKEN: secrets.ctl } },
+    { args: ["--token-file", files.hub, "--ctl-token-file", files.ctl], env: { SFS_TOKEN: "stale", SFS_CTL_TOKEN: "stale" } }
+  ]) {
+    const daemon = await startDaemon(["--hub", hub.url, ...args], { env })
+    assert(daemon.ready, daemon.stderr)
+    assert.equal(hub.requests.at(-1).headers.authorization, `Bearer ${secrets.hub}`)
+    const shown = execFileSync("ps", ["-ww", "-o", "args=", "-p", String(daemon.child.pid)], { encoding: "utf8" })
+    assert(shown.includes("--hub") && !shown.includes("secret"), shown)
+    const ctl = ["stats", "--ctl", `http://127.0.0.1:${daemon.ready.ctlPort}`]
+    await assert.rejects(cli(ctl), (error) => error.stdout.includes("unauthorized"))
+    await cli(ctl, { SFS_CTL_TOKEN: secrets.ctl })
+    await cli([...ctl, "--ctl-token-file", files.ctl], { SFS_CTL_TOKEN: "stale" })
+  }
+  const daemon = ["daemon", "--hub", hub.url, "--cache", join(dir, "refused")]
+  for (const [args, env, message] of [
+    [[...daemon, "--token", secrets.hub], {}, /--token is refused.*SFS_TOKEN.*--token-file/],
+    [[...daemon, `--token=${secrets.hub}`], {}, /--token is refused/],
+    [[...daemon, "--ctl-token", secrets.ctl], {}, /--ctl-token is refused.*SFS_CTL_TOKEN.*--ctl-token-file/],
+    [["stats", "--ctl-token", secrets.ctl], {}, /--ctl-token is refused/],
+    [[...daemon, "--token-file", file("open", secrets.hub, 0o644)], {}, /chmod 600/],
+    [[...daemon, "--token-file", join(dir, "missing")], { SFS_TOKEN: secrets.hub }, /not a file this user can read/],
+    [[...daemon, "--token-file"], {}, /take a path/],
+    [[...daemon, `--token-file=${files.hub}`], {}, /take a path/],
+    [daemon, { SFS_TOKEN: "" }, /SFS_TOKEN: holds no secret/],
+    [["stats"], { SFS_CTL_TOKEN: "" }, /SFS_CTL_TOKEN: holds no secret/]
+  ]) {
+    await assert.rejects(cli(args, env), (error) => error.code === 2 && message.test(error.stderr) && !error.stderr.includes("secret-"), String(message))
+  }
 })
 
 let failed = 0

@@ -2,7 +2,7 @@
 //!
 //! Modes:
 //!   sfs [add|restore|login|logout|stop]   the `~/s` workspace on macOS; see src/ws/cli.zig
-//!   sfs daemon --hub <url> --actor <user> [--token <bearer>] --sandbox <id>
+//!   sfs daemon --hub <url> --actor <user> [--token-file <path>] [--ctl-token-file <path>] --sandbox <id>
 //!              --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>]
 //!              [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 //!   sfs status --ctl <url> <org/repo>
@@ -11,6 +11,9 @@
 //!   sfs prefetch --ctl <url> <org/repo> [dir]
 //!   sfs stats --ctl <url>
 //!   sfs fsmonitor --ctl <url> <org/repo> <version> <token>
+//!
+//! The Hub's bearer token comes from SFS_TOKEN or --token-file. The control plane's token, for the
+//! daemon and for the commands above, comes from SFS_CTL_TOKEN or --ctl-token-file.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -279,6 +282,37 @@ fn joinAllNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
     }
 }
 
+/// Stops on a token option that the caller could not use. A warning would come after `ps` had already
+/// shown the secret, and ignoring the option would start a daemon without its token.
+fn refuseTokenOption(arg: []const u8) void {
+    const name = arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
+    const advice: []const u8 = if (std.mem.eql(u8, name, "--token"))
+        "--token is refused, because `ps` shows arguments to every user. Set SFS_TOKEN, or pass --token-file <path>.\n"
+    else if (std.mem.eql(u8, name, "--ctl-token"))
+        "--ctl-token is refused, because `ps` shows arguments to every user. Set SFS_CTL_TOKEN, or pass --ctl-token-file <path>.\n"
+    else if (std.mem.eql(u8, name, "--token-file") or std.mem.eql(u8, name, "--ctl-token-file"))
+        "--token-file and --ctl-token-file take a path as the next argument.\n"
+    else
+        return;
+    writeStderr(advice);
+    std.process.exit(2);
+}
+
+/// Reads a secret, or explains and stops. Release the result with `sfs.secret.discard`.
+fn readSecret(init: std.process.Init, file: ?[]const u8, comptime env: []const u8) ?[]u8 {
+    return sfs.secret.load(init.gpa, init.io, file, init.environ_map.get(env)) catch |err| {
+        writeStderr(if (file) |path| path else env);
+        writeStderr(switch (err) {
+            error.SecretEmpty => ": holds no secret\n",
+            error.SecretMalformed => ": must hold one line without spaces\n",
+            error.SecretFileUnreadable => ": not a file this user can read\n",
+            error.SecretFileNotPrivate => ": other users have access to this file; run chmod 600 on it\n",
+            error.OutOfMemory => ": out of memory\n",
+        });
+        std.process.exit(2);
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const argv = try parseArgSlices(allocator, init.minimal.args);
@@ -365,8 +399,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "daemon")) {
         var hub_url: []const u8 = "http://127.0.0.1:7780";
         var actor: []const u8 = "will";
-        var bearer_token: ?[]const u8 = null;
-        var ctl_token: ?[]const u8 = null;
+        var token_file: ?[]const u8 = null;
+        var ctl_token_file: ?[]const u8 = null;
         var sandbox_id: []const u8 = "sbx_default";
         var local_only: bool = false;
         var initial_snapshot_dir: ?[]const u8 = null;
@@ -389,12 +423,12 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, argv[i], "--actor") and i + 1 < argv.len) {
                 i += 1;
                 actor = argv[i];
-            } else if (std.mem.eql(u8, argv[i], "--token") and i + 1 < argv.len) {
+            } else if (std.mem.eql(u8, argv[i], "--token-file") and i + 1 < argv.len) {
                 i += 1;
-                bearer_token = argv[i];
-            } else if (std.mem.eql(u8, argv[i], "--ctl-token") and i + 1 < argv.len) {
+                token_file = argv[i];
+            } else if (std.mem.eql(u8, argv[i], "--ctl-token-file") and i + 1 < argv.len) {
                 i += 1;
-                ctl_token = argv[i];
+                ctl_token_file = argv[i];
             } else if (std.mem.eql(u8, argv[i], "--sandbox") and i + 1 < argv.len) {
                 i += 1;
                 sandbox_id = argv[i];
@@ -427,8 +461,12 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, argv[i], "--snapshot-id") and i + 1 < argv.len) {
                 i += 1;
                 initial_snapshot_id = argv[i];
-            }
+            } else refuseTokenOption(argv[i]);
         }
+        const bearer_token = readSecret(init, token_file, "SFS_TOKEN");
+        defer if (bearer_token) |t| sfs.secret.discard(allocator, t);
+        const ctl_token = readSecret(init, ctl_token_file, "SFS_CTL_TOKEN");
+        defer if (ctl_token) |t| sfs.secret.discard(allocator, t);
 
         // ALWAYS enable owner-only durable overlay spill + WAL2 directory by default so fsync/COMMIT never lose data!
         const default_overlay_dir = try std.fmt.allocPrint(allocator, "/tmp/sfs-overlay-{d}", .{c.getuid()});
@@ -665,7 +703,7 @@ pub fn main(init: std.process.Init) !void {
 
     // CLI control commands talking to running `sfsd`
     var ctl_url: []const u8 = "http://127.0.0.1:7781";
-    var cli_ctl_token: ?[]const u8 = null;
+    var ctl_token_file: ?[]const u8 = null;
     var positional: std.ArrayListUnmanaged([]const u8) = .empty;
     defer positional.deinit(allocator);
     var message: []const u8 = "commit from sfs";
@@ -676,9 +714,9 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, argv[i], "--ctl") and i + 1 < argv.len) {
             i += 1;
             ctl_url = argv[i];
-        } else if (std.mem.eql(u8, argv[i], "--ctl-token") and i + 1 < argv.len) {
+        } else if (std.mem.eql(u8, argv[i], "--ctl-token-file") and i + 1 < argv.len) {
             i += 1;
-            cli_ctl_token = argv[i];
+            ctl_token_file = argv[i];
         } else if (std.mem.eql(u8, argv[i], "--expected-git-tree-oid")) {
             if (!std.mem.eql(u8, cmd, "commit") or i + 1 >= argv.len or !sfs.ctl.validGitTreeOid(argv[i + 1])) {
                 writeStderr("expected Git tree must be a lowercase 40-hex OID on commit\n");
@@ -690,6 +728,7 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             message = argv[i];
         } else {
+            refuseTokenOption(argv[i]);
             try positional.append(allocator, argv[i]);
         }
     }
@@ -698,6 +737,9 @@ pub fn main(init: std.process.Init) !void {
         writeStdout("verified-git-tree-v1\n");
         return;
     }
+
+    const cli_ctl_token = readSecret(init, ctl_token_file, "SFS_CTL_TOKEN");
+    defer if (cli_ctl_token) |t| sfs.secret.discard(allocator, t);
 
     if (std.mem.eql(u8, cmd, "stats")) {
         const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", "/ctl/stats", "cli", cli_ctl_token, null, "");

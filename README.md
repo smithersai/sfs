@@ -108,18 +108,30 @@ See [`docs/workspace.md`](docs/workspace.md).
 ## Daemon CLI usage
 
 ```bash
-sfs daemon --hub <url> --actor <user> [--token <bearer>] [--ctl-token <secret>] \
+sfs daemon --hub <url> --actor <user> [--token-file <path>] [--ctl-token-file <path>] \
            --sandbox <id> --cache <dir> [--cache-max-bytes <n>] [--overlay-dir <dir>] \
            [--mode nfs|fuse] [--mount <dir>] [--nfs-port <p>] [--ctl-port <p>]
 
-sfs status              --ctl <url> [--ctl-token <secret>] <org/repo>
-sfs commit              --ctl <url> [--ctl-token <secret>] <org/repo> -m <message> [--expected-git-tree-oid <40-hex>]
+sfs status              --ctl <url> [--ctl-token-file <path>] <org/repo>
+sfs commit              --ctl <url> [--ctl-token-file <path>] <org/repo> -m <message> [--expected-git-tree-oid <40-hex>]
 sfs commit-capabilities
-sfs flush               --ctl <url> [--ctl-token <secret>]
-sfs prefetch            --ctl <url> [--ctl-token <secret>] <org/repo> [dir]
-sfs stats               --ctl <url> [--ctl-token <secret>]
-sfs fsmonitor           --ctl <url> [--ctl-token <secret>] <org/repo> <version> <token>
+sfs flush               --ctl <url> [--ctl-token-file <path>]
+sfs prefetch            --ctl <url> [--ctl-token-file <path>] <org/repo> [dir]
+sfs stats               --ctl <url> [--ctl-token-file <path>]
+sfs fsmonitor           --ctl <url> [--ctl-token-file <path>] <org/repo> <version> <token>
 ```
+
+### Tokens
+
+| Secret | Environment variable | File |
+| --- | --- | --- |
+| Bearer token for the Hub | `SFS_TOKEN` | `--token-file <path>` |
+| Token of the control plane, for the daemon and its commands | `SFS_CTL_TOKEN` | `--ctl-token-file <path>` |
+
+A file must be a regular file with no access for group or others (`chmod 600`). It wins over the
+variable. An empty variable or file is an error, so a missing secret cannot start a daemon without
+one. `--token` and `--ctl-token` are refused with exit status 2: `ps` shows arguments to every user
+of the machine, and a warning would come after the secret was already visible.
 
 ### NFS export path
 
@@ -207,7 +219,7 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Experimental private CI views
 
-Run `sfs doctor --json` to check platform prerequisites. A successful probe still requires a real mount and read test. Use a short-lived daemon per trusted session with its own cache directory and a fresh, nonempty `--ctl-token`. Keep controller access separate from the commands under test. These views isolate file changes. Untrusted processes also require a process sandbox.
+Run `sfs doctor --json` to check platform prerequisites. A successful probe still requires a real mount and read test. Use a short-lived daemon per trusted session with its own cache directory and a fresh control token (`SFS_CTL_TOKEN` or `--ctl-token-file`). Keep controller access separate from the commands under test. These views isolate file changes. Untrusted processes also require a process sandbox.
 
 1. With `daemon --local`, send an authenticated `POST /ctl/snapshots/local` with an absolute `sourceDir` pointing at a stable, staged directory. Capture eagerly reads regular files and pins their contents in the cache. A retry with the same snapshot ID must describe the same tree. HTTP 413 means the base could not be pinned. Size the cache for the session or use an isolated native checkout.
 2. Send `POST /ctl/views` with a fresh `viewId` and the returned `snapshotId`. Alternatively fork a `parentViewId`, or use a mounted `repoId` on a Hub daemon. Use only one source. Linux exposes `/.views/<viewId>` under the FUSE mount. macOS can mount `<nfsExport>/.views/<viewId>`, with `nfsExport` from the ready line, where permitted.

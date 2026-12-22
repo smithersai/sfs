@@ -220,8 +220,6 @@ function spawnFuseSfsd(opts) {
       opts.hubUrl,
       "--actor",
       opts.actor,
-      "--token",
-      opts.token,
       "--sandbox",
       opts.sandboxId,
       "--cache",
@@ -230,7 +228,7 @@ function spawnFuseSfsd(opts) {
       opts.overlayDir,
       "--ctl-port",
       "0"
-    ])
+    ], { env: { ...process.env, SFS_TOKEN: opts.token } })
     let out = ""
     let err = ""
     let done = false
