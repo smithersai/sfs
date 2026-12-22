@@ -297,6 +297,18 @@ if (hubServer) {
     await until("the rewrite is saved", () => saved(one, "long"))
     assert.deepEqual(one.sfs().data.issues, [])
   })
+  test("a file over the Hub's limit: the commit stays, the branch is named, the rest goes on", async () => {
+    const { fileBytes } = (await (await fetch(`${hub.url}/v1/fs`)).json()).limits
+    one.sh(`mkdir app/large; cd app/large; mkfile -n ${fileBytes + 1} huge; git add huge; git commit -qm huge`)
+    const i = await until("the issue", () => issue(one, "file_too_large"), 40_000)
+    assert.equal(i.branch, "app/large")
+    assert.equal(i.needsPerson, true)
+    assert.match(i.message, /^huge is \d+ MB/)
+    one.sh("cd app/fix; git commit -q --allow-empty -m after")
+    await until("another branch is saved", () => saved(one, "fix"))
+    one.sh("cd app/large; git rm -q --cached huge; rm huge; echo s > small; git add small; git commit -q --amend -m small")
+    await until("it is saved without the file", () => saved(one, "large") && !issue(one, "file_too_large"))
+  })
   test("removing a saved branch here keeps it in the cloud", async () => {
     one.sh("rm -rf app/long")
     assert.equal(one.sh("ls app | grep -c long || true"), "0")
