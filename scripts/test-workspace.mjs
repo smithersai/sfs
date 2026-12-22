@@ -309,6 +309,19 @@ if (hubServer) {
     one.sh("cd app/large; git rm -q --cached huge; rm huge; echo s > small; git add small; git commit -q --amend -m small")
     await until("it is saved without the file", () => saved(one, "large") && !issue(one, "file_too_large"))
   })
+  test("work built on something the cloud purged is sent again", async () => {
+    one.sh("mkdir app/gone; cd app/gone; echo g > g; git add g; git commit -qm gone")
+    await until("it is saved", () => saved(one, "gone"))
+    const api = async (method, at) => {
+      const r = await fetch(`${hub.url}/v1/fs/projects/ada/app/${at}`, { method, headers: { authorization: `Bearer ${token("ada")}` } })
+      assert.equal(r.ok, true, `${method} ${at}: ${r.status}`)
+      return r.json()
+    }
+    await api("DELETE", `branches/gone?expectedHead=${one.sh("git -C app/gone rev-parse HEAD")}`)
+    for (const e of (await api("GET", "trash")).entries) await api("DELETE", `trash/${e.id}`)
+    one.sh("mkdir app/after; cd app/after; git reset -q --hard refs/heads/gone; echo a > a; git add a; git commit -qm after")
+    await until("it is saved", () => saved(one, "after"), 40_000)
+  })
   test("removing a saved branch here keeps it in the cloud", async () => {
     one.sh("rm -rf app/long")
     assert.equal(one.sh("ls app | grep -c long || true"), "0")

@@ -206,6 +206,7 @@ pub const Workspace = struct {
     home: sys.Fd,
     arena: std.heap.ArenaAllocator,
     arena_mu: sys.Mutex = .{},
+    kept: std.StringHashMapUnmanaged(void) = .empty,
     cache: cache_mod.BlobCache,
     fetcher: fetch.Fetcher,
     fs: *Fs,
@@ -340,16 +341,20 @@ pub const Workspace = struct {
         return !self.stopping.load(.acquire);
     }
 
-    /// Text that lives as long as the daemon.
+    /// Text that lives as long as the daemon, stored once however often it is kept.
     fn keep(self: *Workspace, s: []const u8) error{OutOfMemory}![]const u8 {
         self.arena_mu.lock();
         defer self.arena_mu.unlock();
-        return self.arena.allocator().dupe(u8, s);
+        const a = self.arena.allocator();
+        if (self.kept.getKey(s)) |k| return k;
+        const own = try a.dupe(u8, s);
+        try self.kept.put(a, own, {});
+        return own;
     }
     fn keepf(self: *Workspace, comptime f: []const u8, args: anytype) error{OutOfMemory}![]const u8 {
-        self.arena_mu.lock();
-        defer self.arena_mu.unlock();
-        return std.fmt.allocPrint(self.arena.allocator(), f, args);
+        const s = try std.fmt.allocPrint(self.gpa, f, args);
+        defer self.gpa.free(s);
+        return self.keep(s);
     }
 
     /// The person's own ignore file, which counts for every repository.
@@ -2235,6 +2240,7 @@ pub const Workspace = struct {
     }
 
     fn saveBranch(self: *Workspace, p: *Proj, k: *Cloud, name: []const u8) !void {
+        var recheck = false;
         for (0..4) |_| {
             const s = p.known(name);
             const head = (s.head orelse return).oid;
@@ -2254,7 +2260,7 @@ pub const Workspace = struct {
             if (!forward and !same(theirs, if (s.saved) |r| r.oid else null)) return self.reportMoved(p, name, theirs.?, head);
 
             var no = hubapi.Refusal{};
-            const r = self.upload(p, k, name, theirs, head, !forward, &no);
+            const r = self.upload(p, k, name, theirs, head, !forward, recheck, &no);
             if (r) |_| {
                 try self.noteSaved(p, name, head, head);
                 return self.clear(p, name);
@@ -2271,6 +2277,11 @@ pub const Workspace = struct {
                     p.repo.do(&.{ "update-ref", "-d", try self.refName("refs/smithers/saved/", name) }) catch {};
                 } else try self.fetchCloud(p, name);
                 try self.loadRefs(p);
+                continue;
+            }
+            // The cloud purged something this machine saved there. Ask about every object once.
+            if (no.is("objects_missing") and !recheck) {
+                recheck = true;
                 continue;
             }
             if (no.is("read_only")) {
@@ -2318,11 +2329,11 @@ pub const Workspace = struct {
 
     /// Send what is missing and move the cloud's branch. Large histories go in several pushes, each
     /// a real commit of the branch, so an interruption keeps what was done.
-    fn upload(self: *Workspace, p: *Proj, k: *Cloud, name: []const u8, old: ?Oid, head: Oid, force: bool, no: *hubapi.Refusal) !void {
+    fn upload(self: *Workspace, p: *Proj, k: *Cloud, name: []const u8, old: ?Oid, head: Oid, force: bool, recheck: bool, no: *hubapi.Refusal) !void {
         const id = p.hub.?;
         const limit = @max(1, k.hub.limits.pushCommits);
         var at = old;
-        if (!force and try self.countNew(p, head, &in_cloud) > limit) {
+        if (!force and !recheck and try self.countNew(p, head, &in_cloud) > limit) {
             const out = try p.repo.run(&(.{ "rev-list", "--first-parent", "--reverse", &tree.oidHex(head), "--not" } ++ in_cloud), "");
             defer self.gpa.free(out);
             const n = out.len / 41;
@@ -2340,24 +2351,26 @@ pub const Workspace = struct {
                 }
                 if (lo == n - 1) break;
                 const step = tree.parseOid(out[lo * 41 ..][0..40]) orelse return error.GitFailed;
-                try self.sendObjects(p, k, id, name, step, no);
+                try self.sendObjects(p, k, id, name, step, &in_cloud, no);
                 try k.hub.push(id, name, at, step, false, no);
                 try self.noteSaved(p, name, step, step);
                 at = step;
                 done = lo + 1;
             }
         }
-        try self.sendObjects(p, k, id, name, head, no);
+        try self.sendObjects(p, k, id, name, head, if (recheck) &.{} else &in_cloud, no);
         try k.hub.push(id, name, at, head, force, no);
     }
 
     /// Upload every object `head` needs and the cloud lacks. Asking first makes an interrupted
-    /// upload continue where it stopped.
-    fn sendObjects(self: *Workspace, p: *Proj, k: *Cloud, id: []const u8, name: []const u8, head: Oid, no: *hubapi.Refusal) !void {
+    /// upload continue where it stopped. Nothing reachable from `not` is asked about.
+    fn sendObjects(self: *Workspace, p: *Proj, k: *Cloud, id: []const u8, name: []const u8, head: Oid, not: []const []const u8, no: *hubapi.Refusal) !void {
         const hub = &k.hub;
         const lim = hub.limits;
         const hex = tree.oidHex(head);
-        const all = try p.repo.run(&(.{ "rev-list", "--objects", "--no-object-names", &hex, "--not" } ++ in_cloud), "");
+        const args = try std.mem.concat(self.gpa, []const u8, &.{ &.{ "rev-list", "--objects", "--no-object-names", &hex, "--not" }, not });
+        defer self.gpa.free(args);
+        const all = try p.repo.run(args, "");
         defer self.gpa.free(all);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();

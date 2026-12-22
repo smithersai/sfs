@@ -116,6 +116,8 @@ pub const Fetcher = struct {
         self.mu.unlock();
         for (self.threads[0..self.started]) |t| t.join();
         self.started = 0;
+        // Promoted and completed: only the background queue still names these.
+        for (self.later.items.items[self.later.head..]) |f| self.release(f);
         while (true) {
             self.mu.lock();
             var it = self.flights.iterator();
@@ -375,4 +377,41 @@ test "single flight, promotion, isolation of slow work and per-item errors" {
     try std.testing.expectError(error.Corrupt, f.await(.{ .blob = .{ .src = &src, .oid = oidOf(900), .size = 1 } }));
     for (0..200) |i| try f.await(.{ .blob = .{ .src = &src, .oid = oidOf(i), .size = i } });
     try std.testing.expectEqual(@as(u32, 200), fake.fetched.load(.monotonic));
+}
+
+test "stopping frees a promoted fetch that the background queue still names" {
+    const c = std.c;
+    const gpa = std.testing.allocator;
+    var nb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&nb, "/tmp/sfs-fetch-s{d}", .{c.getpid()}, 0);
+    try sys.mkdir(c.AT.FDCWD, root, 0o700);
+    defer sys.removeTree(c.AT.FDCWD, root) catch {};
+    var cache = cache_mod.BlobCache.init(gpa, try sys.openDir(c.AT.FDCWD, root), 0);
+    defer cache.deinit();
+    const Slow = struct {
+        go: std.atomic.Value(bool) = .init(false),
+        fn list(ctx: *anyopaque, _: Oid, _: bool, _: tree.Sink) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            while (!self.go.load(.acquire)) sys.sleepMs(1);
+        }
+        fn blobs(_: *anyopaque, wants: []const Want, cc: *cache_mod.BlobCache) Error!void {
+            for (wants) |_| cc.put(tree.hashObject("blob", "x"), "x") catch return error.Io;
+        }
+        fn noSink(_: *anyopaque, _: Oid, _: []const tree.Entry, _: []const u8) error{OutOfMemory}!void {}
+    };
+    var slow = Slow{};
+    var src = Source{ .provider = .{ .ctx = &slow, .vt = &.{ .list = Slow.list, .blobs = Slow.blobs } }, .sink = .{ .ctx = &slow, .treeFn = Slow.noSink } };
+    var f = Fetcher{ .gpa = gpa, .cache = &cache };
+    try f.start();
+    // Every background thread waits on a listing, so the contents stay in the background queue
+    // while an urgent thread fetches them.
+    for (0..Fetcher.thread_count) |i| try f.request(.{ .tree = .{ .src = &src, .oid = tree.hashObject("blob", &.{@intCast(i)}) } }, null);
+    const want = Need{ .blob = .{ .src = &src, .oid = tree.hashObject("blob", "x"), .size = 1 } };
+    try f.request(want, null);
+    try f.await(want);
+    f.mu.lock();
+    f.stopping = true;
+    f.mu.unlock();
+    slow.go.store(true, .release);
+    f.stop();
 }
