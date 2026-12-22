@@ -363,6 +363,10 @@ pub const HubBackend = struct {
     manifests_loaded: u64 = 0,
     batch_prefetches: u64 = 0,
     fetch_errors: u64 = 0,
+    /// Set to true from any thread to abort the request that is running, and refuse others.
+    cancel: ?*const std.atomic.Value(bool) = null,
+    /// Every request ends by this time, on the clock of `hub_http.nowMs`.
+    deadline_ms: ?u64 = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -395,6 +399,8 @@ pub const HubBackend = struct {
     pub fn request(self: *HubBackend, allocator: std.mem.Allocator, options: hub_http.Client.Request) hub_http.Error!HttpResponse {
         var identified = options;
         identified.auth = if (self.bearer_token) |token| .{ .bearer = token } else .{ .actor = self.actor };
+        identified.cancel = self.cancel;
+        if (self.deadline_ms) |deadline| identified.total_timeout_ms = @intCast(@min(deadline -| hub_http.nowMs(), self.client.total_timeout_ms));
         return self.client.request(allocator, identified);
     }
 

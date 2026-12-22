@@ -153,6 +153,22 @@ NFS requests name a user without proving it, so the path is what keeps other use
 out. It stops being a secret once something is mounted: `mount` prints it to everyone. Every NFS
 file procedure refuses callers that do not name the daemon's owner. MOUNT also accepts root.
 
+### Stopping
+
+On SIGTERM or SIGINT the daemon takes no new request, sends the overlay to the Hub and exits. Clients
+that stay connected do not delay it. Its limits:
+
+| Step | Limit |
+| --- | --- |
+| Requests that are running finish | 2 s |
+| Requests to the Hub are aborted and the rest return | 1 s |
+| The overlay goes to the Hub | 4 s |
+
+If the Hub does not take the overlay in time, the daemon saves it in `--overlay-dir` and says so on
+standard error; the next daemon with that directory restores it. Exit status 0 means the overlay is
+in one of the two places. Give the daemon 10 seconds before SIGKILL. In FUSE mode unmounting comes on
+top.
+
 ### Non-root Linux helper verification
 
 The kernel must expose writable `/dev/fuse`, permit the packaged helper's normal

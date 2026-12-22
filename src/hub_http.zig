@@ -785,7 +785,8 @@ const HandshakeGate = struct {
 // ---------------------------------------------------------------------------------------------
 // Deadlines, sockets and name lookup
 
-fn nowMs() u64 {
+/// Milliseconds on a clock that never goes back.
+pub fn nowMs() u64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;

@@ -1221,9 +1221,11 @@ fn isValidRepoId(repo_id: []const u8) bool {
 }
 
 /// Read and frame a bounded HTTP request from `client_fd` WITHOUT holding the VFS mutex!
-pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t) ReadRequestResult {
-    var tv: c.timeval = .{ .sec = 5, .usec = 0 };
+/// Gives up when `stop` is set, or after 5 seconds without a byte.
+pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t, stop: *const std.atomic.Value(bool)) ReadRequestResult {
+    var tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
     _ = c.setsockopt(client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &tv, @sizeOf(c.timeval));
+    var silent_polls: usize = 0;
 
     var req_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer req_buf.deinit(allocator);
@@ -1235,12 +1237,22 @@ pub fn readControlRequest(allocator: std.mem.Allocator, client_fd: posix.fd_t) R
 
     while (req_buf.items.len <= max_req_bytes) {
         const n = c.read(client_fd, &tmp, tmp.len);
+        if (stop.load(.acquire)) {
+            req_buf.deinit(allocator);
+            return .closed;
+        }
         if (n < 0) {
-            if (posix.errno(n) == .INTR) continue;
+            const err = posix.errno(n);
+            if (err == .INTR) continue;
+            if (err == .AGAIN) {
+                silent_polls += 1;
+                if (silent_polls < 20) continue;
+            }
             req_buf.deinit(allocator);
             return .closed;
         }
         if (n == 0) break;
+        silent_polls = 0;
         req_buf.appendSlice(allocator, tmp[0..@intCast(n)]) catch {
             req_buf.deinit(allocator);
             return .payload_too_large;
@@ -1785,7 +1797,8 @@ test "Neon audit fixes: 409 flush cleans up speculative g+1 WAL2+index, Transfer
             if (cli < 0) return;
             defer _ = c.close(cli);
             // Read all of it: closing a socket with bytes left unread can reset the answer.
-            switch (readControlRequest(std.testing.allocator, cli)) {
+            var never = std.atomic.Value(bool).init(false);
+            switch (readControlRequest(std.testing.allocator, cli, &never)) {
                 .ok => |request| {
                     var owned = request;
                     owned.deinit();

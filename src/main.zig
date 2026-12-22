@@ -49,6 +49,7 @@ fn parseArgSlices(allocator: std.mem.Allocator, args: std.process.Args) ![][]con
 extern "c" fn pthread_mutex_init(mutex: *c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
 extern "c" fn pthread_mutex_destroy(mutex: *c.pthread_mutex_t) c_int;
 extern "c" fn pthread_mutex_lock(mutex: *c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_trylock(mutex: *c.pthread_mutex_t) c_int;
 extern "c" fn pthread_mutex_unlock(mutex: *c.pthread_mutex_t) c_int;
 
 /// Real OS mutex via `pthread_mutex_t` (zero spin-wait CPU burn under contention).
@@ -63,6 +64,9 @@ const OsMutex = struct {
     }
     fn lock(self: *OsMutex) void {
         _ = pthread_mutex_lock(&self.raw);
+    }
+    fn tryLock(self: *OsMutex) bool {
+        return pthread_mutex_trylock(&self.raw) == 0;
     }
     fn unlock(self: *OsMutex) void {
         _ = pthread_mutex_unlock(&self.raw);
@@ -118,27 +122,49 @@ const WalAdapter = struct {
     }
 };
 
-const CtlThreadCtx = struct {
+/// Waits up to 250 ms for a connection. The receive timeout of a socket does not bound accept on
+/// macOS, so the listener is polled.
+fn acceptWithin250Ms(listener: posix.fd_t) ?posix.fd_t {
+    var fds = [1]c.pollfd{.{ .fd = listener, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&fds, 1, 250) <= 0) return null;
+    const client = c.accept(listener, null, null);
+    if (client < 0) return null;
+    // macOS hands the listener's non-blocking mode to the connection.
+    _ = c.fcntl(client, c.F.SETFL, @as(c_int, 0));
+    const send_limit: c.timeval = .{ .sec = 5, .usec = 0 };
+    _ = c.setsockopt(client, c.SOL.SOCKET, c.SO.SNDTIMEO, &send_limit, @sizeOf(c.timeval));
+    return client;
+}
+
+/// A connection may be gone again by the time accept runs, which must not block.
+fn setNonBlocking(listener: posix.fd_t) void {
+    _ = c.fcntl(listener, c.F.SETFL, @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+}
+
+const CtlWorker = struct {
     listen_fd: posix.fd_t,
     state: *sfs.ctl.DaemonState,
     mutex: *OsMutex,
+    done: std.atomic.Value(bool) = .init(false),
 };
 
-fn runCtlLoop(ctx: CtlThreadCtx) void {
+fn runCtlLoop(ctx: *CtlWorker) void {
+    defer ctx.done.store(true, .release);
     while (!shutdown_flag.load(.acquire)) {
-        var addr: c.sockaddr.in = undefined;
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        const client = c.accept(ctx.listen_fd, @ptrCast(&addr), &len);
-        if (client < 0) continue;
-        const cfd: posix.fd_t = @intCast(client);
+        const cfd = acceptWithin250Ms(ctx.listen_fd) orelse continue;
         defer _ = c.close(cfd);
 
         // Read & frame HTTP request OUTSIDE the global VFS mutex (slow clients never stall FUSE/NFS!)
-        switch (sfs.ctl.readControlRequest(ctx.state.allocator, cfd)) {
+        switch (sfs.ctl.readControlRequest(ctx.state.allocator, cfd, &shutdown_flag)) {
             .ok => |parsed_val| {
                 var parsed = parsed_val;
                 defer parsed.deinit();
                 ctx.mutex.lock();
+                // Nothing may change the file system after the last flush.
+                if (shutdown_flag.load(.acquire)) {
+                    ctx.mutex.unlock();
+                    return;
+                }
                 const resp = sfs.ctl.dispatchControlRequest(ctx.state, &parsed);
                 ctx.mutex.unlock();
                 defer if (resp.body.len > 0) ctx.state.allocator.free(resp.body);
@@ -175,8 +201,6 @@ fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
 
     var rcv_tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
     _ = c.setsockopt(slot.client_fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &rcv_tv, @sizeOf(c.timeval));
-    var snd_tv: c.timeval = .{ .sec = 5, .usec = 0 };
-    _ = c.setsockopt(slot.client_fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
     var idle_polls: usize = 0;
     while (!shutdown_flag.load(.acquire)) {
@@ -254,7 +278,7 @@ fn serveNfsConnLocked(slot: *NfsWorkerSlot) void {
     }
 }
 
-fn reapFinishedNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
+fn reapFinishedNfsWorkers(workers: []NfsWorkerSlot) void {
     for (workers) |*slot| {
         if (slot.active and slot.done.load(.acquire)) {
             slot.thread.join();
@@ -265,21 +289,77 @@ fn reapFinishedNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
     }
 }
 
-fn joinAllNfsWorkers(workers: *[max_nfs_workers]NfsWorkerSlot) void {
-    // Wake every blocked socket read/write via shutdown(SHUT_RDWR), then join EVERY worker deterministically!
-    for (workers) |*slot| {
-        if (slot.active and slot.client_fd >= 0) {
-            _ = c.shutdown(slot.client_fd, c.SHUT.RDWR);
-        }
+// Shutdown, from the signal: requests that are running may finish, then Hub requests are aborted,
+// then the overlay goes to the Hub, or to local files when the Hub does not take it in time. The sum
+// stays under the 10 seconds after which Docker kills a container.
+const drain_ms = 2000;
+const abort_ms = 1000;
+const final_flush_ms = 4000;
+
+fn sleepMs(ms: c_int) void {
+    var none: [1]c.pollfd = undefined;
+    _ = c.poll(&none, 0, ms);
+}
+
+/// Aborts the running Hub request, and with it the wait for the file system lock, `drain_ms` after
+/// the signal. `settled` ends the wait early.
+const HubAborter = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    settled: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *HubAborter) void {
+        while (!shutdown_flag.load(.acquire)) sleepMs(100);
+        const until = sfs.hub_http.nowMs() + drain_ms;
+        while (!self.settled.load(.acquire) and sfs.hub_http.nowMs() < until) sleepMs(10);
+        self.cancel.store(true, .release);
     }
-    for (workers) |*slot| {
-        if (slot.active) {
-            slot.thread.join();
-            slot.active = false;
-            slot.done.store(false, .release);
-            slot.client_fd = -1;
-        }
+};
+
+/// Waits for the threads that serve clients. False when one is still busy at the deadline: it holds
+/// references to the daemon's state, so that state must not be torn down.
+/// The connections are left alone. Calling shutdown(2) on the socket of a kernel NFS client can wedge
+/// the mount; each worker sees `shutdown_flag` within 250 ms and closes its own.
+fn settleWorkers(nfs_workers: []NfsWorkerSlot, ctl: *const CtlWorker, until: u64) bool {
+    while (true) {
+        reapFinishedNfsWorkers(nfs_workers);
+        var busy = !ctl.done.load(.acquire);
+        for (nfs_workers) |*slot| busy = busy or slot.active;
+        if (!busy) return true;
+        if (sfs.hub_http.nowMs() >= until) return false;
+        sleepMs(10);
     }
+}
+
+/// Ends the process and the busy thread with it. Returning would free what that thread uses.
+fn exitWithBusyThread(ok: bool) noreturn {
+    writeStderr("{\"stage\":\"shutdown\",\"error\":\"RequestStillRunning\"}\n");
+    std.process.exit(@intFromBool(!ok));
+}
+
+/// Sends the overlay to the Hub, or else to local files. False when some of it is in neither.
+/// Call it once no new request can start.
+fn saveOverlay(allocator: std.mem.Allocator, state: *sfs.ctl.DaemonState, mutex: *OsMutex, until: u64) bool {
+    if (state.local_only) return true;
+    while (!mutex.tryLock()) {
+        if (sfs.hub_http.nowMs() >= until) {
+            writeStderr("{\"stage\":\"shutdown_flush\",\"error\":\"FileSystemBusy\"}\n");
+            return false;
+        }
+        sleepMs(10);
+    }
+    defer mutex.unlock();
+    state.backend.cancel = null;
+    state.backend.deadline_ms = sfs.hub_http.nowMs() + final_flush_ms;
+    _ = state.flushOverlayToHub() catch |err| {
+        const wal_rep = state.persistAllLocalWalsStrict();
+        const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
+        if (diag.len > 0) {
+            writeStderr(diag);
+            allocator.free(diag);
+        }
+        return wal_rep.failed == 0;
+    };
+    return true;
 }
 
 /// Stops on a token option that the caller could not use. A warning would come after `ps` had already
@@ -530,6 +610,8 @@ pub fn main(init: std.process.Init) !void {
         };
         vfs.setWalHook(wal_adapter.asVtable());
 
+        // Nothing to save yet, so a signal ends the start at once.
+        backend.cancel = &shutdown_flag;
         const hydrated: usize = if (local_only) blk: {
             state.hydrated_ok = true;
             if (initial_snapshot_dir) |sdir| {
@@ -552,21 +634,21 @@ pub fn main(init: std.process.Init) !void {
 
         const ctl_bound = try sfs.nfs.bindLoopbackTcp(ctl_port);
         defer _ = c.close(ctl_bound.fd);
-        var accept_tv: c.timeval = .{ .sec = 0, .usec = 250_000 };
-        _ = c.setsockopt(ctl_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
+        setNonBlocking(ctl_bound.fd);
 
-        const ctl_thread = try std.Thread.spawn(.{}, runCtlLoop, .{CtlThreadCtx{
-            .listen_fd = ctl_bound.fd,
-            .state = &state,
-            .mutex = &mutex,
-        }});
-        var ctl_joined = false;
+        var aborter: HubAborter = .{};
+        backend.cancel = &aborter.cancel;
+        const aborter_thread = try std.Thread.spawn(.{}, HubAborter.run, .{&aborter});
         defer {
             shutdown_flag.store(true, .release);
-            if (!ctl_joined) {
-                ctl_thread.join();
-                ctl_joined = true;
-            }
+            aborter.settled.store(true, .release);
+            aborter_thread.join();
+        }
+        var ctl_worker: CtlWorker = .{ .listen_fd = ctl_bound.fd, .state = &state, .mutex = &mutex };
+        const ctl_thread = try std.Thread.spawn(.{}, runCtlLoop, .{&ctl_worker});
+        defer {
+            shutdown_flag.store(true, .release);
+            ctl_thread.join();
         }
 
         if (std.mem.eql(u8, mode, "fuse")) {
@@ -606,29 +688,20 @@ pub fn main(init: std.process.Init) !void {
 
             sfs.fuse.serveDevFuseFd(allocator, &vfs, fuse_fd, &mutex, OsMutex.lockOpaque, OsMutex.unlockOpaque, &shutdown_flag);
 
-            // Stop and join control-plane thread BEFORE final flush so no late CTL request can mutate after flush!
             shutdown_flag.store(true, .release);
-            if (!ctl_joined) {
-                ctl_thread.join();
-                ctl_joined = true;
-            }
-            var shutdown_failed = false;
-            if (!state.local_only) {
-                mutex.lock();
-                if (state.flushOverlayToHub()) |_| {} else |err| {
-                    const wal_rep = state.persistAllLocalWalsStrict();
-                    if (wal_rep.failed > 0) shutdown_failed = true;
-                    const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
-                    if (diag.len > 0) {
-                        writeStderr(diag);
-                        allocator.free(diag);
-                    }
-                }
-                mutex.unlock();
+            const until = sfs.hub_http.nowMs() + drain_ms + abort_ms;
+            const settled = settleWorkers(&.{}, &ctl_worker, until);
+            const saved = saveOverlay(allocator, &state, &mutex, until);
+            if (!settled) {
+                var unmounted = true;
+                sfs.fuse.unmountLinuxFuseIdentityChecked(allocator, mp, mounted_fuse.identity) catch {
+                    unmounted = false;
+                };
+                exitWithBusyThread(saved and unmounted);
             }
             try sfs.fuse.unmountLinuxFuseIdentityChecked(allocator, mp, mounted_fuse.identity);
             mounted = false;
-            if (shutdown_failed) return error.ShutdownFlushFailed;
+            if (!saved) return error.ShutdownFlushFailed;
             return;
         }
 
@@ -636,7 +709,7 @@ pub fn main(init: std.process.Init) !void {
         try init.io.randomSecure(std.mem.asBytes(&vfs.handle_key));
         const nfs_bound = try sfs.nfs.bindLoopbackTcp(nfs_port);
         defer _ = c.close(nfs_bound.fd);
-        _ = c.setsockopt(nfs_bound.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &accept_tv, @sizeOf(c.timeval));
+        setNonBlocking(nfs_bound.fd);
 
         var ready_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer ready_buf.deinit(allocator);
@@ -654,10 +727,7 @@ pub fn main(init: std.process.Init) !void {
         var nfs_workers: [max_nfs_workers]NfsWorkerSlot = @splat(.{});
         while (!shutdown_flag.load(.acquire)) {
             reapFinishedNfsWorkers(&nfs_workers);
-            var addr: c.sockaddr.in = undefined;
-            var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-            const client = c.accept(nfs_bound.fd, @ptrCast(&addr), &len);
-            if (client < 0) continue;
+            const client = acceptWithin250Ms(nfs_bound.fd) orelse continue;
 
             var chosen: ?*NfsWorkerSlot = null;
             for (&nfs_workers) |*slot| {
@@ -673,7 +743,7 @@ pub fn main(init: std.process.Init) !void {
             slot.* = .{
                 .active = true,
                 .done = std.atomic.Value(bool).init(false),
-                .client_fd = @intCast(client),
+                .client_fd = client,
                 .allocator = allocator,
                 .vfs = &vfs,
                 .export_path = &export_path,
@@ -687,28 +757,11 @@ pub fn main(init: std.process.Init) !void {
             };
         }
 
-        shutdown_flag.store(true, .release);
-        joinAllNfsWorkers(&nfs_workers);
-        if (!ctl_joined) {
-            ctl_thread.join();
-            ctl_joined = true;
-        }
-
-        var shutdown_failed = false;
-        if (!state.local_only) {
-            mutex.lock();
-            if (state.flushOverlayToHub()) |_| {} else |err| {
-                const wal_rep = state.persistAllLocalWalsStrict();
-                if (wal_rep.failed > 0) shutdown_failed = true;
-                const diag = std.fmt.allocPrint(allocator, "{{\"stage\":\"shutdown_flush\",\"error\":\"{s}\",\"localWalsSaved\":{d},\"localWalsFailed\":{d}}}\n", .{ @errorName(err), wal_rep.saved, wal_rep.failed }) catch "";
-                if (diag.len > 0) {
-                    writeStderr(diag);
-                    allocator.free(diag);
-                }
-            }
-            mutex.unlock();
-        }
-        if (shutdown_failed) std.process.exit(1);
+        const until = sfs.hub_http.nowMs() + drain_ms + abort_ms;
+        const settled = settleWorkers(&nfs_workers, &ctl_worker, until);
+        const saved = saveOverlay(allocator, &state, &mutex, until);
+        if (!settled) exitWithBusyThread(saved);
+        if (!saved) std.process.exit(1);
         return;
     }
 
@@ -869,4 +922,25 @@ pub fn main(init: std.process.Init) !void {
 
     writeStderr("unknown command or missing arguments\n");
     std.process.exit(1);
+}
+
+test "a stopping worker closes its own descriptor and leaves the shared socket open" {
+    var ends: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+    defer _ = c.close(ends[1]);
+    // The kernel's NFS client shares its socket like this. shutdown(2) would reach through the copy.
+    const shared = c.dup(ends[0]);
+    defer _ = c.close(shared);
+
+    var workers: [1]NfsWorkerSlot = .{.{ .active = true, .client_fd = ends[0], .allocator = std.testing.allocator }};
+    workers[0].thread = try std.Thread.spawn(.{}, serveNfsConnLocked, .{&workers[0]});
+    var ctl: CtlWorker = .{ .listen_fd = -1, .state = undefined, .mutex = undefined, .done = .init(true) };
+    try std.testing.expect(!settleWorkers(&workers, &ctl, sfs.hub_http.nowMs() + 300));
+    shutdown_flag.store(true, .release);
+    defer shutdown_flag.store(false, .release);
+    try std.testing.expect(settleWorkers(&workers, &ctl, sfs.hub_http.nowMs() + 2000));
+
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(1, c.write(shared, "x", 1));
+    try std.testing.expectEqual(1, c.read(ends[1], &byte, 1));
 }

@@ -89,6 +89,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(full_tests).step);
+    const cli_tests = b.addTest(.{ .root_module = cli_exe.root_module });
+    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
 
     const kernel_probe = b.addExecutable(.{
         .name = "sfs-kernel-probe",

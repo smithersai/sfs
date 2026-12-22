@@ -44,26 +44,37 @@ function manifest() {
   return Buffer.concat([header, entry])
 }
 
-/** `state.fault(request)` may name a fault: "stall" never answers, "drop" closes the connection. */
+/** `state.fault(request)` may name a fault: "stall" never answers, "slow" takes 700 ms,
+ *  "drop" closes the connection. */
 async function startHub(tls) {
   // Behind TLS the Hub sits under a path, as it does in production.
   const base = tls ? "/api/hub" : ""
-  const state = { requests: [], generation: 1, fault: () => undefined }
+  const state = { requests: [], generation: 1, sandbox: undefined, fault: () => undefined }
   const answer = (request, response) => {
     const chunks = []
     request.on("data", (chunk) => chunks.push(chunk))
-    request.on("end", () => {
+    request.on("end", async () => {
       const seen = { method: request.method, url: request.url, headers: request.headers, body: Buffer.concat(chunks) }
       state.requests.push(seen)
       const fault = state.fault(seen)
       if (fault === "drop") return request.socket.destroy()
       if (fault === "stall") return
+      if (fault === "slow") await new Promise((resume) => setTimeout(resume, 700))
       const json = (status, body) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body))
       if (!request.url.startsWith(base)) return json(400, {})
       const path = request.url.slice(base.length)
-      if (request.method === "GET" && path.startsWith("/v1/sandboxes/")) return json(404, {})
-      if (request.method === "POST" && path === "/v1/sandboxes") return json(201, { generation: state.generation, callerActor: "will" })
-      if (request.method === "PUT" && path.endsWith("/overlay")) return json(200, { generation: ++state.generation, callerActor: "will" })
+      const sandbox = () => ({ generation: state.generation, callerActor: "will", ...state.sandbox })
+      if (request.method === "GET" && path.startsWith("/v1/sandboxes/")) return state.sandbox ? json(200, sandbox()) : json(404, {})
+      if (request.method === "POST" && path === "/v1/sandboxes") {
+        state.sandbox = { mounts: [], overlay: [] }
+        return json(201, sandbox())
+      }
+      if (request.method === "PUT" && path.endsWith("/overlay")) {
+        const { mounts, overlay } = JSON.parse(seen.body)
+        state.sandbox = { mounts, overlay }
+        state.generation += 1
+        return json(200, sandbox())
+      }
       if (path === "/v1/repos/acme/demo/refs/main") return json(200, { commitId: "c0ffee", writable: true })
       if (path === "/v1/repos/acme/demo/commits/c0ffee/tree.sfs1") return response.end(manifest())
       if (path === `/v1/blobs/${helloSha.toString("hex")}`) return response.end(hello)
@@ -88,15 +99,15 @@ async function startHub(tls) {
 // Daemon ------------------------------------------------------------------------------------------
 
 let runs = 0
+let lastDaemon
 
 /** Starts a daemon and resolves with its ready line, or with its exit when it never got ready. */
-function startDaemon(args, { env = {} } = {}) {
-  const home = join(dir, `run-${runs++}`)
+function startDaemon(args, { env = {}, home = join(dir, `run-${runs++}`) } = {}) {
   const child = spawn(binary, ["daemon", "--sandbox", "sbx", "--cache", join(home, "cache"), "--overlay-dir", join(home, "overlay"), ...args], {
     env: { PATH: process.env.PATH, ...env }
   })
   cleanups.push(() => child.kill("SIGKILL"))
-  const daemon = { child, home, stdout: "", stderr: "" }
+  const daemon = lastDaemon = { child, home, stdout: "", stderr: "" }
   daemon.exited = new Promise((done) => child.on("close", (code, signal) => { done({ code, signal }) }))
   child.stderr.on("data", (chunk) => { daemon.stderr += chunk })
   return new Promise((done, fail) => {
@@ -109,6 +120,30 @@ function startDaemon(args, { env = {} } = {}) {
     })
     daemon.exited.then(() => done(daemon))
   })
+}
+
+async function until(condition) {
+  while (!condition()) await new Promise((resume) => setTimeout(resume, 10))
+}
+
+/** Sends SIGTERM and returns the exit code, the signal that ended it, and the milliseconds it took. */
+async function stop(daemon) {
+  const start = Date.now()
+  daemon.child.kill("SIGTERM")
+  const giveUp = setTimeout(() => daemon.child.kill("SIGKILL"), 15_000)
+  const exit = await daemon.exited
+  clearTimeout(giveUp)
+  return { ...exit, ms: Date.now() - start }
+}
+
+/** Opens a TCP connection and sends `bytes`, which may be nothing. */
+async function connect(port, bytes = "") {
+  const socket = net.connect(port, "127.0.0.1")
+  socket.on("error", () => {})
+  cleanups.push(() => socket.destroy())
+  await new Promise((ready) => socket.once("connect", ready))
+  if (bytes.length > 0) await new Promise((sent) => socket.write(bytes, sent))
+  return socket
 }
 
 /** POST /ctl/flush. Returns the status and the parsed answer. */
@@ -124,11 +159,15 @@ const NFS = 100003
 const u32 = (...values) => { const b = Buffer.alloc(4 * values.length); values.forEach((v, i) => b.writeUInt32BE(v, 4 * i)); return b }
 const opaque = (data) => { const raw = Buffer.from(data); return Buffer.concat([u32(raw.length), raw, Buffer.alloc((4 - (raw.length % 4)) % 4)]) }
 
+/** One call as a single record, with an AUTH_SYS credential. */
+function rpcCall(xid, program, proc, args, as = uid) {
+  const cred = opaque(Buffer.concat([u32(0), opaque("test"), u32(as, 20, 0)]))
+  const message = Buffer.concat([u32(xid, 0, 2, program, 3, proc, 1), cred, u32(0, 0), ...args])
+  return Buffer.concat([u32((message.length | 0x80000000) >>> 0), message])
+}
+
 async function connectNfs(port) {
-  const socket = net.connect(port, "127.0.0.1")
-  socket.on("error", () => {})
-  await new Promise((ready) => socket.once("connect", ready))
-  cleanups.push(() => socket.destroy())
+  const socket = await connect(port)
   let received = Buffer.alloc(0)
   let wake = () => {}
   socket.on("data", (chunk) => { received = Buffer.concat([received, chunk]); wake() })
@@ -147,9 +186,7 @@ async function connectNfs(port) {
     socket,
     /** Returns "denied", or the reply's results after the RPC header. */
     async call(program, proc, args = [], as = uid) {
-      const cred = opaque(Buffer.concat([u32(0), opaque("test"), u32(as, 20, 0)]))
-      const message = Buffer.concat([u32(++xid, 0, 2, program, 3, proc, 1), cred, u32(0, 0), ...args])
-      socket.write(Buffer.concat([u32((message.length | 0x80000000) >>> 0), message]))
+      socket.write(rpcCall(++xid, program, proc, args, as))
       const reply = await take((await take(4)).readUInt32BE(0) & 0x7fffffff)
       assert.equal(reply.readUInt32BE(0), xid)
       if (reply.readUInt32BE(8) === 1) return "denied"
@@ -324,6 +361,113 @@ test("a flush is sent once, and only one that may have arrived keeps its next ge
   gone.close()
   assert.deepEqual(await flush(sure), [500, { error: "flush_failed", reason: "ConnectFailed" }])
   assert.equal(mountIndexes(sure), 1, "this generation only")
+})
+
+/** Finds acme/demo over NFS and returns the connection and the folder's handle. */
+async function openRepo({ ready }) {
+  const nfs = await connectNfs(ready.nfsPort)
+  return { nfs, folder: await lookup(nfs, handleIn(await nfs.call(MOUNT, 1, [opaque(ready.nfsExport)])), "acme", "demo") }
+}
+
+/** Creates a file with `text`, without asking for it to reach the disk. */
+async function writeFile({ nfs, folder }, name, text) {
+  assert.equal((await nfs.call(NFS, 8, [folder, opaque(name), u32(0, 0, 0, 0, 1, 0, 0, 0, 0)])).readUInt32BE(0), 0)
+  const file = await lookup(nfs, folder, name)
+  assert.equal((await nfs.call(NFS, 7, [file, u32(0, 0, text.length, 0), opaque(text)])).readUInt32BE(0), 0)
+}
+
+test("SIGTERM flushes and exits at once, whatever idle clients are connected", async () => {
+  const hub = await startHub()
+  const daemon = await startDaemon(["--hub", hub.url])
+  const repo = await openRepo(daemon)
+  await writeFile(repo, "new.txt", "kept")
+  await connect(daemon.ready.nfsPort, u32(0x80000064)) // announces 100 bytes and sends none
+  const exit = await stop(daemon)
+  assert.deepEqual([exit.code, daemon.stderr], [0, ""])
+  assert(exit.ms < 1500, `${exit.ms} ms`)
+  const sent = JSON.parse(hub.requests.at(-1).body)
+  assert.deepEqual(sent.overlay.map(({ path, op, size }) => [path, op, size]), [["new.txt", "put", 4]])
+})
+
+test("SIGTERM does not wait for a control client that never finishes its request", async () => {
+  const hub = await startHub()
+  const daemon = await startDaemon(["--hub", hub.url])
+  const slow = await connect(daemon.ready.ctlPort, "POST /ctl/flush HTTP/1.1\r\n")
+  const drip = setInterval(() => slow.write("x"), 50)
+  try {
+    await new Promise((resume) => setTimeout(resume, 300))
+    const exit = await stop(daemon)
+    assert.equal(exit.code, 0, daemon.stderr)
+    assert(exit.ms < 1500, `${exit.ms} ms`)
+  } finally {
+    clearInterval(drip)
+  }
+})
+
+test("SIGTERM lets a running request finish, and starts none that waits", async () => {
+  const hub = await startHub()
+  hub.fault = ({ method, url }) => (method === "PUT" && url.endsWith("/overlay") ? "slow" : undefined)
+  const daemon = await startDaemon(["--hub", hub.url])
+  const repo = await openRepo(daemon)
+  await writeFile(repo, "new.txt", "kept")
+  const running = flush(daemon)
+  await until(() => hub.requests.some(({ method, url }) => method === "PUT" && url.endsWith("/overlay")))
+  const late = writeFile(repo, "late.txt", "lost").then(() => "answered", () => "closed")
+  const exit = await stop(daemon)
+  assert.deepEqual(await running, [200, { flushed: 1, generation: 2 }])
+  assert.equal(await late, "closed")
+  assert.equal(exit.code, 0, daemon.stderr)
+  assert(!JSON.stringify(JSON.parse(hub.requests.at(-1).body)).includes("late.txt"))
+})
+
+test("SIGTERM gives up on a silent Hub, and the next daemon has the files", async () => {
+  const hub = await startHub()
+  hub.fault = ({ url }) => (url.startsWith("/v1/blobs") ? "stall" : undefined)
+  const daemon = await startDaemon(["--hub", hub.url])
+  const repo = await openRepo(daemon)
+  await writeFile(repo, "new.txt", "kept")
+  const hello = await lookup(repo.nfs, repo.folder, "hello.txt")
+  repo.nfs.call(NFS, 6, [hello, u32(0, 0, 4096)]).catch(() => {})
+  await until(() => hub.requests.some(hub.fault))
+  const late = flush(daemon).catch(() => "closed") // waits for the lock that the read holds
+  await new Promise((resume) => setTimeout(resume, 300))
+  const exit = await stop(daemon)
+  assert.equal(await late, "closed")
+  assert(exit.ms < 8000, `${exit.ms} ms`)
+  assert.equal(exit.code, 0)
+  assert.deepEqual(JSON.parse(daemon.stderr), { stage: "shutdown_flush", error: "Timeout", localWalsSaved: 1, localWalsFailed: 0 })
+
+  hub.fault = () => undefined
+  const next = await openRepo(await startDaemon(["--hub", hub.url], { home: daemon.home }))
+  const file = await lookup(next.nfs, next.folder, "new.txt")
+  assert((await next.nfs.call(NFS, 6, [file, u32(0, 0, 4096)])).includes("kept"))
+})
+
+test("SIGTERM ends a daemon whose NFS client takes no replies", async () => {
+  const hub = await startHub()
+  const daemon = await startDaemon(["--hub", hub.url])
+  const repo = await openRepo(daemon)
+  await writeFile(repo, "big.txt", "x".repeat(1 << 20))
+  const file = await lookup(repo.nfs, repo.folder, "big.txt")
+  const reads = Array.from({ length: 64 }, (_, xid) => rpcCall(xid, NFS, 6, [file, u32(0, 0, 1 << 20)]))
+  await connect(daemon.ready.nfsPort, Buffer.concat(reads)) // nothing reads this socket
+  await new Promise((resume) => setTimeout(resume, 300))
+  const exit = await stop(daemon)
+  assert.deepEqual([exit.code, JSON.parse(daemon.stderr)], [0, { stage: "shutdown", error: "RequestStillRunning" }])
+  assert(exit.ms < 4500, `${exit.ms} ms`)
+  assert(JSON.parse(hub.requests.at(-1).body).overlay.some(({ path }) => path === "big.txt"))
+})
+
+test("SIGTERM ends a daemon that is still waiting for the Hub to start", async () => {
+  const hub = await startHub()
+  hub.fault = () => "stall"
+  const starting = startDaemon(["--hub", hub.url])
+  await until(() => hub.requests.length > 0)
+  const start = Date.now()
+  lastDaemon.child.kill("SIGTERM")
+  const daemon = await starting
+  assert.deepEqual([(await daemon.exited).code, JSON.parse(daemon.stderr).error], [1, "Canceled"])
+  assert(Date.now() - start < 1000)
 })
 
 let failed = 0
