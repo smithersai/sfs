@@ -127,7 +127,7 @@ pub const Rig = struct {
         while (true) {
             self.fs.mu.lock();
             const r = @call(.auto, f, args);
-            const need = self.fs.need;
+            const need = self.fs.pendingNeed();
             self.fs.mu.unlock();
             if (r) |v| return v else |e| {
                 if (e != error.Pending) return e;
@@ -864,7 +864,7 @@ test "identical files share blocks, and nothing else about them changes" {
     try sys.pwriteAll(fd, "x", 0);
     sys.close(fd);
     rig.fs.mu.lock();
-    rig.fs.wrote(try rig.fs.node((rig.fs.kids.get(.{ .parent = rig.branch.node.id, .name = "three" }).?).id));
+    rig.fs.wrote(try rig.fs.node((rig.branch.kids.get(.{ .parent = rig.branch.node.id, .name = "three" }).?).id));
     rig.fs.mu.unlock();
     const t = rig.fs.takeSettled(later + 1000).?;
     const seen = try sys.fstat(t.fd);
@@ -909,6 +909,18 @@ test "identical files share blocks, and nothing else about them changes" {
     while (d.step(later + 100_000)) {}
     for ([_][]const u8{ "one", "two", "three" }) |p| try rig.go(Fs.unlink, .{ rig.fs, rig.branch.node, p });
     _ = try d.sweep();
+    const hex = "0123456789abcdef";
+    for (hex) |ch| {
+        const sub = [2:0]u8{ ch, 0 };
+        var bit = sys.DirIter.init(d.pool, sub[0..1 :0]) catch continue;
+        defer bit.deinit();
+        const bfd = try sys.openDir(d.pool, sub[0..1 :0]);
+        defer sys.close(bfd);
+        while (bit.next()) |e| if (e.name.len == 63) {
+            const st = try sys.stat(bfd, e.name);
+            try std.testing.expect(sys.privateBytes(bfd, e.name).? < @as(u64, @intCast(st.blocks)) * 512);
+        };
+    }
     var it = try sys.DirIter.init(d.pool, ".");
     defer it.deinit();
     while (it.next()) |e| if (e.name.len == 64) {

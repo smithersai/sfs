@@ -54,6 +54,79 @@ pub const Mutex = struct {
     }
 };
 
+/// Fast-path reader-writer lock: uncontended `rlock`/`runlock` is one atomic CAS/sub (~4 ns) with
+/// no syscall, and waiting writers prevent reader starvation.
+pub const RwLock = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    mu: Mutex = .{},
+    cv: Cond = .{},
+
+    const writer_bit: u32 = 1 << 31;
+    const waiting_bit: u32 = 1 << 30;
+    const count_mask: u32 = (1 << 30) - 1;
+
+    pub fn rlock(self: *RwLock) void {
+        var s = self.state.load(.monotonic);
+        while (s & (writer_bit | waiting_bit) == 0) {
+            if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic)) |actual| {
+                s = actual;
+            } else return;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (true) {
+            s = self.state.load(.acquire);
+            if (s & (writer_bit | waiting_bit) == 0) {
+                if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) return;
+                continue;
+            }
+            self.cv.wait(&self.mu);
+        }
+    }
+
+    pub fn runlock(self: *RwLock) void {
+        const prev = self.state.fetchSub(1, .release);
+        if ((prev & waiting_bit) != 0 and (prev & count_mask) == 1) {
+            self.mu.lock();
+            self.cv.broadcast();
+            self.mu.unlock();
+        }
+    }
+
+    pub fn wlock(self: *RwLock) void {
+        self.mu.lock();
+        while (true) {
+            const s = self.state.load(.acquire);
+            if (s == 0 or s == waiting_bit) {
+                if (self.state.cmpxchgWeak(s, writer_bit, .acquire, .monotonic) == null) {
+                    self.mu.unlock();
+                    return;
+                }
+                continue;
+            }
+            if ((s & waiting_bit) == 0) {
+                _ = self.state.fetchOr(waiting_bit, .monotonic);
+            }
+            self.cv.wait(&self.mu);
+        }
+    }
+
+    pub fn wunlock(self: *RwLock) void {
+        self.mu.lock();
+        _ = self.state.fetchAnd(~writer_bit, .release);
+        self.cv.broadcast();
+        self.mu.unlock();
+    }
+
+    /// Alias so existing callers of `lock()`/`unlock()` take the exclusive lock.
+    pub fn lock(self: *RwLock) void {
+        self.wlock();
+    }
+    pub fn unlock(self: *RwLock) void {
+        self.wunlock();
+    }
+};
+
 pub const Cond = struct {
     raw: c.pthread_cond_t = .{},
     pub fn wait(self: *Cond, m: *Mutex) void {
@@ -273,6 +346,7 @@ pub fn cloneFd(src: Fd, dst_dir: Fd, dst: [:0]const u8) Error!void {
 
 const AttrList = extern struct { count: u16 = 5, reserved: u16 = 0, common: u32 = 0, vol: u32 = 0, dir: u32 = 0, file: u32 = 0, fork: u32 = 0 };
 extern "c" fn getattrlistat(dir: c_int, path: [*:0]const u8, list: *const AttrList, buf: *anyopaque, size: usize, options: c_ulong) c_int;
+extern "c" fn getattrlistbulk(dir: c_int, list: *const AttrList, buf: *anyopaque, size: usize, options: u64) c_int;
 /// Bytes that deleting this file would give back. Null when the volume cannot say.
 pub fn privateBytes(dir: Fd, path: [:0]const u8) ?u64 {
     var out: [12]u8 = undefined;
@@ -280,6 +354,116 @@ pub fn privateBytes(dir: Fd, path: [:0]const u8) ?u64 {
     if (getattrlistat(dir, path.ptr, &list, &out, out.len, 0x21) != 0) return null; // NOFOLLOW | ATTR_CMN_EXTENDED
     return std.math.cast(u64, std.mem.readInt(i64, out[4..12], .little));
 }
+
+/// Bulk directory scan on macOS using `getattrlistbulk(2)`: yields name, type, allocated bytes, and
+/// APFS private bytes for hundreds of entries per syscall.
+pub const BulkIter = struct {
+    fd: Fd,
+    buf: [32 * 1024]u8 = undefined,
+    pos: usize = 0,
+    left: usize = 0,
+    done: bool = false,
+
+    pub const Item = struct {
+        name: [:0]const u8,
+        is_dir: bool,
+        alloc_bytes: ?u64,
+        private_bytes: ?u64,
+    };
+
+    const req = AttrList{
+        // ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE
+        .common = 0x8000_0000 | 0x0000_0001 | 0x0000_0008,
+        // ATTR_FILE_ALLOCSIZE
+        .file = 0x0000_0004,
+        // ATTR_CMNEXT_PRIVATESIZE (with FSOPT_ATTR_CMN_EXTENDED)
+        .fork = 0x0000_0008,
+    };
+
+    pub fn init(dir: Fd, path: [:0]const u8) Error!BulkIter {
+        return .{ .fd = try openDir(dir, path) };
+    }
+
+    /// Borrow an already-open directory descriptor (caller closes it; do not call `deinit`).
+    pub fn resetFd(self: *BulkIter, fd: Fd) void {
+        self.fd = fd;
+        self.pos = 0;
+        self.left = 0;
+        self.done = false;
+    }
+
+    pub fn deinit(self: *BulkIter) void {
+        close(self.fd);
+    }
+
+    pub fn next(self: *BulkIter) ?Item {
+        while (true) {
+            if (self.left == 0) {
+                if (self.done) return null;
+                // FSOPT_NOFOLLOW (0x01) | FSOPT_ATTR_CMN_EXTENDED (0x20)
+                const n = getattrlistbulk(self.fd, &req, &self.buf, self.buf.len, 0x21);
+                if (n <= 0) {
+                    self.done = true;
+                    return null;
+                }
+                self.pos = 0;
+                self.left = @intCast(n);
+            }
+            if (self.pos + 24 > self.buf.len) {
+                self.left = 0;
+                self.done = true;
+                return null;
+            }
+            const start = self.pos;
+            const entry_len = std.mem.readInt(u32, self.buf[start..][0..4], .little);
+            if (entry_len < 24 or start + entry_len > self.buf.len) {
+                self.left = 0;
+                self.done = true;
+                return null;
+            }
+            self.pos = start + entry_len;
+            self.left -= 1;
+
+            const ret_common = std.mem.readInt(u32, self.buf[start + 4 ..][0..4], .little);
+            const ret_file = std.mem.readInt(u32, self.buf[start + 16 ..][0..4], .little);
+            const ret_fork = std.mem.readInt(u32, self.buf[start + 20 ..][0..4], .little);
+            var cur = start + 24;
+
+            var name: [:0]const u8 = "";
+            if (ret_common & 0x0000_0001 != 0) {
+                if (cur + 8 > start + entry_len) continue;
+                const off = std.mem.readInt(i32, self.buf[cur..][0..4], .little);
+                const nlen = std.mem.readInt(u32, self.buf[cur + 4 ..][0..4], .little);
+                if (off < 0 or nlen == 0) continue;
+                const ns = cur + @as(usize, @intCast(off));
+                if (ns + nlen > start + entry_len) continue;
+                name = self.buf[ns .. ns + nlen - 1 :0];
+                cur += 8;
+            }
+            var is_dir = false;
+            if (ret_common & 0x0000_0008 != 0) {
+                if (cur + 4 > start + entry_len) continue;
+                const obj_type = std.mem.readInt(u32, self.buf[cur..][0..4], .little);
+                is_dir = (obj_type == 2); // VDIR
+                cur += 4;
+            }
+            var alloc_bytes: ?u64 = null;
+            if (ret_file & 0x0000_0004 != 0) {
+                if (cur + 8 > start + entry_len) continue;
+                alloc_bytes = std.math.cast(u64, std.mem.readInt(i64, self.buf[cur..][0..8], .little));
+                cur += 8;
+            }
+            var priv_bytes: ?u64 = null;
+            if (ret_fork & 0x0000_0008 != 0) {
+                if (cur + 8 > start + entry_len) continue;
+                priv_bytes = std.math.cast(u64, std.mem.readInt(i64, self.buf[cur..][0..8], .little));
+                cur += 8;
+            }
+            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return .{ .name = name, .is_dir = is_dir, .alloc_bytes = alloc_bytes, .private_bytes = priv_bytes };
+        }
+    }
+};
 
 extern "c" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) c_int;
 /// Run the calling thread after everything a person waits for.
@@ -449,10 +633,13 @@ pub const DirIter = struct {
 /// Delete a directory tree that this process owns. Refuses to leave the volume of `path`.
 pub fn removeTree(dir: Fd, path: [:0]const u8) Error!void {
     const st = stat(dir, path) catch |e| return if (e == error.NotFound) {} else e;
-    try removeTreeOn(dir, path, st.dev, 0);
+    try removeTreeOn(dir, path, st.dev, 0, c.DT.UNKNOWN);
 }
 
-fn removeTreeOn(dir: Fd, path: [:0]const u8, dev: @TypeOf(@as(Stat, undefined).dev), depth: usize) Error!void {
+fn removeTreeOn(dir: Fd, path: [:0]const u8, dev: @TypeOf(@as(Stat, undefined).dev), depth: usize, known_kind: u8) Error!void {
+    if (known_kind != c.DT.UNKNOWN and known_kind != c.DT.DIR) {
+        return unlink(dir, path) catch |e| if (e == error.NotFound) {} else e;
+    }
     const st = stat(dir, path) catch |e| return if (e == error.NotFound) {} else e;
     if (st.dev != dev) return error.CrossDevice;
     if (st.mode & c.S.IFMT != c.S.IFDIR) return unlink(dir, path);
@@ -466,11 +653,14 @@ fn removeTreeOn(dir: Fd, path: [:0]const u8, dev: @TypeOf(@as(Stat, undefined).d
         var any = false;
         while (it.next()) |e| {
             any = true;
-            try removeTreeOn(fd, e.name, dev, depth + 1);
+            try removeTreeOn(fd, e.name, dev, depth + 1, e.kind);
         }
-        if (!any) break;
+        rmdir(dir, path) catch |e| {
+            if (e == error.NotEmpty and any) continue;
+            return e;
+        };
+        return;
     }
-    try rmdir(dir, path);
 }
 
 extern "c" fn flock(fd: c_int, op: c_int) c_int;
@@ -499,7 +689,8 @@ pub fn openPaths(gpa: std.mem.Allocator, root: []const u8) error{OutOfMemory}![]
     };
     const pids = try gpa.alloc(c_int, 16 << 10);
     defer gpa.free(pids);
-    const got = proc_listpids(1, 0, pids.ptr, @intCast(pids.len * 4)); // PROC_ALL_PIDS
+    // Only processes owned by this user can hold open files or cwd inside our 0700 mount.
+    const got = proc_listpids(4, c.getuid(), pids.ptr, @intCast(pids.len * 4)); // PROC_UID_ONLY
     const FdInfo = extern struct { fd: i32, kind: u32 };
     const fds = try gpa.alloc(FdInfo, 8 << 10);
     defer gpa.free(fds);
@@ -764,6 +955,41 @@ test "atomic replace, clone, recursive removal and child processes" {
     const f = try run(gpa, &.{ "sh", "-c", "exit 3" }, "", 10, .{});
     defer gpa.free(f.stdout);
     try std.testing.expectEqual(@as(u32, 3), f.code);
+
+    // Verify BulkIter matches stat/privateBytes on regular, cloned, and subdir entries.
+    var big_buf: [8192]u8 = @splat('Z');
+    try writeFileAtomic(dir, "a/b/big", &big_buf, 0o644, false);
+    try clone(dir, "a/b/big", dir, "a/b/big_clone");
+    var bi = try BulkIter.init(dir, "a/b");
+    defer bi.deinit();
+    var saw_c = false;
+    var saw_big = false;
+    var saw_clone = false;
+    while (bi.next()) |it| {
+        if (std.mem.eql(u8, it.name, "c")) {
+            try std.testing.expect(it.is_dir);
+            saw_c = true;
+        } else if (std.mem.eql(u8, it.name, "big")) {
+            try std.testing.expect(!it.is_dir);
+            try std.testing.expect(it.alloc_bytes != null and it.alloc_bytes.? > 0);
+            if (privateBytes(dir, "a/b/big")) |pb| try std.testing.expectEqual(pb, it.private_bytes.?);
+            saw_big = true;
+        } else if (std.mem.eql(u8, it.name, "big_clone")) {
+            try std.testing.expect(!it.is_dir);
+            if (privateBytes(dir, "a/b/big_clone")) |pb| try std.testing.expectEqual(pb, it.private_bytes.?);
+            saw_clone = true;
+        }
+    }
+    try std.testing.expect(saw_c and saw_big and saw_clone);
+
+    // Verify RwLock shared + exclusive transitions.
+    var rw = RwLock{};
+    rw.rlock();
+    rw.rlock();
+    rw.runlock();
+    rw.runlock();
+    rw.wlock();
+    rw.wunlock();
 }
 
 pub const Statfs = extern struct {

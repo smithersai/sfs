@@ -67,11 +67,17 @@ const Walk = struct {
         const items = try fs.list(dir);
         const names = try w.a.alloc([]const u8, items.len);
         for (names, items) |*n, i| n.* = try w.a.dupe(u8, i.name);
+        // Track head entries already seen during the listing pass so we skip redundant `resolve`s.
+        var seen_head: ?std.DynamicBitSetUnmanaged = if (head) |t| try std.DynamicBitSetUnmanaged.initEmpty(w.a, t.entries.len) else null;
         for (names) |name| {
             if (dir.kind == .branch and std.mem.eql(u8, name, ".git")) continue;
             const ch = try fs.resolve(dir, name);
             if (!ch.visible()) continue;
             const h = if (head) |t| t.get(name, false) else null;
+            if (h) |he| if (seen_head) |*sh| {
+                const idx: usize = (@intFromPtr(he) - @intFromPtr(head.?.entries.ptr)) / @sizeOf(tree.Entry);
+                sh.set(idx);
+            };
             if (h == null and fs_mod.isNoiseName(name)) continue;
             const p = try w.path(dir, name);
             if (ch.kind() == .dir) {
@@ -100,8 +106,9 @@ const Walk = struct {
                 if (!mode_ok or @as(u64, @intCast(@max(st.size, 0))) != e.size) try w.edit(p) else try w.check.append(w.a, .{ .path = p, .st = st, .want = e.oid });
             } else if (!mode_ok or !std.mem.eql(u8, &ch.low.?.oid, &e.oid)) try w.edit(p);
         }
-        if (head) |t| for (t.entries) |e| {
+        if (head) |t| for (t.entries, 0..) |e, idx| {
             if (e.kind == .submodule) continue;
+            if (seen_head) |sh| if (sh.isSet(idx)) continue;
             if ((try fs.resolve(dir, e.name)).visible()) {
                 // On a volume that ignores case, one of two such names always shows as the other.
                 continue;
@@ -160,26 +167,37 @@ pub fn rebuildable(fs: *Fs, dir: *Node, name: []const u8) fs_mod.Error!bool {
     return false;
 }
 
+pub const Options = struct {
+    /// Skip SHA-1 hashing of local files matching head size (used when only `rebuildable` is needed).
+    skip_hash: bool = false,
+};
+
 /// Compare a branch folder with `head`, a tree. `slot` holds the branch while its folder exists and
 /// is read under the engine's lock, which this takes itself. `exclude` is ignore rules that apply
 /// to every project.
 pub fn run(gpa: std.mem.Allocator, fs: *Fs, slot: *const ?*Branch, head: ?Oid, exclude: []const u8) (fs_mod.Error || error{Gone})!Result {
+    return runWithOptions(gpa, fs, slot, head, exclude, .{});
+}
+
+pub fn runWithOptions(gpa: std.mem.Allocator, fs: *Fs, slot: *const ?*Branch, head: ?Oid, exclude: []const u8, opts: Options) (fs_mod.Error || error{Gone})!Result {
     while (true) {
         var r = Result{ .arena = std.heap.ArenaAllocator.init(gpa) };
         errdefer r.deinit();
         var w = Walk{ .fs = fs, .b = undefined, .a = r.arena.allocator(), .r = &r, .ignore = core.ignore.Set.init(gpa), .exclude = exclude };
         defer w.ignore.deinit();
-        fs.mu.lock();
+        fs.mu.rlock();
         w.b = slot.* orelse {
-            fs.mu.unlock();
+            fs.mu.runlock();
             return error.Gone;
         };
+        w.b.mu.lock();
         const err: ?(fs_mod.Error || error{TooMany}) = if (start(&w, head)) null else |e| e;
-        r.clock = w.b.clock;
-        const need = fs.need;
+        r.clock = w.b.edit_clock;
+        const need = fs.pendingNeed();
         // The folder may be removed while its files are hashed.
         const upper = c.dup(w.b.upper);
-        fs.mu.unlock();
+        w.b.mu.unlock();
+        fs.mu.runlock();
         defer sys.close(upper);
         if (err) |e| switch (e) {
             error.TooMany => return r,
@@ -194,9 +212,11 @@ pub fn run(gpa: std.mem.Allocator, fs: *Fs, slot: *const ?*Branch, head: ?Oid, e
             },
             else => |k| return @errorCast(k),
         };
-        for (w.check.items) |k| {
-            const a = r.arena.allocator();
-            if (holds(upper, k)) try r.copies.append(a, .{ .path = k.path, .st = k.st, .oid = k.want }) else try r.edits.append(a, k.path);
+        if (!opts.skip_hash) {
+            for (w.check.items) |k| {
+                const a = r.arena.allocator();
+                if (holds(upper, k)) try r.copies.append(a, .{ .path = k.path, .st = k.st, .oid = k.want }) else try r.edits.append(a, k.path);
+            }
         }
         return r;
     }
@@ -217,15 +237,17 @@ fn holds(upper: sys.Fd, k: Candidate) bool {
     }
     const fd = sys.open(upper, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return false;
     defer sys.close(fd);
+    const size: u64 = @intCast(@max(k.st.size, 0));
     var h = std.crypto.hash.Sha1.init(.{});
-    h.update(std.fmt.bufPrint(&buf, "blob {d}\x00", .{k.st.size}) catch return false);
+    h.update(std.fmt.bufPrint(&buf, "blob {d}\x00", .{size}) catch return false);
     var off: u64 = 0;
-    while (true) {
-        const n = sys.preadAll(fd, &buf, off) catch return false;
+    while (off < size) {
+        const want: usize = @intCast(@min(buf.len, size - off));
+        const n = sys.preadAll(fd, buf[0..want], off) catch return false;
         if (n == 0) break;
         h.update(buf[0..n]);
         off += n;
     }
     const now = sys.fstat(fd) catch return false;
-    return now.ino == k.st.ino and std.mem.eql(u8, &h.finalResult(), &k.want);
+    return off == size and now.ino == k.st.ino and std.mem.eql(u8, &h.finalResult(), &k.want);
 }

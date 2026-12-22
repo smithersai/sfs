@@ -33,25 +33,25 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `src/bench.zig` Encoded fixtures outlive timed decodes. Release temporary manifests and WAL buffers per iteration.
 - [ARG] `src/ignore_oracle.zig` Input and verdict buffers live for the whole process. Each case releases its rule set before the next is read.
 - [ARG] `src/fuzz.zig` Disk spill adapter borrows the store. Destroy replay overlays before store teardown and free oracle buffers independently. Workspace fuzzers remove their own directories.
-- [TEST] `src/ws/sys.zig` Descriptors belong to the caller that opened them. Directory iterators and spawned children are released by deinit and wait. File reads return one owned slice.
-- [FUZZ] `src/ws/tree.zig` A tree owns one block holding its entries, names and index. The decoder owns partial levels until deinit and hands finished trees to the sink, which copies them.
-- [TEST] `src/ws/cache.zig` The cache owns its directory descriptor and in-memory index. Contents cross to the caller as descriptors the caller closes. Restart, corruption and eviction run under the testing allocator.
+- [TEST] `src/ws/sys.zig` Descriptors belong to the caller that opened them. Directory and bulk iterators (`DirIter`, `BulkIter`) and spawned children are released by deinit and wait. File reads return one owned slice.
+- [FUZZ] `src/ws/tree.zig` A tree owns one block holding its `gitOrder`-sorted entries, names and index. The decoder owns partial levels until deinit and hands finished trees to the sink, which copies them.
+- [TEST] `src/ws/cache.zig` The cache owns its directory descriptor, slot/LRU arrays, free list, in-flight `evicting` map and hash index, all freed at deinit. Contents cross to the caller as descriptors the caller closes; evicted paths unlink outside `mu` while tracked in `evicting`. Restart, corruption and eviction run under the testing allocator.
 - [TEST] `src/ws/fetch.zig` A flight is freed by its completion, or by the background queue when that still names it. Stop joins every thread, then frees what either still names and fails its waiters. Waiters own their own contexts.
-- [FUZZ] `src/ws/fs.zig` Node names live in one arena until teardown. Directory state, listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by dropDir, freeGhost, freeBranch or deinit. Every returned descriptor is closed by the caller.
+- [FUZZ] `src/ws/fs.zig` Root/project names live in the engine arena and per-branch inner nodes, names, child maps, hardlink maps, change logs and bounded 64-slot open write FD caches live on each branch until freeBranch or deinit. Directory state (including authoritative `local` entries), listings, change paths, trees, in-memory attribute files and pending folder requests are heap-owned and released by localDel, dropDir, freeGhost, freeBranch or deinit. Settled records identify nodes by `(branch_slot, node_id)` rather than raw pointers. Every returned descriptor is closed by the caller or returned to the branch cache.
 - [FUZZ] `src/ws/fs_test.zig` The model owns every path and contents it holds. Each rig stops its threads and removes its own directory.
 - [FUZZ] `src/ws/undo.zig` Parsed records borrow the log bytes. Undo holds no memory and closes each descriptor in the step that opened it.
-- [ARG] `src/ws/localgit.zig` Idle Git processes are pooled under a lock and waited for at deinit. An unhealthy one is reaped at once. Reply buffers are freed on every exit.
+- [ARG] `src/ws/localgit.zig` Idle `cat-file --batch` and `--batch-check` Git processes are pooled under a lock and waited for at deinit. An unhealthy one is reaped at once. Streamed `ls-tree` arenas and reply buffers are freed on every exit.
 - [ARG] `src/ws/mod.zig` Reexports the workspace modules and owns nothing. Test imports run each module under the testing allocator.
-- [FUZZ] `src/ws/nfs.zig` A request owns its bytes until answered; a parked one is handed to the fetcher and comes back through the queue exactly once. Connections are counted by the server and by each request. Descriptors close in the operation that opened them.
+- [FUZZ] `src/ws/nfs.zig` A request owns its bytes until answered; a parked one is handed to the fetcher and comes back through the queue exactly once. Connections are counted by the server and by each request. Read replies clamp allocation to remaining file bytes, and descriptors close or return to the branch write cache in the operation that borrowed them.
 - [ARG] `src/ws/mount.zig` Arguments are built in stack buffers. The kernel mount table copy is freed after the search. The mount itself belongs to the caller until detach.
-- [ARG] `src/ws/dedup.zig` The hash buffer is on the stack. Each settled file is one descriptor, closed by step. Temporary pool files are removed on every path that does not rename them into place.
-- [ARG] `src/ws/git.zig` Git output is returned to the caller, who frees it; a failed run frees its own. IndexWriter owns both buffers until deinit. Argument lists are freed after the child exits.
-- [TEST] `src/ws/scan.zig` A result owns one arena that holds every list and path, freed by deinit or by the failed walk. Paths borrowed by the caller expire with it. Descriptors close in the step that opened them.
+- [ARG] `src/ws/dedup.zig` The hash and bulk-sweep buffers are on the stack. Each settled file is one descriptor, closed by step. Sharded pool subdirectories close per bucket and temporary pool files are removed on every path that does not rename them into place.
+- [ARG] `src/ws/git.zig` Git output is returned to the caller, who frees it; a failed run frees its own. IndexWriter owns its output, directory record and name buffers until deinit. Argument lists are freed after the child exits.
+- [TEST] `src/ws/scan.zig` A result owns one arena that holds every list, bitset and path, freed by deinit or by the failed walk. Paths borrowed by the caller expire with it. Descriptors close in the step that opened them.
 - [TEST] `src/ws/hubapi.zig` The client owns the sign-in token and wipes it at deinit. Each answer is parsed into the caller's arena, and a refusal is copied into fixed buffers. The testing allocator covers paths and refusals.
-- [TEST] `src/ws/workspace.zig` Folders and interned text live in one arena until destroy, so background threads may keep them. Snapshots and issues own their own arenas and are replaced under the lock. A cloud connection is counted and closed by its last user. stopWork joins every thread before destroy frees anything.
+- [TEST] `src/ws/workspace.zig` Folders and interned text live in one arena until destroy, so background threads may keep them. Snapshots, issues and settled trash-size keys are freed on replacement, discard, restore or destroy. Iterative weighing uses a scoped arena and holds at most two directory descriptors; off-lock `pruneUndo` and `noteUse` close duplicated descriptors and unlink aborted temp logs on every exit. A cloud connection is counted and closed by its last user. stopWork joins every thread before destroy frees anything.
 - [TEST] `src/ws/workspace_test.zig` Each case owns its workspace and scratch directory, steps the background work itself and tears both down under the testing allocator.
 - [ARG] `src/ws/daemon.zig` One request owns one arena and one descriptor, closed when its thread ends. The lock file, control socket and mount belong to serve, which removes the mount in a child process before it stops the workspace. Request lines may hold a token and are wiped.
-- [ARG] `src/ws/cli.zig` The process arena owns every reply until exit. A token is read from the environment or standard input and is never placed in an argument list.
+- [ARG] `src/ws/cli.zig` The process arena owns every reply until exit; `fsmonitor-query` resolves its control socket in stack buffers and closes the socket on exit. A token is read from the environment or standard input and is never placed in an argument list.
 
 ```text
 build.zig 619f45d89c97900ab4d57f12bb1c77c0e948eea5815ea6cb8aa03516afe58117
@@ -80,23 +80,23 @@ src/nfs/server.zig c7dc6ff770ffabb38773404e63d9999528569c552902f5f5469dae4a6f827
 src/root.zig b1db9b955fc1225d6ae0e309ed74afaccb8f02fa06953870a5164b6037ed4fa7
 src/secret.zig 53ab12eb0a2ad4acd126c3fbb142b4093cbee2326479cdf34b2e4689f40b733b
 src/wasm.zig e5f31bacdc3c5e1e868f0a6bd9e54cb7ac76a5a7a280c672375b339833856f86
-src/ws/cache.zig ed3b44e77a20134c47653d6c46eb2cbdf6289d01f14baa1e0091bf0cf9b14863
-src/ws/cli.zig c5517806c2c04d30899ce92c6ab37380bf5447f582cc4b72573bbb2cafe15d4b
+src/ws/cache.zig f750974b37af12fd586505d973587b0a83382402dbb91df989cf9deae084d4cc
+src/ws/cli.zig 98b32e76d8568a6814c7ad0d37cb42f3299b29695a73de97442f6ef03981013b
 src/ws/daemon.zig d158baa6e64f9d28ea2972cf064752b3a40dae11ac4dae92fce67fe4e3b37c64
-src/ws/dedup.zig b75d99c49a03ceefcd7f2ac98e04ac4b7a64bbd613d763357ce14cbcd6c97d4f
+src/ws/dedup.zig aedfd0a2d349036f8c48d8ad9c6e5d63366c58e9e194db7475ba8285ed5e42f3
 src/ws/fetch.zig 91e7ad75aeec509c62285115027b47813c168a01225a4ea7019e1b82fb080fd3
-src/ws/fs.zig 79b6415e154351e22032b72e2fbb9ed689eb8d420891915a15af140b56de1c63
-src/ws/fs_test.zig 2c76b7f88a9ce60c0da7403a2ab8ac73e52c7acb41d6d56aa2292ddbb0f19780
-src/ws/git.zig 318e61c9ab6d080cacdb3ad6ff4952e232aee3b0e268eec9df91096ca600682c
+src/ws/fs.zig d386023ecd64cc37e0100fe3453514647ea141fb3e131a559a0f4601ae123b0a
+src/ws/fs_test.zig ed99d9747d55d7af4251c6909f3967443cb1f2e66e2764d4d5f13f6bfd76e48b
+src/ws/git.zig a6d1e2791c28f3962b3aeee8c08c0b6514741134d1a17532b9535c57c86d7f63
 src/ws/hubapi.zig 3b2215c1f996dea809f929082404a3b8d0077da4a8e703157b60f834cd675cdd
-src/ws/localgit.zig ff7bb2494291d3a30e75fefc0cc6b95df3b935faf786b7ea9e28be6360661097
+src/ws/localgit.zig 19cdba779cde772e979dfec1cefb5adbc40a2c3a503842db55a4d750406f0908
 src/ws/mod.zig d3ef23781bb728d2decfd9239f3eddbc84358d788348b0709ee365f6c49843cc
-src/ws/mount.zig 8d040e6191ee1fbc98ec655d4920b87d1494959ad67c00f9f0ea3a137885e905
-src/ws/nfs.zig e5928cffb5ceeed2ebae7dc63fbf9a331367c9512384ab485db59cb5daf68f1f
-src/ws/scan.zig 058692a0d6bcd244e6b8589faefedafc642657287f68f8b265e89a81eea17d03
-src/ws/sys.zig 2b42bd184c30e9a94419bd2a7508a839e87cf94d957befcdc9364b25973db13b
-src/ws/tree.zig 50f124645c8d0fe35af3dec9daf27c1ff488550e1bb1268e633e86a913127ec4
+src/ws/mount.zig 5f6c807594eaaec72e6d413f8ca94255181b3730b00730da4271e8089aa77807
+src/ws/nfs.zig 13f59e9aecf6940e7d58d71ab1d9fa88c52f7f50dcd51fd26fc87a81dedde276
+src/ws/scan.zig b19d5022c3a05a5be7d5bc82ccea6b40992d79d8673d1847708b81672d243ef8
+src/ws/sys.zig bbe6b5061ddd27eaf1148330d13875f2c55c062a0ecf044f02eb2d4492974e2f
+src/ws/tree.zig d94cff37a42184df4ce4b7c5656bf98e917b2c7d2a843535a440e5acae88d9cf
 src/ws/undo.zig 3ff6262d7c373d83b95e41b5de4df770fbc34bc96a6ea12f2ca93aead0695062
-src/ws/workspace.zig ccdc6cbab4d19205cccd956b16f131d41d8df368fb2b812d031af4cf81fdac11
-src/ws/workspace_test.zig c749a01f3849dcff995eaf5fea86fb3e22ec427bdf197359688ec46c7552a944
+src/ws/workspace.zig 428d7bb429f1f6d1a0a0b2cde41f3b213ba561669b33704dd3f7dde2c3658f2b
+src/ws/workspace_test.zig 7cfb727cd983b5ebb7b5923c4fd5e79155f1d0377178b25ff082f990274bd4e8
 ```

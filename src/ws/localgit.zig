@@ -13,15 +13,87 @@ pub const LocalGit = struct {
     gpa: std.mem.Allocator,
     git_dir: []const u8,
     mu: sys.Mutex = .{},
-    idle: std.ArrayListUnmanaged(sys.Child) = .empty,
+    idle: std.ArrayListUnmanaged(Worker) = .empty,
+    idle_check: std.ArrayListUnmanaged(Worker) = .empty,
+
+    const Worker = struct {
+        child: sys.Child,
+        buf: []u8,
+        pos: usize = 0,
+        end: usize = 0,
+
+        const buf_size = 64 << 10;
+
+        fn init(gpa: std.mem.Allocator, child: sys.Child) error{OutOfMemory}!Worker {
+            return .{ .child = child, .buf = try gpa.alloc(u8, buf_size) };
+        }
+        fn deinit(self: *Worker, gpa: std.mem.Allocator, kill_first: bool) void {
+            if (kill_first) self.child.kill();
+            _ = self.child.wait();
+            gpa.free(self.buf);
+        }
+        fn fill(self: *Worker) bool {
+            self.pos = 0;
+            self.end = 0;
+            if (!sys.waitReadable(self.child.stdout, patience_ms)) return false;
+            while (true) {
+                const r = c.read(self.child.stdout, self.buf.ptr, self.buf.len);
+                if (r < 0 and std.posix.errno(r) == .INTR) continue;
+                if (r <= 0) return false;
+                self.end = @intCast(r);
+                return true;
+            }
+        }
+        fn readLine(self: *Worker, out: []u8) ?[]const u8 {
+            var n: usize = 0;
+            while (n < out.len) {
+                if (self.pos == self.end and !self.fill()) return null;
+                const avail = self.buf[self.pos..self.end];
+                if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
+                    if (n + nl > out.len) return null;
+                    @memcpy(out[n..][0..nl], avail[0..nl]);
+                    self.pos += nl + 1;
+                    return out[0 .. n + nl];
+                }
+                if (n + avail.len > out.len) return null;
+                @memcpy(out[n..][0..avail.len], avail);
+                n += avail.len;
+                self.pos = self.end;
+            }
+            return null;
+        }
+        fn readFull(self: *Worker, dst: []u8) bool {
+            var n: usize = 0;
+            while (n < dst.len) {
+                if (self.pos < self.end) {
+                    const take = @min(dst.len - n, self.end - self.pos);
+                    @memcpy(dst[n..][0..take], self.buf[self.pos..][0..take]);
+                    self.pos += take;
+                    n += take;
+                    continue;
+                }
+                // Read large payloads directly without double-buffering through `self.buf`.
+                if (dst.len - n >= self.buf.len) {
+                    if (!sys.waitReadable(self.child.stdout, patience_ms)) return false;
+                    const r = c.read(self.child.stdout, dst.ptr + n, dst.len - n);
+                    if (r < 0 and std.posix.errno(r) == .INTR) continue;
+                    if (r <= 0) return false;
+                    n += @intCast(r);
+                } else if (!self.fill()) return false;
+            }
+            return true;
+        }
+    };
 
     pub fn provider(self: *LocalGit) fetch.Provider {
         return .{ .ctx = self, .vt = &.{ .list = list, .blobs = blobs } };
     }
 
     pub fn deinit(self: *LocalGit) void {
-        for (self.idle.items) |*p| _ = p.wait();
+        for (self.idle.items) |*w| w.deinit(self.gpa, false);
         self.idle.deinit(self.gpa);
+        for (self.idle_check.items) |*w| w.deinit(self.gpa, false);
+        self.idle_check.deinit(self.gpa);
     }
 
     /// Git must never reach out to a network, a pager or a person from here.
@@ -29,27 +101,132 @@ pub const LocalGit = struct {
 
     fn list(ctx: *anyopaque, oid: Oid, deep: bool, sink: tree.Sink) fetch.Error!void {
         const self: *LocalGit = @ptrCast(@alignCast(ctx));
+        if (!deep) return self.listOne(oid, sink);
+        return self.listDeep(oid, sink);
+    }
+
+    /// Single-directory listing served directly from pooled `git cat-file --batch` and
+    /// `--batch-check=%(objectsize)` workers: zero process spawns per directory.
+    fn listOne(self: *LocalGit, oid: Oid, sink: tree.Sink) fetch.Error!void {
+        var raw: std.ArrayListUnmanaged(u8) = .empty;
+        defer raw.deinit(self.gpa);
+        {
+            var w = self.acquireBatch() catch return error.Io;
+            var healthy = false;
+            defer self.releaseBatch(&w, healthy);
+            var req: [41]u8 = undefined;
+            req[0..40].* = tree.oidHex(oid);
+            req[40] = '\n';
+            sys.writeAll(w.child.stdin, &req) catch return error.Io;
+            var hdr: [256]u8 = undefined;
+            const line = w.readLine(&hdr) orelse return error.Io;
+            if (std.mem.endsWith(u8, line, " missing")) {
+                healthy = true;
+                return error.NotFound;
+            }
+            var it = std.mem.splitScalar(u8, line, ' ');
+            _ = it.next();
+            const got_kind = it.next() orelse return error.Io;
+            const size = std.fmt.parseInt(usize, it.next() orelse return error.Io, 10) catch return error.Io;
+            try raw.resize(self.gpa, size + 1);
+            if (!w.readFull(raw.items)) return error.Io;
+            healthy = true;
+            if (!std.mem.eql(u8, got_kind, "tree")) return error.Corrupt;
+            raw.items.len = size;
+        }
+        // Parse raw Git tree format: `<octal mode> <name>\0<20-byte oid>`.
+        var entries: std.ArrayListUnmanaged(tree.Entry) = .empty;
+        defer entries.deinit(self.gpa);
+        var need_size: std.ArrayListUnmanaged(usize) = .empty;
+        defer need_size.deinit(self.gpa);
+        var at: usize = 0;
+        const data = raw.items;
+        while (at < data.len) {
+            const sp = std.mem.indexOfScalarPos(u8, data, at, ' ') orelse return error.Corrupt;
+            const mode = std.fmt.parseInt(u32, data[at..sp], 8) catch return error.Corrupt;
+            const nul = std.mem.indexOfScalarPos(u8, data, sp + 1, 0) orelse return error.Corrupt;
+            if (nul + 21 > data.len) return error.Corrupt;
+            const name = data[sp + 1 .. nul];
+            const child_oid: Oid = data[nul + 1 ..][0..20].*;
+            const kind: tree.Kind = switch (mode & 0o170000) {
+                0o100000 => .file,
+                0o040000 => .dir,
+                0o120000 => .symlink,
+                0o160000 => .submodule,
+                else => return error.Corrupt,
+            };
+            const idx = entries.items.len;
+            try entries.append(self.gpa, .{ .name = name, .kind = kind, .mode = mode, .size = 0, .oid = child_oid });
+            if (kind == .file or kind == .symlink) try need_size.append(self.gpa, idx);
+            at = nul + 21;
+        }
+        if (need_size.items.len > 0) {
+            var ck = self.acquireCheck() catch return error.Io;
+            var healthy = false;
+            defer self.releaseCheck(&ck, healthy);
+            var i: usize = 0;
+            while (i < need_size.items.len) {
+                const n: usize = @min(need_size.items.len - i, 128);
+                var req: [128 * 41]u8 = undefined;
+                for (need_size.items[i..][0..n], 0..) |idx, k| {
+                    req[k * 41 ..][0..40].* = tree.oidHex(entries.items[idx].oid);
+                    req[k * 41 + 40] = '\n';
+                }
+                sys.writeAll(ck.child.stdin, req[0 .. n * 41]) catch return error.Io;
+                for (need_size.items[i..][0..n]) |idx| {
+                    var hdr: [128]u8 = undefined;
+                    const line = ck.readLine(&hdr) orelse return error.Io;
+                    entries.items[idx].size = std.fmt.parseInt(u64, line, 10) catch 0;
+                }
+                i += n;
+            }
+            healthy = true;
+        }
+        try sink.treeFn(sink.ctx, oid, entries.items, data);
+    }
+
+    /// Deep listing from one `git ls-tree -r -t -l -z` run, streaming directly into `sink` without
+    /// an intermediate `SFS1` encode/decode/re-hash roundtrip.
+    fn listDeep(self: *LocalGit, oid: Oid, sink: tree.Sink) fetch.Error!void {
         const hex = tree.oidHex(oid);
-        const argv: []const []const u8 = if (deep)
-            &.{ "git", "--git-dir", self.git_dir, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", &hex }
-        else
-            &.{ "git", "--git-dir", self.git_dir, "ls-tree", "-l", "-z", "--full-tree", &hex };
+        const argv: []const []const u8 = &.{ "git", "--git-dir", self.git_dir, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", &hex };
         const r = sys.run(self.gpa, argv, "", 1 << 30, .{ .env = &env }) catch return error.Io;
         defer self.gpa.free(r.stdout);
         if (r.code != 0) return error.NotFound;
-        var page: std.ArrayListUnmanaged(u8) = .empty;
-        defer page.deinit(self.gpa);
-        const count = std.mem.count(u8, r.stdout, "\x00");
-        try tree.Writer.header(&page, self.gpa, @intCast(count), false);
+
+        const Level = struct { path: []const u8, oid: Oid, entries: std.ArrayListUnmanaged(tree.Entry) };
+        var stack: std.ArrayListUnmanaged(Level) = .empty;
+        defer {
+            for (stack.items) |*l| l.entries.deinit(self.gpa);
+            stack.deinit(self.gpa);
+        }
+        try stack.append(self.gpa, .{ .path = "", .oid = oid, .entries = .empty });
+
         var it = std.mem.splitScalar(u8, r.stdout, 0);
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            const e, const path = parseLine(line) orelse return error.Corrupt;
-            try tree.Writer.entry(&page, self.gpa, path, e);
+            var e, const path = parseLine(line) orelse return error.Corrupt;
+            const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+            const parent = if (slash) |s| path[0..s] else "";
+            const name = if (slash) |s| path[s + 1 ..] else path;
+            if (!tree.validName(name)) return error.Corrupt;
+            e.name = name;
+            while (!std.mem.eql(u8, stack.items[stack.items.len - 1].path, parent)) {
+                if (stack.items.len == 1) return error.Corrupt;
+                const top = &stack.items[stack.items.len - 1];
+                try sink.treeFn(sink.ctx, top.oid, top.entries.items, "");
+                top.entries.deinit(self.gpa);
+                stack.items.len -= 1;
+            }
+            try stack.items[stack.items.len - 1].entries.append(self.gpa, e);
+            if (e.kind == .dir) try stack.append(self.gpa, .{ .path = path, .oid = e.oid, .entries = .empty });
         }
-        var d = try tree.Decoder.init(self.gpa, oid, deep, sink);
-        defer d.deinit();
-        d.page(page.items) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Corrupt;
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            try sink.treeFn(sink.ctx, top.oid, top.entries.items, "");
+            top.entries.deinit(self.gpa);
+            stack.items.len -= 1;
+        }
     }
 
     /// `<mode> <type> <oid> <size or ->\t<path>`
@@ -70,11 +247,52 @@ pub const LocalGit = struct {
         return .{ .{ .name = "", .kind = kind, .mode = mode, .size = size, .oid = oid }, line[tab + 1 ..] };
     }
 
-    fn acquire(self: *LocalGit) !sys.Child {
+    fn acquireBatch(self: *LocalGit) !Worker {
         self.mu.lock();
-        const p = self.idle.pop();
+        const w = self.idle.pop();
         self.mu.unlock();
-        return p orelse sys.spawn(self.gpa, &.{ "git", "--git-dir", self.git_dir, "cat-file", "--batch" }, .{ .stdin = true, .env = &env });
+        if (w) |x| return x;
+        var child = try sys.spawn(self.gpa, &.{ "git", "--git-dir", self.git_dir, "cat-file", "--batch" }, .{ .stdin = true, .env = &env });
+        errdefer _ = child.wait();
+        return Worker.init(self.gpa, child);
+    }
+
+    fn releaseBatch(self: *LocalGit, w: *Worker, healthy: bool) void {
+        var keep = healthy;
+        if (keep) {
+            self.mu.lock();
+            if (self.idle.items.len < 4) {
+                self.idle.append(self.gpa, w.*) catch {
+                    keep = false;
+                };
+            } else keep = false;
+            self.mu.unlock();
+        }
+        if (!keep) w.deinit(self.gpa, !healthy);
+    }
+
+    fn acquireCheck(self: *LocalGit) !Worker {
+        self.mu.lock();
+        const w = self.idle_check.pop();
+        self.mu.unlock();
+        if (w) |x| return x;
+        var child = try sys.spawn(self.gpa, &.{ "git", "--git-dir", self.git_dir, "cat-file", "--batch-check=%(objectsize)" }, .{ .stdin = true, .env = &env });
+        errdefer _ = child.wait();
+        return Worker.init(self.gpa, child);
+    }
+
+    fn releaseCheck(self: *LocalGit, w: *Worker, healthy: bool) void {
+        var keep = healthy;
+        if (keep) {
+            self.mu.lock();
+            if (self.idle_check.items.len < 4) {
+                self.idle_check.append(self.gpa, w.*) catch {
+                    keep = false;
+                };
+            } else keep = false;
+            self.mu.unlock();
+        }
+        if (!keep) w.deinit(self.gpa, !healthy);
     }
 
     fn blobs(ctx: *anyopaque, wants: []const fetch.Want, cache: *cache_mod.BlobCache) fetch.Error!void {
@@ -83,18 +301,9 @@ pub const LocalGit = struct {
     }
 
     fn fetchAs(self: *LocalGit, kind: []const u8, wants: []const fetch.Want, cache: *cache_mod.BlobCache) fetch.Error!void {
-        var p = self.acquire() catch return error.Io;
+        var w = self.acquireBatch() catch return error.Io;
         var healthy = false;
-        defer {
-            self.mu.lock();
-            const keep = healthy and self.idle.items.len < 4;
-            if (keep) self.idle.append(self.gpa, p) catch {
-                healthy = false;
-            };
-            self.mu.unlock();
-            if (!healthy) p.kill();
-            if (!keep or !healthy) _ = p.wait();
-        }
+        defer self.releaseBatch(&w, healthy);
         var missing = false;
         var bad = false;
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
@@ -104,14 +313,14 @@ pub const LocalGit = struct {
             // Requests stay far below a pipe's capacity, so writing cannot block on unread replies.
             const n: usize = @min(wants.len - i, 128);
             var req: [128 * 41 + 8]u8 = undefined;
-            for (wants[i..][0..n], 0..) |w, k| {
-                req[k * 41 ..][0..40].* = tree.oidHex(w.oid);
+            for (wants[i..][0..n], 0..) |want, k| {
+                req[k * 41 ..][0..40].* = tree.oidHex(want.oid);
                 req[k * 41 + 40] = '\n';
             }
-            sys.writeAll(p.stdin, req[0 .. n * 41]) catch return error.Io;
-            for (wants[i..][0..n]) |w| {
+            sys.writeAll(w.child.stdin, req[0 .. n * 41]) catch return error.Io;
+            for (wants[i..][0..n]) |want| {
                 var hdr: [256]u8 = undefined;
-                const line = readLine(p.stdout, &hdr) orelse return error.Io;
+                const line = w.readLine(&hdr) orelse return error.Io;
                 if (std.mem.endsWith(u8, line, " missing")) {
                     missing = true;
                     continue;
@@ -122,12 +331,12 @@ pub const LocalGit = struct {
                 const size = std.fmt.parseInt(usize, it.next() orelse return error.Io, 10) catch return error.Io;
                 bytes.clearRetainingCapacity();
                 try bytes.resize(self.gpa, size + 1);
-                if (!readFull(p.stdout, bytes.items)) return error.Io;
+                if (!w.readFull(bytes.items)) return error.Io;
                 if (!std.mem.eql(u8, got_kind, kind)) {
                     bad = true;
                     continue;
                 }
-                cache.put(w.oid, bytes.items[0..size]) catch |e| switch (e) {
+                cache.put(want.oid, bytes.items[0..size]) catch |e| switch (e) {
                     error.Corrupt => bad = true,
                     else => return error.Io,
                 };
@@ -142,28 +351,6 @@ pub const LocalGit = struct {
     /// Git answers from local files. One that says nothing for this long never will, and somebody
     /// waits for it with a lock in hand.
     const patience_ms = 120_000;
-
-    fn readLine(fd: sys.Fd, buf: []u8) ?[]const u8 {
-        var n: usize = 0;
-        while (n < buf.len) {
-            if (n == 0 and !sys.waitReadable(fd, patience_ms)) return null;
-            if (c.read(fd, buf.ptr + n, 1) != 1) return null;
-            if (buf[n] == '\n') return buf[0..n];
-            n += 1;
-        }
-        return null;
-    }
-
-    fn readFull(fd: sys.Fd, buf: []u8) bool {
-        var n: usize = 0;
-        while (n < buf.len) {
-            if (!sys.waitReadable(fd, patience_ms)) return false;
-            const r = c.read(fd, buf.ptr + n, buf.len - n);
-            if (r <= 0) return false;
-            n += @intCast(r);
-        }
-        return true;
-    }
 };
 
 test "lists trees and streams contents from a real repository" {
@@ -216,9 +403,16 @@ test "lists trees and streams contents from a real repository" {
     var lg = LocalGit{ .gpa = gpa, .git_dir = gd };
     defer lg.deinit();
     const p = lg.provider();
-    try p.vt.list(p.ctx, tree.parseOid(hex[0..40]).?, true, .{ .ctx = &seen, .treeFn = Seen.take });
+    const root_oid = tree.parseOid(hex[0..40]).?;
+    try p.vt.list(p.ctx, root_oid, true, .{ .ctx = &seen, .treeFn = Seen.take });
     try std.testing.expectEqual(@as(usize, 3), seen.trees);
     try std.testing.expectEqual(@as(usize, 300), seen.wants.items.len);
+    // Single-directory listing (deep=false) uses the pooled cat-file worker and emits only the target tree.
+    var one = Seen{ .gpa = gpa };
+    defer one.wants.deinit(gpa);
+    try p.vt.list(p.ctx, root_oid, false, .{ .ctx = &one, .treeFn = Seen.take });
+    try std.testing.expectEqual(@as(usize, 1), one.trees);
+    try std.testing.expectEqual(@as(usize, 0), one.wants.items.len);
     var cache = cache_mod.BlobCache.init(gpa, try sys.openDir(dir, "cache"), 0);
     defer cache.deinit();
     try p.vt.blobs(p.ctx, seen.wants.items, &cache);

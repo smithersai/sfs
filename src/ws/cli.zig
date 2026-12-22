@@ -225,9 +225,28 @@ fn changes(a: std.mem.Allocator, args: []const []const u8) !u8 {
     if (args.len != 2 or !std.mem.eql(u8, args[0], "2")) return 1;
     var buf: [c.PATH_MAX]u8 = undefined;
     const cwd = std.mem.sliceTo(c.getcwd(&buf, buf.len) orelse return 1, 0);
-    const paths = daemon.Paths.find(a) catch return 1;
+    // Avoid `Paths.find()`'s two `mkdirp`+`realpath` calls on every `git status`: look up `home` directly.
+    var hbuf: [c.PATH_MAX]u8 = undefined;
+    const raw_home = if (daemon.env("SFS_HOME")) |v|
+        v
+    else blk: {
+        const user = daemon.env("HOME") orelse return 1;
+        break :blk std.fmt.bufPrint(&hbuf, "{s}/.sfs", .{user}) catch return 1;
+    };
+    const trimmed = std.mem.trimEnd(u8, raw_home, "/");
+    if (trimmed.len == 0 or trimmed[0] != '/') return 1;
+    var sbuf: [c.PATH_MAX]u8 = undefined;
+    const sock = std.fmt.bufPrint(&sbuf, "{s}/ctl.sock", .{trimmed}) catch return 1;
     // Never start a daemon from here: with none running there is no folder to ask about.
-    const fd = sys.connectUnix(try std.fmt.allocPrint(a, "{s}/ctl.sock", .{paths.home})) catch return 1;
+    const fd = sys.connectUnix(sock) catch blk: {
+        // Fall back to `realpath` if `SFS_HOME` goes through a symlink (e.g. `/tmp` -> `/private/tmp`).
+        var hzbuf: [c.PATH_MAX]u8 = undefined;
+        var rbuf: [c.PATH_MAX]u8 = undefined;
+        const hz = std.fmt.bufPrintSentinel(&hzbuf, "{s}", .{trimmed}, 0) catch return 1;
+        const rp = realpath(hz.ptr, &rbuf) orelse return 1;
+        const sock2 = std.fmt.bufPrint(&sbuf, "{s}/ctl.sock", .{std.mem.sliceTo(rp, 0)}) catch return 1;
+        break :blk sys.connectUnix(sock2) catch return 1;
+    };
     defer sys.close(fd);
     try sys.writeAll(fd, try std.json.Stringify.valueAlloc(a, daemon.Request{ .op = .changes, .target = cwd, .token = args[1] }, .{}));
     try sys.writeAll(fd, "\n");

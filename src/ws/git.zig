@@ -190,61 +190,89 @@ test "credentials leave a remote URL, addresses stay" {
 pub const IndexWriter = struct {
     gpa: std.mem.Allocator,
     out: std.ArrayListUnmanaged(u8) = .empty,
-    /// The cache-tree extension, which spares Git from hashing directories again.
-    trees: std.ArrayListUnmanaged(u8) = .empty,
+    /// Flat cache-tree directory records, emitted linearly in `finish()` (O(dirs), zero shifting).
+    dirs: std.ArrayListUnmanaged(DirRec) = .empty,
+    dir_names: std.ArrayListUnmanaged(u8) = .empty,
     count: u32 = 0,
+
+    const DirRec = struct {
+        name_off: u32,
+        name_len: u32,
+        entries: u32 = 0,
+        subdirs: u32 = 0,
+        oid: Oid = tree.zero_oid,
+    };
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!IndexWriter {
         var self = IndexWriter{ .gpa = gpa };
-        try self.out.appendSlice(gpa, "DIRC\x00\x00\x00\x02\x00\x00\x00\x00");
+        try self.out.ensureTotalCapacity(gpa, 4096);
+        self.out.appendSliceAssumeCapacity("DIRC\x00\x00\x00\x02\x00\x00\x00\x00");
         return self;
     }
 
     pub fn deinit(self: *IndexWriter) void {
         self.out.deinit(self.gpa);
-        self.trees.deinit(self.gpa);
+        self.dirs.deinit(self.gpa);
+        self.dir_names.deinit(self.gpa);
     }
 
     pub fn file(self: *IndexWriter, path: []const u8, mode: u32, size: u64, oid: Oid, mtime_ns: i64) error{OutOfMemory}!void {
-        const begin = self.out.items.len;
         const s: u32 = @truncate(@as(u64, @bitCast(@divFloor(mtime_ns, std.time.ns_per_s))));
         const ns: u32 = @intCast(@mod(mtime_ns, std.time.ns_per_s));
-        for ([_]u32{ s, ns, s, ns, 0, 0, mode, 0, 0, @truncate(size) }) |v| try self.int(&self.out, v);
-        try self.out.appendSlice(self.gpa, &oid);
+        const raw_len = 62 + path.len;
+        const pad = 8 - (raw_len % 8);
+        const total = raw_len + pad;
+        const dst = try self.out.addManyAsSlice(self.gpa, total);
+        std.mem.writeInt(u32, dst[0..4], s, .big);
+        std.mem.writeInt(u32, dst[4..8], ns, .big);
+        std.mem.writeInt(u32, dst[8..12], s, .big);
+        std.mem.writeInt(u32, dst[12..16], ns, .big);
+        @memset(dst[16..24], 0);
+        std.mem.writeInt(u32, dst[24..28], mode, .big);
+        @memset(dst[28..36], 0);
+        std.mem.writeInt(u32, dst[36..40], @truncate(size), .big);
+        dst[40..60].* = oid;
         const flags: u16 = @intCast(@min(path.len, 0xfff));
-        try self.out.appendSlice(self.gpa, &.{ @intCast(flags >> 8), @truncate(flags) });
-        try self.out.appendSlice(self.gpa, path);
-        try self.out.appendNTimes(self.gpa, 0, 8 - (self.out.items.len - begin) % 8);
+        std.mem.writeInt(u16, dst[60..62], flags, .big);
+        @memcpy(dst[62..][0..path.len], path);
+        @memset(dst[62 + path.len .. total], 0);
         self.count += 1;
     }
 
     /// Begin a directory; finish it with `endDir` once its entries are written.
-    pub fn beginDir(self: *IndexWriter, name: []const u8) error{OutOfMemory}!struct { at: usize, first: u32 } {
-        try self.trees.appendSlice(self.gpa, name);
-        try self.trees.append(self.gpa, 0);
-        // Counts are known only at the end, so leave room for the widest and close the gap then.
-        const at = self.trees.items.len;
-        try self.trees.appendNTimes(self.gpa, 0, 24 + 20);
-        return .{ .at = at, .first = self.count };
+    pub fn beginDir(self: *IndexWriter, name: []const u8) error{OutOfMemory}!struct { idx: usize, first: u32 } {
+        const name_off: u32 = @intCast(self.dir_names.items.len);
+        try self.dir_names.appendSlice(self.gpa, name);
+        const idx = self.dirs.items.len;
+        try self.dirs.append(self.gpa, .{ .name_off = name_off, .name_len = @intCast(name.len) });
+        return .{ .idx = idx, .first = self.count };
     }
 
     pub fn endDir(self: *IndexWriter, d: anytype, subdirs: u32, oid: Oid) void {
-        var b: [44]u8 = undefined;
-        const head = std.fmt.bufPrint(&b, "{d} {d}\n", .{ self.count - d.first, subdirs }) catch unreachable;
-        @memcpy(b[head.len..][0..20], &oid);
-        const len = head.len + 20;
-        @memcpy(self.trees.items[d.at..][0..len], b[0..len]);
-        const tail = self.trees.items[d.at + 44 ..];
-        std.mem.copyForwards(u8, self.trees.items[d.at + len ..][0..tail.len], tail);
-        self.trees.items.len -= 44 - len;
+        const rec = &self.dirs.items[d.idx];
+        rec.entries = self.count - d.first;
+        rec.subdirs = subdirs;
+        rec.oid = oid;
     }
 
     /// `token` is what Git will hand back when it asks what changed since this index was written.
     pub fn finish(self: *IndexWriter, token: []const u8) error{OutOfMemory}![]const u8 {
         std.mem.writeInt(u32, self.out.items[8..12], self.count, .big);
         try self.out.appendSlice(self.gpa, "TREE");
-        try self.int(&self.out, @intCast(self.trees.items.len));
-        try self.out.appendSlice(self.gpa, self.trees.items);
+        const tree_len_at = self.out.items.len;
+        try self.int(&self.out, 0);
+        const tree_start = self.out.items.len;
+        try self.out.ensureUnusedCapacity(self.gpa, self.dir_names.items.len + self.dirs.items.len * 36 + 64 + token.len);
+        for (self.dirs.items) |rec| {
+            const nm = self.dir_names.items[rec.name_off..][0..rec.name_len];
+            try self.out.appendSlice(self.gpa, nm);
+            try self.out.append(self.gpa, 0);
+            var b: [44]u8 = undefined;
+            const head = std.fmt.bufPrint(&b, "{d} {d}\n", .{ rec.entries, rec.subdirs }) catch unreachable;
+            @memcpy(b[head.len..][0..20], &rec.oid);
+            try self.out.appendSlice(self.gpa, b[0 .. head.len + 20]);
+        }
+        std.mem.writeInt(u32, self.out.items[tree_len_at..][0..4], @intCast(self.out.items.len - tree_start), .big);
         // Every entry is known to be unchanged: an empty bitmap of the ones that are not.
         try self.out.appendSlice(self.gpa, "FSMN");
         try self.int(&self.out, @intCast(4 + token.len + 1 + 4 + 20));

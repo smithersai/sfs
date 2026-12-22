@@ -61,6 +61,10 @@ const FoldContext = struct {
 };
 
 fn foldHash(name: []const u8) u64 {
+    if (name.len <= 256) {
+        var buf: [256]u8 = undefined;
+        return std.hash.Wyhash.hash(0, std.ascii.lowerString(buf[0..name.len], name));
+    }
     var h = std.hash.Wyhash.init(0);
     var buf: [64]u8 = undefined;
     var rest = name;
@@ -85,7 +89,7 @@ const FoldLookup = struct {
 pub const Tree = struct {
     arena: std.heap.ArenaAllocator,
     oid: Oid,
-    /// In `nameCookie` order.
+    /// In `gitOrder`.
     entries: []Entry,
     index: std.HashMapUnmanaged(u32, void, FoldContext, 80) = .{},
     case_collision: bool = false,
@@ -111,18 +115,18 @@ pub const Tree = struct {
         const a = self.arena.allocator();
         self.entries = try a.dupe(Entry, entries);
         var names: usize = 0;
-        for (entries) |e| names += e.name.len;
+        var sorted = true;
+        for (entries, 0..) |e, idx| {
+            names += e.name.len;
+            if (idx > 0 and sorted and !gitOrder({}, entries[idx - 1], e)) sorted = false;
+        }
         var pool = try a.alloc(u8, names);
         for (self.entries) |*e| {
             @memcpy(pool[0..e.name.len], e.name);
             e.name = pool[0..e.name.len];
             pool = pool[e.name.len..];
         }
-        std.mem.sort(Entry, self.entries, {}, struct {
-            fn lt(_: void, x: Entry, y: Entry) bool {
-                return nameCookie(x.name) < nameCookie(y.name);
-            }
-        }.lt);
+        if (!sorted) std.mem.sort(Entry, self.entries, {}, gitOrder);
         try self.index.ensureTotalCapacityContext(a, @intCast(entries.len), .{ .entries = self.entries });
         const look = FoldLookup{ .entries = self.entries };
         for (self.entries, 0..) |e, i| {

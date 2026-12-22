@@ -14,13 +14,23 @@ pub const BlobCache = struct {
     dir: sys.Fd,
     max_bytes: u64,
     mu: sys.Lock = .{},
-    map: std.AutoHashMapUnmanaged(Oid, Ent) = .{},
+    map: std.AutoHashMapUnmanaged(Oid, u32) = .{},
+    slots: std.ArrayListUnmanaged(Slot) = .empty,
+    free_slots: std.ArrayListUnmanaged(u32) = .empty,
+    /// Intrusive O(1) doubly-linked LRU list: `head` is oldest (LRU), `tail` is newest (MRU).
+    head: u32 = none,
+    tail: u32 = none,
+    /// OIDs currently being unlinked outside `mu`; prevents concurrent `put` from racing with unlink.
+    evicting: std.AutoHashMapUnmanaged(Oid, u32) = .{},
+    evicting_count: std.atomic.Value(u32) = .init(0),
+    /// Set once `adopt()` finishes indexing pre-existing cache files so `has()`/`open()` skip disk misses.
+    adopted: std.atomic.Value(bool) = .init(false),
     total: u64 = 0,
-    tick: u64 = 0,
     evicted: u64 = 0,
     corrupt: u64 = 0,
 
-    const Ent = struct { size: u64, used: u64, verified: bool };
+    const none: u32 = std.math.maxInt(u32);
+    const Slot = struct { oid: Oid, size: u64, verified: bool, prev: u32, next: u32 };
     pub const Opened = union(enum) { fd: sys.Fd, missing, unverified };
     pub const PathBuf = [48]u8;
 
@@ -30,6 +40,9 @@ pub const BlobCache = struct {
 
     pub fn deinit(self: *BlobCache) void {
         self.map.deinit(self.gpa);
+        self.slots.deinit(self.gpa);
+        self.free_slots.deinit(self.gpa);
+        self.evicting.deinit(self.gpa);
         sys.close(self.dir);
     }
 
@@ -38,13 +51,52 @@ pub const BlobCache = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ hex[0..2], hex[2..] }, 0) catch unreachable;
     }
 
+    fn linkTailLocked(self: *BlobCache, idx: u32) void {
+        const s = &self.slots.items[idx];
+        s.prev = self.tail;
+        s.next = none;
+        if (self.tail != none) {
+            self.slots.items[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    fn unlinkLocked(self: *BlobCache, idx: u32) void {
+        const s = &self.slots.items[idx];
+        if (s.prev != none) self.slots.items[s.prev].next = s.next else self.head = s.next;
+        if (s.next != none) self.slots.items[s.next].prev = s.prev else self.tail = s.prev;
+        s.prev = none;
+        s.next = none;
+    }
+
+    fn touchLocked(self: *BlobCache, idx: u32) void {
+        if (self.tail == idx) return;
+        self.unlinkLocked(idx);
+        self.linkTailLocked(idx);
+    }
+
+    fn removeKeyLocked(self: *BlobCache, oid: Oid) void {
+        if (self.map.fetchRemove(oid)) |kv| {
+            const idx = kv.value;
+            self.total -= self.slots.items[idx].size;
+            self.unlinkLocked(idx);
+            self.free_slots.append(self.gpa, idx) catch {};
+        }
+    }
+
     /// Account for files left by an earlier daemon. Slow on a large cache; call off the hot path.
     pub fn adopt(self: *BlobCache) void {
         const hex = "0123456789abcdef";
+        const Found = struct { oid: Oid, size: u64 };
+        var batch: std.ArrayListUnmanaged(Found) = .empty;
+        defer batch.deinit(self.gpa);
         for (0..256) |i| {
             const sub = [3:0]u8{ hex[i >> 4], hex[i & 15], 0 };
             var it = sys.DirIter.init(self.dir, sub[0..2 :0]) catch continue;
             defer it.deinit();
+            batch.clearRetainingCapacity();
             while (it.next()) |e| {
                 var full: [40]u8 = undefined;
                 var buf: PathBuf = undefined;
@@ -59,80 +111,132 @@ pub const BlobCache = struct {
                     continue;
                 }
                 const st = sys.stat(self.dir, path) catch continue;
+                batch.append(self.gpa, .{ .oid = oid.?, .size = @intCast(@max(st.size, 0)) }) catch {
+                    self.mu.lock();
+                    self.noteLocked(oid.?, @intCast(@max(st.size, 0)), false);
+                    self.mu.unlock();
+                };
+            }
+            if (batch.items.len > 0) {
                 self.mu.lock();
-                defer self.mu.unlock();
-                self.noteLocked(oid.?, @intCast(st.size), false);
+                for (batch.items) |f| self.noteLocked(f.oid, f.size, false);
+                self.mu.unlock();
             }
         }
+        var victims: std.ArrayListUnmanaged(Oid) = .empty;
+        defer victims.deinit(self.gpa);
         self.mu.lock();
-        defer self.mu.unlock();
-        self.evictLocked();
+        self.adopted.store(true, .release);
+        if (self.max_bytes > 0 and self.total > self.max_bytes) {
+            self.evictCollectLocked(self.max_bytes - self.max_bytes / 10, &victims);
+        }
+        self.mu.unlock();
+        self.finishUnlink(victims.items);
     }
 
     fn noteLocked(self: *BlobCache, oid: Oid, size: u64, verified: bool) void {
         const gop = self.map.getOrPut(self.gpa, oid) catch return;
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{ .size = size, .used = 0, .verified = verified };
-            self.total += size;
+        if (gop.found_existing) {
+            const idx = gop.value_ptr.*;
+            if (verified) self.slots.items[idx].verified = true;
+            self.touchLocked(idx);
+            return;
         }
-        if (verified) gop.value_ptr.verified = true;
-        self.tick += 1;
-        gop.value_ptr.used = self.tick;
+        const idx: u32 = if (self.free_slots.items.len > 0) self.free_slots.pop().? else blk: {
+            const next_idx: u32 = @intCast(self.slots.items.len);
+            self.slots.append(self.gpa, undefined) catch {
+                self.map.removeByPtr(gop.key_ptr);
+                return;
+            };
+            break :blk next_idx;
+        };
+        self.slots.items[idx] = .{ .oid = oid, .size = size, .verified = verified, .prev = none, .next = none };
+        gop.value_ptr.* = idx;
+        self.total += size;
+        self.linkTailLocked(idx);
+    }
+
+    fn waitIfEvicting(self: *BlobCache, oid: Oid) void {
+        if (self.evicting_count.load(.acquire) == 0) return;
+        while (true) {
+            self.mu.lock();
+            const busy = self.evicting.contains(oid);
+            self.mu.unlock();
+            if (!busy) return;
+            sys.sleepMs(1);
+        }
     }
 
     pub fn has(self: *BlobCache, oid: Oid) bool {
         self.mu.lock();
-        defer self.mu.unlock();
-        if (self.map.contains(oid)) return true;
+        if (self.map.contains(oid)) {
+            self.mu.unlock();
+            return true;
+        }
+        if (self.adopted.load(.acquire) or self.evicting.contains(oid)) {
+            self.mu.unlock();
+            return false;
+        }
+        self.mu.unlock();
         var buf: PathBuf = undefined;
         return sys.exists(self.dir, pathOf(&buf, oid));
     }
 
     pub fn open(self: *BlobCache, oid: Oid) Opened {
-        self.mu.lock();
-        defer self.mu.unlock();
         var buf: PathBuf = undefined;
         const path = pathOf(&buf, oid);
-        const fd = sys.open(self.dir, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch {
-            if (self.map.fetchRemove(oid)) |kv| self.total -= kv.value.size;
-            return .missing;
-        };
-        const ent = self.map.getPtr(oid);
-        if (ent == null or !ent.?.verified) {
-            sys.close(fd);
-            return .unverified;
+        self.mu.lock();
+        if (self.map.get(oid)) |idx| {
+            if (!self.slots.items[idx].verified) {
+                self.mu.unlock();
+                return .unverified;
+            }
+            self.touchLocked(idx);
+            self.mu.unlock();
+            const fd = sys.open(self.dir, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch {
+                self.mu.lock();
+                self.removeKeyLocked(oid);
+                self.mu.unlock();
+                return .missing;
+            };
+            return .{ .fd = fd };
         }
-        self.tick += 1;
-        ent.?.used = self.tick;
-        return .{ .fd = fd };
+        const done = self.adopted.load(.acquire);
+        const busy = !done and self.evicting.contains(oid);
+        self.mu.unlock();
+        if (done or busy) return .missing;
+        return if (sys.exists(self.dir, path)) .unverified else .missing;
     }
 
     /// Hash a file left by an earlier daemon. False when it was missing or wrong; it is then gone.
     pub fn verify(self: *BlobCache, oid: Oid) bool {
+        self.waitIfEvicting(oid);
         var buf: PathBuf = undefined;
         const path = pathOf(&buf, oid);
         const fd = sys.open(self.dir, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch return false;
         defer sys.close(fd);
         const st = sys.fstat(fd) catch return false;
+        const size: u64 = @intCast(@max(st.size, 0));
         var h = std.crypto.hash.Sha1.init(.{});
         var chunk: [64 * 1024]u8 = undefined;
-        h.update(std.fmt.bufPrint(&chunk, "blob {d}\x00", .{st.size}) catch unreachable);
+        h.update(std.fmt.bufPrint(&chunk, "blob {d}\x00", .{size}) catch unreachable);
         var off: u64 = 0;
-        while (true) {
-            const n = sys.preadAll(fd, &chunk, off) catch return false;
+        while (off < size) {
+            const want: usize = @intCast(@min(chunk.len, size - off));
+            const n = sys.preadAll(fd, chunk[0..want], off) catch return false;
             if (n == 0) break;
             h.update(chunk[0..n]);
             off += n;
         }
-        const good = std.mem.eql(u8, &h.finalResult(), &oid);
+        const good = off == size and std.mem.eql(u8, &h.finalResult(), &oid);
         self.mu.lock();
         defer self.mu.unlock();
         if (good) {
-            self.noteLocked(oid, @intCast(st.size), true);
+            self.noteLocked(oid, size, true);
         } else {
             self.corrupt += 1;
             sys.unlink(self.dir, path) catch {};
-            if (self.map.fetchRemove(oid)) |kv| self.total -= kv.value.size;
+            self.removeKeyLocked(oid);
         }
         return good;
     }
@@ -141,6 +245,7 @@ pub const BlobCache = struct {
     /// and is fetched again.
     pub fn put(self: *BlobCache, oid: Oid, bytes: []const u8) !void {
         if (!std.mem.eql(u8, &tree.hashObject("blob", bytes), &oid)) return error.Corrupt;
+        self.waitIfEvicting(oid);
         var buf: PathBuf = undefined;
         const path = pathOf(&buf, oid);
         sys.writeFileAtomic(self.dir, path, bytes, 0o600, false) catch |e| switch (e) {
@@ -151,47 +256,70 @@ pub const BlobCache = struct {
             },
             else => return e,
         };
+        var victims: std.ArrayListUnmanaged(Oid) = .empty;
+        defer victims.deinit(self.gpa);
         self.mu.lock();
-        defer self.mu.unlock();
         self.noteLocked(oid, bytes.len, true);
-        self.evictLocked();
+        if (self.max_bytes > 0 and self.total > self.max_bytes) {
+            self.evictCollectLocked(self.max_bytes - self.max_bytes / 10, &victims);
+        }
+        self.mu.unlock();
+        self.finishUnlink(victims.items);
     }
 
     /// Give back at least `bytes`, least recently used first. Returns what was given back.
     pub fn shrink(self: *BlobCache, bytes: u64) u64 {
+        var victims: std.ArrayListUnmanaged(Oid) = .empty;
+        defer victims.deinit(self.gpa);
         self.mu.lock();
-        defer self.mu.unlock();
         const before = self.total;
-        self.evictTo(before -| bytes);
-        return before - self.total;
+        self.evictCollectLocked(before -| bytes, &victims);
+        const freed = before - self.total;
+        self.mu.unlock();
+        self.finishUnlink(victims.items);
+        return freed;
     }
 
-    fn evictLocked(self: *BlobCache) void {
-        if (self.max_bytes == 0 or self.total <= self.max_bytes) return;
-        self.evictTo(self.max_bytes - self.max_bytes / 10);
-    }
-
-    fn evictTo(self: *BlobCache, goal: u64) void {
-        const Item = struct { oid: Oid, used: u64, size: u64 };
-        var items: std.ArrayListUnmanaged(Item) = .empty;
-        defer items.deinit(self.gpa);
-        items.ensureTotalCapacity(self.gpa, self.map.count()) catch return;
-        var it = self.map.iterator();
-        while (it.next()) |kv| items.appendAssumeCapacity(.{ .oid = kv.key_ptr.*, .used = kv.value_ptr.used, .size = kv.value_ptr.size });
-        std.mem.sort(Item, items.items, {}, struct {
-            fn lt(_: void, a: Item, b: Item) bool {
-                return a.used < b.used;
-            }
-        }.lt);
-        // Leave the newest item: the caller is about to open it.
-        for (items.items[0..items.items.len -| 1]) |i| {
-            if (self.total <= goal) break;
-            var buf: PathBuf = undefined;
-            sys.unlink(self.dir, pathOf(&buf, i.oid)) catch {};
-            _ = self.map.remove(i.oid);
-            self.total -= i.size;
+    fn evictCollectLocked(self: *BlobCache, goal: u64, out: *std.ArrayListUnmanaged(Oid)) void {
+        // Leave the newest item (`head != tail`): the caller is about to open it.
+        while (self.total > goal and self.head != none and self.head != self.tail) {
+            const idx = self.head;
+            const oid = self.slots.items[idx].oid;
+            const size = self.slots.items[idx].size;
+            self.unlinkLocked(idx);
+            _ = self.map.remove(oid);
+            self.free_slots.append(self.gpa, idx) catch {};
+            self.total -= size;
             self.evicted += 1;
+            if (self.evicting.getOrPut(self.gpa, oid)) |gop| {
+                if (out.append(self.gpa, oid)) |_| {
+                    if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+                    _ = self.evicting_count.fetchAdd(1, .release);
+                    continue;
+                } else |_| {
+                    if (!gop.found_existing) self.evicting.removeByPtr(gop.key_ptr);
+                }
+            } else |_| {}
+            // OOM fallback: unlink immediately under lock.
+            var buf: PathBuf = undefined;
+            sys.unlink(self.dir, pathOf(&buf, oid)) catch {};
         }
+    }
+
+    fn finishUnlink(self: *BlobCache, victims: []const Oid) void {
+        if (victims.len == 0) return;
+        for (victims) |oid| {
+            var buf: PathBuf = undefined;
+            sys.unlink(self.dir, pathOf(&buf, oid)) catch {};
+        }
+        self.mu.lock();
+        for (victims) |oid| {
+            if (self.evicting.getPtr(oid)) |cnt| {
+                if (cnt.* <= 1) _ = self.evicting.remove(oid) else cnt.* -= 1;
+            }
+            _ = self.evicting_count.fetchSub(1, .release);
+        }
+        self.mu.unlock();
     }
 };
 

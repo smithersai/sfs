@@ -160,6 +160,8 @@ pub const Proj = struct {
     refs_ns: [3]i64 = @splat(0),
     /// The kernel still lists the names from before.
     names_moved: std.atomic.Value(bool) = .init(false),
+    /// Under `Workspace.mu`: cached byte weights of settled (immutable) trash entries.
+    trash_sizes: std.StringHashMapUnmanaged(u64) = .{},
     want_fetch: bool = false,
     want_save: bool = false,
 
@@ -313,6 +315,9 @@ pub const Workspace = struct {
             p.open.deinit(self.gpa);
             p.hidden.deinit(self.gpa);
             p.cloud.deinit(self.gpa);
+            var tsi = p.trash_sizes.keyIterator();
+            while (tsi.next()) |k| self.gpa.free(k.*);
+            p.trash_sizes.deinit(self.gpa);
             sys.close(p.dir);
         }
         self.projects.deinit(self.gpa);
@@ -866,7 +871,7 @@ pub const Workspace = struct {
         defer self.fs.mu.unlock();
         const b = try self.fs.addBranch(p.fsp, f.folder, dir, .{ .base = base, .base_time_ns = f.base_ns, .owner = f });
         f.slot = b;
-        b.used_ms = sys.monoMs();
+        b.used_ms.store(sys.monoMs(), .monotonic);
         if (times) |t| for (t.map.keys(), t.map.values()) |k, v| try self.fs.setTime(b, k, v);
         self.mu.lock();
         defer self.mu.unlock();
@@ -911,7 +916,7 @@ pub const Workspace = struct {
         if (sys.stat(dir, "used")) |st| {
             self.fs.mu.lock();
             defer self.fs.mu.unlock();
-            f.slot.?.used_ms = sys.monoMs() - @max(0, @divFloor(sys.nowNs() - sys.specToNs(st.mtimespec), std.time.ns_per_ms));
+            f.slot.?.used_ms.store(sys.monoMs() - @max(0, @divFloor(sys.nowNs() - sys.specToNs(st.mtimespec), std.time.ns_per_ms)), .monotonic);
         } else |_| {}
     }
 
@@ -978,7 +983,8 @@ pub const Workspace = struct {
         var gb: [c.PATH_MAX]u8 = undefined;
         try sys.writeFileAtomic(dir, "upper/.git", try std.fmt.bufPrint(&gb, "gitdir: {s}/git/worktrees/{s}\n", .{ p.path, f.id }), 0o644, false);
         try sys.writeFileAtomic(dir, "used", "", 0o600, false);
-        var none = fs_mod.Branch{ .folder = "", .project = p.fsp, .dir = dir, .upper = -1, .removed = -1, .tmp = -1, .log = -1, .base = null, .base_time_ns = 0 };
+        var none = fs_mod.Branch{ .folder = "", .project = p.fsp, .dir = dir, .upper = -1, .removed = -1, .tmp = -1, .log = -1, .base = null, .base_time_ns = 0, .arena = std.heap.ArenaAllocator.init(self.gpa) };
+        defer none.arena.deinit();
         try self.writeFolder(f, &none, if (at) |r| r.tree else null);
         try self.attach(f, dir, if (at) |r| r.tree else null, null);
         try self.loadRefs(p);
@@ -1120,9 +1126,11 @@ pub const Workspace = struct {
         const session = std.fmt.parseInt(u64, parts.next() orelse "0", 16) catch 0;
         const since = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
 
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
+        self.fs.mu.rlock();
+        defer self.fs.mu.runlock();
         const b = p.fsp.branches.get(name) orelse return false;
+        b.mu.lock();
+        defer b.mu.unlock();
         try out.print(self.gpa, "sfs:{x}:{d}", .{ self.fs.session, b.clock });
         try out.append(self.gpa, 0);
         const at = out.items.len;
@@ -1386,7 +1394,7 @@ pub const Workspace = struct {
         while (true) {
             self.fs.mu.lock();
             const r = self.switchMain(f, seen.clock, from, target, head, paths.items, &copies);
-            const need = self.fs.need;
+            const need = self.fs.pendingNeed();
             self.fs.mu.unlock();
             if (r) |moved| {
                 if (!moved) return;
@@ -1425,7 +1433,7 @@ pub const Workspace = struct {
         while (true) {
             self.fs.mu.lock();
             const w = if (f.slot) |b| self.fs.buildIndex(b, first_token) else error.Stale;
-            const need = self.fs.need;
+            const need = self.fs.pendingNeed();
             self.fs.mu.unlock();
             if (w) |x| {
                 var y = x;
@@ -1491,7 +1499,7 @@ pub const Workspace = struct {
     /// The files move first and Git is told next; `pending` finishes the job after a crash.
     fn switchMain(self: *Workspace, f: *Folder, clock: u64, from: Oid, to: Ref, head: Oid, paths: []const []const u8, copies: *const std.StringHashMapUnmanaged(Fs.Same)) fs_mod.Error!bool {
         const b = f.slot orelse return false;
-        if (b.clock != clock or !same(b.base, from)) return false; // edited meanwhile; try again later
+        if (b.edit_clock != clock or !same(b.base, from)) return false; // edited meanwhile; try again later
         for (paths) |x| if (!try self.fs.clearFor(b, x, copies)) return false;
         const now = sys.nowNs();
         for (paths) |x| try self.fs.setTime(b, x, now);
@@ -1572,7 +1580,7 @@ pub const Workspace = struct {
                 for (seen.copies.items) |s| self.fs.setTime(b, s.path, sys.specToNs(s.st.mtimespec)) catch |e| break :blk e;
                 if (same(b.base, head.tree)) step.persist() catch |e| break :blk e else self.fs.adoptBase(b, head.tree, step, Step.persist) catch |e| break :blk e;
             };
-            const need = self.fs.need;
+            const need = self.fs.pendingNeed();
             self.fs.mu.unlock();
             if (r) |_| break else |e| {
                 if (e != error.Pending) return e;
@@ -1590,7 +1598,7 @@ pub const Workspace = struct {
         while (true) {
             self.fs.mu.lock();
             const r = if (f.slot) |b| call(self.fs, b, arg) else false;
-            const need = self.fs.need;
+            const need = self.fs.pendingNeed();
             self.fs.mu.unlock();
             return r catch |e| switch (e) {
                 error.Pending => {
@@ -1698,7 +1706,10 @@ pub const Workspace = struct {
 
     /// Delete a trash entry. It first leaves the list, so half an entry is never offered back.
     fn discard(self: *Workspace, p: *Proj, path: [:0]const u8) !void {
-        _ = self;
+        const entry_name = path["trash/".len..];
+        self.mu.lock();
+        if (p.trash_sizes.fetchRemove(entry_name)) |kv| self.gpa.free(kv.key);
+        self.mu.unlock();
         var nb: [80]u8 = undefined;
         const gone = try std.fmt.bufPrintSentinel(&nb, "gone-{x}", .{sys.randomU64()}, 0);
         try sys.rename(p.dir, path, p.dir, gone);
@@ -1750,7 +1761,7 @@ pub const Workspace = struct {
             self.fs.mu.lock();
             defer self.fs.mu.unlock();
             const b = open.slot orelse return error.Gone;
-            if (seen.edits.items.len > 0 or b.clock != seen.clock) {
+            if (seen.edits.items.len > 0 or b.edit_clock != seen.clock) {
                 fault.* = .{ .code = "folder_in_use", .message = try self.keepf("{s}/{s} is open and has edits of its own.", .{ p.folder, folder }), .fix = try self.keepf("git -C {s}/{s}/{s} stash", .{ self.o.mount, p.folder, folder }) };
                 return error.Reported;
             }
@@ -1773,6 +1784,9 @@ pub const Workspace = struct {
         sys.rename(p.dir, try std.fmt.allocPrintSentinel(a, "{s}/admin", .{from}, 0), p.dir, try std.fmt.allocPrintSentinel(a, "git/worktrees/{s}", .{id}, 0)) catch |x| if (x != error.NotFound) return x;
         try sys.unlink(p.dir, try std.fmt.allocPrintSentinel(a, "{s}/note.json", .{from}, 0));
         try sys.rename(p.dir, from, p.dir, try std.fmt.allocPrintSentinel(a, "branches/{s}", .{id}, 0));
+        self.mu.lock();
+        if (p.trash_sizes.fetchRemove(e.entry)) |kv| self.gpa.free(kv.key);
+        self.mu.unlock();
         p.repo.do(&.{ "update-ref", "-d", try std.fmt.allocPrint(a, "refs/smithers/trash/{s}", .{e.entry}) }) catch {};
         try self.openSaved(p, id);
         try self.loadRefs(p);
@@ -1825,20 +1839,37 @@ pub const Workspace = struct {
 
     /// Remember across restarts when each folder was last used.
     fn noteUse(self: *Workspace, p: *Proj) void {
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
-        self.mu.lock();
-        defer self.mu.unlock();
-        for (p.open.items) |f| if (f.slot) |b| if (b.used_ms - f.use_noted_ms > 60_000) {
-            f.use_noted_ms = b.used_ms;
-            sys.setMtime(b.dir, "used", sys.nowNs() - (sys.monoMs() - b.used_ms) * std.time.ns_per_ms) catch {};
-        };
+        const Item = struct { fd: sys.Fd, ns: i64 };
+        var todo: std.ArrayListUnmanaged(Item) = .empty;
+        defer {
+            for (todo.items) |it| sys.close(it.fd);
+            todo.deinit(self.gpa);
+        }
+        const now_ns = sys.nowNs();
+        const now_ms = sys.monoMs();
+        {
+            self.fs.mu.rlock();
+            defer self.fs.mu.runlock();
+            self.mu.lock();
+            defer self.mu.unlock();
+            for (p.open.items) |f| if (f.slot) |b| {
+                const u = b.used_ms.load(.monotonic);
+                if (u - f.use_noted_ms > 60_000) {
+                    const fd = c.dup(b.dir);
+                    if (fd >= 0) {
+                        f.use_noted_ms = u;
+                        todo.append(self.gpa, .{ .fd = fd, .ns = now_ns - (now_ms - u) * std.time.ns_per_ms }) catch sys.close(fd);
+                    }
+                }
+            };
+        }
+        for (todo.items) |it| sys.setMtime(it.fd, "used", it.ns) catch {};
     }
 
     fn quietFor(self: *Workspace, f: *Folder) i64 {
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
-        return if (f.slot) |b| sys.monoMs() - b.used_ms else -1;
+        self.fs.mu.rlock();
+        defer self.fs.mu.runlock();
+        return if (f.slot) |b| sys.monoMs() - b.used_ms.load(.monotonic) else -1;
     }
 
     fn dropQuiet(self: *Workspace, p: *Proj) !void {
@@ -1867,17 +1898,93 @@ pub const Workspace = struct {
         }
     }
 
-    /// Bytes below a folder that deleting it would give back.
-    fn weigh(dir: sys.Fd, path: [:0]const u8) u64 {
-        var it = sys.DirIter.init(dir, path) catch return 0;
-        defer it.deinit();
+    /// Bytes below a folder that deleting it would give back. Iterative DFS over a single
+    /// `getattrlistbulk(2)` buffer keeps stack O(1) and holds at most two open directory FDs.
+    fn weigh(gpa: std.mem.Allocator, dir: sys.Fd, path: [:0]const u8) u64 {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root_fd = sys.openDir(dir, path) catch return 0;
+        defer sys.close(root_fd);
+        var stack: std.ArrayListUnmanaged([:0]const u8) = .empty;
+        stack.append(a, ".") catch return 0;
+        var bulk: sys.BulkIter = .{ .fd = -1 };
         var total: u64 = 0;
-        const own = sys.openDir(dir, path) catch return 0;
-        defer sys.close(own);
-        while (it.next()) |e| {
-            if (e.kind == c.DT.DIR) total += weigh(own, e.name) else total += sys.privateBytes(own, e.name) orelse if (sys.stat(own, e.name)) |st| @as(u64, @intCast(@max(st.blocks, 0))) * 512 else |_| 0;
+        while (stack.pop()) |rel| {
+            const fd = if (streql(rel, ".")) root_fd else sys.openDir(root_fd, rel) catch continue;
+            defer if (fd != root_fd) sys.close(fd);
+            bulk.resetFd(fd);
+            while (bulk.next()) |e| {
+                if (e.is_dir) {
+                    const child = if (streql(rel, "."))
+                        a.dupeSentinel(u8, e.name, 0)
+                    else
+                        std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rel, e.name }, 0);
+                    if (child) |cp| stack.append(a, cp) catch {} else |_| {}
+                } else {
+                    total += e.private_bytes orelse e.alloc_bytes orelse sys.privateBytes(fd, e.name) orelse if (sys.stat(fd, e.name)) |st| @as(u64, @intCast(@max(st.blocks, 0))) * 512 else |_| 0;
+                }
+            }
         }
         return total;
+    }
+
+    fn weighTrash(self: *Workspace, p: *Proj) u64 {
+        var it = sys.DirIter.init(p.dir, "trash") catch return 0;
+        defer it.deinit();
+        var bin: u64 = 0;
+        while (it.next()) |e| {
+            if (e.kind != c.DT.DIR) continue;
+            self.mu.lock();
+            const cached = p.trash_sizes.get(e.name);
+            self.mu.unlock();
+            if (cached) |n| {
+                bin += n;
+                continue;
+            }
+            var pb: [700]u8 = undefined;
+            const entry_path = std.fmt.bufPrintSentinel(&pb, "trash/{s}", .{e.name}, 0) catch continue;
+            const n = weigh(self.gpa, p.dir, entry_path);
+            bin += n;
+            var nb: [720]u8 = undefined;
+            const note_path = std.fmt.bufPrintSentinel(&nb, "trash/{s}/note.json", .{e.name}, 0) catch continue;
+            if (sys.exists(p.dir, note_path)) {
+                self.mu.lock();
+                if (!p.trash_sizes.contains(e.name)) {
+                    if (self.gpa.dupe(u8, e.name)) |k| {
+                        p.trash_sizes.put(self.gpa, k, n) catch self.gpa.free(k);
+                    } else |_| {}
+                }
+                self.mu.unlock();
+            }
+        }
+        return bin;
+    }
+
+    fn weighPool(pool_fd: sys.Fd) u64 {
+        var bulk: sys.BulkIter = .{ .fd = -1 };
+        var n: u64 = 0;
+        const hex = "0123456789abcdef";
+        for (hex) |ch| {
+            const sub = [2:0]u8{ ch, 0 };
+            const fd = sys.openDir(pool_fd, sub[0..1 :0]) catch continue;
+            defer sys.close(fd);
+            bulk.resetFd(fd);
+            while (bulk.next()) |e| {
+                if (e.is_dir) continue;
+                n += e.alloc_bytes orelse if (sys.stat(fd, e.name)) |st| @as(u64, @intCast(@max(st.blocks, 0))) * 512 else |_| 0;
+            }
+        }
+        // Include any legacy flat entries in `pool/`.
+        if (sys.openDir(pool_fd, ".")) |root| {
+            defer sys.close(root);
+            bulk.resetFd(root);
+            while (bulk.next()) |e| {
+                if (e.is_dir) continue;
+                n += e.alloc_bytes orelse if (sys.stat(root, e.name)) |st| @as(u64, @intCast(@max(st.blocks, 0))) * 512 else |_| 0;
+            }
+        } else |_| {}
+        return n;
     }
 
     const Weight = struct { total: u64, trash: u64 };
@@ -1886,20 +1993,27 @@ pub const Workspace = struct {
         var sum: u64 = 0;
         var bin: u64 = 0;
         for (ps) |p| {
-            bin += weigh(p.dir, "trash");
+            bin += self.weighTrash(p);
             var i: usize = 0;
             while (true) : (i += 1) {
-                self.fs.mu.lock();
+                self.fs.mu.rlock();
                 self.mu.lock();
                 const f = if (i < p.open.items.len) p.open.items[i] else null;
                 self.mu.unlock();
-                const dir: ?sys.Fd, const clock: u64 = if (f) |x| if (x.slot) |b| .{ c.dup(b.dir), b.clock } else .{ null, 0 } else .{ null, 0 };
-                self.fs.mu.unlock();
+                var dir: ?sys.Fd = null;
+                var clock: u64 = 0;
+                if (f) |x| if (x.slot) |b| {
+                    b.mu.lock();
+                    dir = c.dup(b.dir);
+                    clock = b.edit_clock;
+                    b.mu.unlock();
+                };
+                self.fs.mu.runlock();
                 const x = f orelse break;
                 const fd = dir orelse continue;
                 defer sys.close(fd);
                 if (x.measured_clock != clock) {
-                    x.bytes = weigh(fd, ".");
+                    x.bytes = weigh(self.gpa, fd, ".");
                     x.measured_clock = clock;
                 }
                 sum += x.bytes;
@@ -1909,15 +2023,7 @@ pub const Workspace = struct {
         const cached = self.cache.total;
         self.cache.mu.unlock();
         // A pool file shares every block with a copy in some folder, where it is counted as shared.
-        const pooled = pool: {
-            var it = sys.DirIter.init(self.dedup.pool, ".") catch break :pool 0;
-            defer it.deinit();
-            var n: u64 = 0;
-            while (it.next()) |e| if (sys.stat(self.dedup.pool, e.name)) |st| {
-                n += @as(u64, @intCast(@max(st.blocks, 0))) * 512;
-            } else |_| {};
-            break :pool n;
-        };
+        const pooled = weighPool(self.dedup.pool);
         const all = Weight{ .total = sum + bin + cached + pooled, .trash = bin };
         self.mu.lock();
         self.used_bytes = all.total;
@@ -1955,19 +2061,35 @@ pub const Workspace = struct {
                 return x.ms > y.ms;
             }
         }.lt);
+        var dropped_any = false;
         for (idle.items) |x| if (x.ms >= self.o.quiet_ms) {
+            const head = x.f.p.known(x.f.name).head orelse continue;
+            if (same(x.f.settled, head.oid)) continue;
             x.f.p.op.lock();
             defer x.f.p.op.unlock();
             self.dropCopies(x.f) catch {};
+            dropped_any = true;
         };
-        const busy = try sys.openPaths(a, self.o.mount);
-        for (idle.items) |x| {
+        if (dropped_any) {
             over = self.excess(self.weighAll(ps).total);
             if (over == 0) return;
-            if (x.ms < self.o.idle_ms) break;
-            if (self.inUse(x.f, busy)) continue;
-            self.clearRebuildable(x.f, over) catch |e| if (e != error.Gone) std.log.warn("{s}/{s}: {t}", .{ x.f.p.folder, x.f.folder, e });
-            _ = self.dedup.sweep() catch 0;
+        }
+        const has_idle = idle.items.len > 0 and idle.items[0].ms >= self.o.idle_ms;
+        if (has_idle) {
+            const busy = try sys.openPaths(a, self.o.mount);
+            var cleared_any = false;
+            for (idle.items) |x| {
+                if (over == 0) break;
+                if (x.ms < self.o.idle_ms) break;
+                if (self.inUse(x.f, busy)) continue;
+                const freed = self.clearRebuildable(x.f, over) catch |e| blk: {
+                    if (e != error.Gone) std.log.warn("{s}/{s}: {t}", .{ x.f.p.folder, x.f.folder, e });
+                    break :blk 0;
+                };
+                if (freed > 0) cleared_any = true;
+                over -|= freed;
+            }
+            if (cleared_any) _ = self.dedup.sweep() catch 0;
         }
         over = self.weighAll(ps).total -| self.budget;
         if (over == 0) return;
@@ -1981,7 +2103,7 @@ pub const Workspace = struct {
         }.lt);
         for (bins.items) |x| {
             const path = try std.fmt.allocPrintSentinel(a, "trash/{s}", .{x.e.entry}, 0);
-            const n = weigh(x.p.dir, path);
+            const n = weigh(self.gpa, x.p.dir, path);
             x.p.op.lock();
             defer x.p.op.unlock();
             try self.discard(x.p, path);
@@ -1997,35 +2119,88 @@ pub const Workspace = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var old: []const u8 = "";
-        const removed = blk: {
-            self.fs.mu.lock();
-            defer self.fs.mu.unlock();
+        const Snap = struct { b: *fs_mod.Branch, dir: sys.Fd, removed: sys.Fd };
+        const snap = blk: {
+            self.fs.mu.rlock();
+            defer self.fs.mu.runlock();
             const b = f.slot orelse return;
-            const size = (try sys.fstat(b.log)).size;
-            if (size == 0 or size == f.pruned) return;
-            old = try sys.readFile(a, b.dir, "undo.log", 1 << 30);
-            break :blk c.dup(b.removed);
+            b.mu.lock();
+            defer b.mu.unlock();
+            if (b.log_size == 0 or b.log_size == f.pruned) return;
+            const d = c.dup(b.dir);
+            if (d < 0) return error.Io;
+            const rm = c.dup(b.removed);
+            if (rm < 0) {
+                sys.close(d);
+                return error.Io;
+            }
+            break :blk Snap{ .b = b, .dir = d, .removed = rm };
         };
-        if (removed < 0) return error.Io;
-        defer sys.close(removed);
+        defer sys.close(snap.dir);
+        defer sys.close(snap.removed);
+
+        // Read, parse, and unlink prunable files outside all locks.
+        const old = sys.readFile(a, snap.dir, "undo.log", 1 << 30) catch |e| return if (e == error.NotFound) {} else e;
         const gone = try undo.prunable(a, old);
         for (gone.records) |r| if (r.kind == .file) {
             var nb: [32]u8 = undefined;
-            sys.unlink(removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{r.n}, 0) catch unreachable) catch |e| if (e != error.NotFound) return e;
+            sys.unlink(snap.removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{r.n}, 0) catch unreachable) catch |e| if (e != error.NotFound) return e;
         };
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
-        const b = f.slot orelse return;
-        const now = try sys.readFile(a, b.dir, "undo.log", 1 << 30);
-        if (!std.mem.startsWith(u8, now, old)) return; // another folder by now
-        if (gone.bytes > 0) {
-            try sys.writeFileAtomic(b.dir, "undo.log", now[gone.bytes..], 0o600, true);
-            const log = try sys.open(b.dir, "undo.log", .{ .ACCMODE = .WRONLY, .APPEND = true }, 0o600);
-            sys.close(b.log);
-            b.log = log;
+        if (gone.bytes == 0) {
+            self.fs.mu.rlock();
+            defer self.fs.mu.runlock();
+            const b = f.slot orelse return;
+            if (b != snap.b) return;
+            b.mu.lock();
+            defer b.mu.unlock();
+            if (b.log_size == @as(i64, @intCast(old.len))) f.pruned = @intCast(old.len);
+            return;
         }
-        f.pruned = @intCast(now.len - gone.bytes);
+        // Prepare and fsync the compacted log outside `b.mu`, so lock hold time is just rename + open.
+        var tb: [64]u8 = undefined;
+        const tmp = sys.tmpName(&tb);
+        {
+            const fd = try sys.open(snap.dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+            defer sys.close(fd);
+            errdefer sys.unlink(snap.dir, tmp) catch {};
+            try sys.writeAll(fd, old[gone.bytes..]);
+            try sys.sync(fd);
+        }
+        var tmp_alive = true;
+        defer if (tmp_alive) sys.unlink(snap.dir, tmp) catch {};
+
+        var synced_dir = false;
+        {
+            self.fs.mu.rlock();
+            defer self.fs.mu.runlock();
+            const b = f.slot orelse return;
+            if (b != snap.b) return;
+            b.mu.lock();
+            defer b.mu.unlock();
+            if (b.log_size == @as(i64, @intCast(old.len))) {
+                try sys.rename(b.dir, tmp, b.dir, "undo.log");
+                tmp_alive = false;
+                const log = try sys.open(b.dir, "undo.log", .{ .ACCMODE = .WRONLY, .APPEND = true }, 0o600);
+                sys.close(b.log);
+                b.log = log;
+                const rem: i64 = @intCast(old.len - gone.bytes);
+                b.log_size = rem;
+                f.pruned = rem;
+                synced_dir = true;
+            } else {
+                // New records arrived concurrently; compact the updated tail under `b.mu`.
+                const now = try sys.readFile(a, b.dir, "undo.log", 1 << 30);
+                if (!std.mem.startsWith(u8, now, old)) return;
+                try sys.writeFileAtomic(b.dir, "undo.log", now[gone.bytes..], 0o600, true);
+                const log = try sys.open(b.dir, "undo.log", .{ .ACCMODE = .WRONLY, .APPEND = true }, 0o600);
+                sys.close(b.log);
+                b.log = log;
+                const rem: i64 = @intCast(now.len - gone.bytes);
+                b.log_size = rem;
+                f.pruned = rem;
+            }
+        }
+        if (synced_dir) try sys.syncDir(snap.dir, "");
     }
 
     fn reweigh(self: *Workspace, ps: []const *Proj) void {
@@ -2047,30 +2222,33 @@ pub const Workspace = struct {
     }
 
     /// Clear recognised folders of one branch until `want` bytes came back. Only what Git ignores
-    /// and does not track qualifies; see `scan.rebuildable`.
-    pub fn clearRebuildable(self: *Workspace, f: *Folder, want: u64) !void {
-        var seen = try scan.run(self.gpa, self.fs, &f.slot, if (f.p.known(f.name).head) |h| h.tree else null, self.exclude);
+    /// and does not track qualifies; see `scan.rebuildable`. Returns bytes freed.
+    pub fn clearRebuildable(self: *Workspace, f: *Folder, want: u64) !u64 {
+        var seen = try scan.runWithOptions(self.gpa, self.fs, &f.slot, if (f.p.known(f.name).head) |h| h.tree else null, self.exclude, .{ .skip_hash = true });
         defer seen.deinit();
         var freed: u64 = 0;
         for (seen.rebuildable.items) |path| {
-            if (freed >= want) return;
+            if (freed >= want) return freed;
             var nb: [64]u8 = undefined;
-            self.fs.mu.lock();
+            self.fs.mu.rlock();
             const b = f.slot orelse {
-                self.fs.mu.unlock();
-                return;
+                self.fs.mu.runlock();
+                return freed;
             };
+            b.mu.lock();
             // Someone came back while we were looking.
-            const still = sys.monoMs() - b.used_ms >= self.o.idle_ms;
+            const still = sys.monoMs() - b.used_ms.load(.monotonic) >= self.o.idle_ms;
             const at = if (still) self.fs.takeAway(b, path, &nb) else error.Access;
             const tmp = c.dup(b.tmp);
-            self.fs.mu.unlock();
+            b.mu.unlock();
+            self.fs.mu.runlock();
             defer sys.close(tmp);
-            if (!still) return;
+            if (!still) return freed;
             const t = at catch continue;
-            freed += weigh(tmp, t);
+            freed += weigh(self.gpa, tmp, t);
             try sys.removeTree(tmp, t);
         }
+        return freed;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2733,9 +2911,13 @@ pub const Workspace = struct {
 
     /// Count a folder's edits, again only when something changed.
     fn editsOf(self: *Workspace, f: *Folder, head: ?Oid) !void {
-        self.fs.mu.lock();
-        const clock = if (f.slot) |b| b.clock else 0;
-        self.fs.mu.unlock();
+        self.fs.mu.rlock();
+        const clock = if (f.slot) |b| blk: {
+            b.mu.lock();
+            defer b.mu.unlock();
+            break :blk b.edit_clock;
+        } else 0;
+        self.fs.mu.runlock();
         if (f.seen.valid and f.seen.clock == clock and same(f.seen.head, head)) return;
         var r = try scan.run(self.gpa, self.fs, &f.slot, head, self.exclude);
         defer r.deinit();

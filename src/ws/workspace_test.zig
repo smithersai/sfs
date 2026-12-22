@@ -77,7 +77,7 @@ const Rig = struct {
         while (true) {
             self.ws.fs.mu.lock();
             const r = @call(.auto, f, args);
-            const need = self.ws.fs.need;
+            const need = self.ws.fs.pendingNeed();
             self.ws.fs.mu.unlock();
             if (r) |v| return v else |e| {
                 if (e != error.Pending) return e;

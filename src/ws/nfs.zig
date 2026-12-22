@@ -16,7 +16,7 @@ const fs_mod = @import("fs.zig");
 const Fs = fs_mod.Fs;
 const Node = fs_mod.Node;
 
-pub const max_io = 1 << 20;
+pub const max_io = 256 << 10;
 const max_record = max_io + 4096;
 const program = 100003;
 
@@ -125,7 +125,7 @@ pub const Server = struct {
     /// Milliseconds since something other than an attribute was asked for.
     last_use_ms: std.atomic.Value(i64) = .init(0),
 
-    const worker_count = 8;
+    const worker_count = 16;
 
     const Conn = struct {
         server: *Server,
@@ -204,18 +204,20 @@ pub const Server = struct {
 
     /// Answers to changes, kept for a while: after a reconnect the kernel repeats requests, and a
     /// repeated remove or rename must not be judged against the state it already produced.
+    /// Tags are stored apart from payloads (6 KiB total) so `find` stays inside L1d cache.
     const Replies = struct {
-        mu: sys.Mutex = .{},
-        slots: [256]Slot = @splat(.{}),
+        mu: sys.Lock = .{},
+        tags: [256]Tag = @splat(.{}),
+        data: [256][512]u8 = undefined,
         next: usize = 0,
-        const Slot = struct { xid: u32 = 0, proc: u32 = 0, sum: u64 = 0, len: usize = 0, bytes: [512]u8 = undefined };
+        const Tag = struct { xid: u32 = 0, proc: u32 = 0, len: u16 = 0, sum: u64 = 0 };
 
         fn find(self: *Replies, xid: u32, proc: u32, sum: u64, out: *[512]u8) ?[]const u8 {
             self.mu.lock();
             defer self.mu.unlock();
-            for (&self.slots) |*s| if (s.len > 0 and s.xid == xid and s.proc == proc and s.sum == sum) {
-                @memcpy(out[0..s.len], s.bytes[0..s.len]);
-                return out[0..s.len];
+            for (self.tags, 0..) |t, i| if (t.len > 0 and t.xid == xid and t.proc == proc and t.sum == sum) {
+                @memcpy(out[0..t.len], self.data[i][0..t.len]);
+                return out[0..t.len];
             };
             return null;
         }
@@ -223,13 +225,10 @@ pub const Server = struct {
             if (bytes.len > 512) return;
             self.mu.lock();
             defer self.mu.unlock();
-            const s = &self.slots[self.next % self.slots.len];
+            const idx = self.next & 255;
             self.next += 1;
-            s.xid = xid;
-            s.proc = proc;
-            s.sum = sum;
-            s.len = bytes.len;
-            @memcpy(s.bytes[0..bytes.len], bytes);
+            self.tags[idx] = .{ .xid = xid, .proc = proc, .len = @intCast(bytes.len), .sum = sum };
+            @memcpy(self.data[idx][0..bytes.len], bytes);
         }
     };
 
@@ -564,10 +563,48 @@ pub const Server = struct {
         const E = fs_mod.Error || Reader.Bad;
         const Pre = ?fs_mod.Attr;
 
-        /// Release the engine, first taking note of what it was missing.
-        fn unlock(x: *Op) void {
-            x.need = x.s.fs.need;
-            x.s.fs.mu.unlock();
+        /// Acquires either a shared global read-lock + per-branch lock (allowing concurrent branches
+        /// to run fully in parallel) or the exclusive global write-lock for root/project/unopened ops.
+        const Guard = struct {
+            fs: *Fs,
+            branch: ?*fs_mod.Branch,
+
+            fn acquire(fs: *Fs, id1: u64, id2: ?u64) Guard {
+                fs.mu.rlock();
+                if (fs.branchForHandle(id1)) |b| {
+                    if (id2) |other| {
+                        if (fs.branchForHandle(other) == b) {
+                            b.mu.lock();
+                            return .{ .fs = fs, .branch = b };
+                        }
+                    } else {
+                        b.mu.lock();
+                        return .{ .fs = fs, .branch = b };
+                    }
+                }
+                fs.mu.runlock();
+                fs.mu.wlock();
+                return .{ .fs = fs, .branch = null };
+            }
+
+            fn release(self: Guard, x: *Op) void {
+                x.need = self.fs.pendingNeed();
+                if (self.branch) |b| {
+                    b.mu.unlock();
+                    self.fs.mu.runlock();
+                } else {
+                    self.fs.mu.wunlock();
+                }
+            }
+        };
+
+        /// Peek the 64-bit node ID of the next handle without advancing `x.in`.
+        fn peekHandleAt(self: *const Op, at: usize) E!struct { id: u64, next: usize } {
+            var r = Reader{ .b = self.in.b, .at = at };
+            const h = try r.bytes(64);
+            if (h.len != 16) return error.Stale;
+            if (std.mem.readInt(u64, h[0..8], .little) != self.s.fs.session) return error.Stale;
+            return .{ .id = std.mem.readInt(u64, h[8..16], .little), .next = r.at };
         }
 
         fn node(x: *Op) E!*Node {
@@ -614,7 +651,7 @@ pub const Server = struct {
             try x.fattr(a);
         }
         fn used(_: *Op, b: *fs_mod.Branch) void {
-            b.used_ms = sys.monoMs();
+            b.used_ms.store(sys.monoMs(), .monotonic);
         }
         fn pre(x: *Op, n: *Node) Pre {
             return x.s.fs.attr(n) catch null;
@@ -637,8 +674,18 @@ pub const Server = struct {
                 .commit => return x.commit(),
                 else => {},
             }
-            fs.mu.lock();
-            defer x.unlock();
+            const first = try x.peekHandleAt(x.in.at);
+            const second_id: ?u64 = switch (x.proc) {
+                .link => (try x.peekHandleAt(first.next)).id,
+                .rename => blk: {
+                    var r = Reader{ .b = x.in.b, .at = first.next };
+                    _ = try r.bytes(1024);
+                    break :blk (try x.peekHandleAt(r.at)).id;
+                },
+                else => null,
+            };
+            const guard = Guard.acquire(fs, first.id, second_id);
+            defer guard.release(x);
             const w = x.w;
             const n = try x.node();
             switch (x.proc) {
@@ -661,8 +708,7 @@ pub const Server = struct {
                 },
                 .lookup => {
                     const nm = try x.in.bytes(1024);
-                    const k = try fs.lookup(n, nm);
-                    const a = try fs.attr(k);
+                    const k, const a = try fs.lookupAttr(n, nm);
                     try w.int(0);
                     try x.handle(k);
                     try w.int(1);
@@ -746,17 +792,19 @@ pub const Server = struct {
                 },
                 .readdir, .readdirplus => try x.readdir(n),
                 .fsstat => {
-                    _ = try fs.attr(n);
+                    const a = try fs.attr(n);
                     const v = sys.volume(fs.cache.dir) orelse return error.Io;
                     try w.int(0);
-                    try x.post(n);
+                    try w.int(1);
+                    try x.fattr(a);
                     for ([_]u64{ v.total, v.free, v.available, v.files, v.files_free, v.files_free }) |q| try w.long(q);
                     try w.int(0);
                 },
                 .fsinfo => {
-                    _ = try fs.attr(n);
+                    const a = try fs.attr(n);
                     try w.int(0);
-                    try x.post(n);
+                    try w.int(1);
+                    try x.fattr(a);
                     for ([_]u32{ max_io, max_io, 4096, max_io, max_io, 4096, 65536 }) |q| try w.int(q);
                     try w.long(1 << 60);
                     try w.int(0);
@@ -764,9 +812,10 @@ pub const Server = struct {
                     try w.int(0x1 | 0x2 | 0x8 | 0x10);
                 },
                 .pathconf => {
-                    _ = try fs.attr(n);
+                    const a = try fs.attr(n);
                     try w.int(0);
-                    try x.post(n);
+                    try w.int(1);
+                    try x.fattr(a);
                     for ([_]u32{ 32767, fs_mod.max_name, 1, 1, @intFromBool(fs.fold_case), 1 }) |q| try w.int(q);
                 },
             }
@@ -844,6 +893,13 @@ pub const Server = struct {
         }
 
         fn entry(x: *Op, cookie: u64, nm: []const u8, k: *Node, plus: bool) E!void {
+            if (!plus and (k.branch == null or !k.branch.?.links)) {
+                try x.w.int(1);
+                try x.w.long(k.id);
+                try x.w.bytes(nm);
+                try x.w.long(cookie);
+                return;
+            }
             const a = x.s.fs.attr(k) catch null;
             try x.w.int(1);
             try x.w.long(if (a) |v| v.fileid else k.id);
@@ -860,13 +916,13 @@ pub const Server = struct {
 
         fn read(x: *Op) E!void {
             const fs = x.s.fs;
-            fs.mu.lock();
+            const first = try x.peekHandleAt(x.in.at);
             const data, const a = blk: {
-                defer x.unlock();
+                const guard = Guard.acquire(fs, first.id, null);
+                defer guard.release(x);
                 const n = try x.node();
                 if (n.branch) |b| x.used(b);
-                const a = try fs.attr(n);
-                const data = try fs.openRead(n);
+                const data, const a = try fs.openReadWithAttr(n);
                 if (data == .memory) return x.readMemory(data.memory, a);
                 break :blk .{ data, a };
             };
@@ -877,6 +933,9 @@ pub const Server = struct {
             defer if (fd) |f| sys.close(f);
             const off = try x.in.long();
             const count: usize = @min(try x.in.int(), max_io);
+            // Clamp read buffer to remaining bytes in the file so tiny files do not allocate
+            // `max_io` reply slabs or trigger a second EOF `pread` inside `preadAll`.
+            const rem: usize = if (off < a.size) @intCast(@min(a.size - off, count)) else 0;
             const w = x.w;
             try w.int(0);
             try w.int(1);
@@ -885,8 +944,8 @@ pub const Server = struct {
             try w.int(0);
             try w.int(0);
             try w.int(0);
-            const dst = try w.list.addManyAsSlice(w.gpa, std.mem.alignForward(usize, count, 4));
-            const got = if (fd != null and off < std.math.maxInt(i64) - max_io) try sys.preadAll(fd.?, dst[0..count], off) else 0;
+            const dst = try w.list.addManyAsSlice(w.gpa, std.mem.alignForward(usize, rem, 4));
+            const got = if (fd != null and rem > 0 and off < std.math.maxInt(i64) - max_io) try sys.preadAll(fd.?, dst[0..rem], off) else 0;
             const padded = std.mem.alignForward(usize, got, 4);
             @memset(dst[got..padded], 0);
             w.list.items.len = at + 12 + padded;
@@ -920,6 +979,7 @@ pub const Server = struct {
             const id = blk: {
                 const h = try x.in.bytes(64);
                 if (h.len != 16) return error.Stale;
+                if (std.mem.readInt(u64, h[0..8], .little) != fs.session) return error.Stale;
                 break :blk std.mem.readInt(u64, h[8..16], .little);
             };
             const lock = &x.s.write_locks[id % x.s.write_locks.len];
@@ -932,9 +992,9 @@ pub const Server = struct {
             const data = try x.in.bytes(max_io);
             if (data.len != count) return error.BadRequest;
             if (off > std.math.maxInt(i64) - max_io) return error.Invalid;
-            fs.mu.lock();
-            const n, const fd, const before = blk: {
-                defer x.unlock();
+            const fd, const before = blk: {
+                const guard = Guard.acquire(fs, id, null);
+                defer guard.release(x);
                 x.in.at = first;
                 const n = try x.node();
                 if (n.branch) |b| x.used(b);
@@ -943,17 +1003,22 @@ pub const Server = struct {
                     x.in.at = args;
                     return x.writeMemory(n, before);
                 }
-                break :blk .{ n, try fs.openWrite(n), before };
+                break :blk .{ try fs.openWriteCached(n), before };
             };
-            defer sys.close(fd);
             const failed: ?sys.Error = blk: {
                 sys.pwriteAll(fd, data, off) catch |e| break :blk e;
                 if (stable != 0) sys.sync(fd) catch |e| break :blk e;
                 break :blk null;
             };
-            fs.mu.lock();
-            defer fs.mu.unlock();
-            fs.wrote(n);
+            // Read updated attributes from the open descriptor outside any engine lock.
+            const post_st: ?sys.Stat = if (failed == null) sys.fstat(fd) catch null else null;
+            const guard = Guard.acquire(fs, id, null);
+            defer guard.release(x);
+            const n = fs.node(id) catch {
+                sys.close(fd);
+                return error.Stale;
+            };
+            fs.wroteWithStat(n, post_st, fd, failed == null);
             if (failed) |e| return e;
             // Regenerated files are never flushed, so spare the kernel a request to flush them.
             const done = stable != 0 or Fs.isRegenerated(n);
@@ -982,18 +1047,27 @@ pub const Server = struct {
 
         fn commit(x: *Op) E!void {
             const fs = x.s.fs;
-            fs.mu.lock();
-            const n, const fd = blk: {
-                defer x.unlock();
+            const first = try x.peekHandleAt(x.in.at);
+            const taken = blk: {
+                const guard = Guard.acquire(fs, first.id, null);
+                defer guard.release(x);
                 const n = try x.node();
-                break :blk .{ n, try fs.openForSync(n) };
+                break :blk try fs.takeForSync(n);
             };
-            if (fd) |f| {
-                defer sys.close(f);
-                try sys.sync(f);
+            var sync_err: ?sys.Error = null;
+            if (taken.fd) |f| {
+                sys.sync(f) catch |e| {
+                    sync_err = e;
+                };
             }
-            fs.mu.lock();
-            defer fs.mu.unlock();
+            const guard = Guard.acquire(fs, first.id, null);
+            defer guard.release(x);
+            const n_opt = fs.node(first.id) catch null;
+            if (taken.fd) |f| {
+                if (n_opt) |n| fs.returnSyncFd(n, f, taken.cached and sync_err == null) else sys.close(f);
+            }
+            if (sync_err) |e| return e;
+            const n = n_opt orelse return error.Stale;
             try x.w.int(0);
             try x.w.int(0);
             try x.post(n);
@@ -1026,7 +1100,7 @@ pub fn fuzzRequests(gpa: std.mem.Allocator, fs: *Fs, uid: u32, rand: std.Random,
             0, 1 => {
                 var h: [16]u8 = undefined;
                 std.mem.writeInt(u64, h[0..8], if (rand.uintLessThan(u8, 20) == 0) 7 else fs.session, .little);
-                std.mem.writeInt(u64, h[8..16], rand.uintLessThan(u64, fs.nodes.items.len + 4), .little);
+                std.mem.writeInt(u64, h[8..16], fs.fuzzHandleId(rand), .little);
                 try w.bytes(&h);
             },
             2 => try w.bytes(names[rand.uintLessThan(usize, names.len)]),

@@ -51,6 +51,7 @@ pub const Project = struct {
     source: fetch.Source,
     node: *Node = undefined,
     fs: *Fs,
+    trees_mu: sys.RwLock = .{},
     trees: std.AutoHashMapUnmanaged(Oid, *tree.Tree) = .{},
     /// Branches whose folder has been opened on this machine.
     branches: std.StringHashMapUnmanaged(*Branch) = .{},
@@ -64,8 +65,8 @@ pub const Project = struct {
         const self: *Project = @ptrCast(@alignCast(ctx));
         _ = object;
         const t = try tree.Tree.create(self.fs.gpa, oid, entries);
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
+        self.trees_mu.wlock();
+        defer self.trees_mu.wunlock();
         const gop = self.trees.getOrPut(self.fs.gpa, oid) catch |e| {
             t.deinit(self.fs.gpa);
             return e;
@@ -74,7 +75,67 @@ pub const Project = struct {
     }
 };
 
+/// Bounded LRU pool of open O_RDWR descriptors for recently created/written files in one branch.
+/// Each descriptor is owned exclusively by either this cache or one active NFS operation.
+pub const FdCache = struct {
+    slots: [64]Slot = @splat(.{}),
+    tick: u64 = 0,
+
+    const Slot = struct { node_id: u64 = 0, fd: sys.Fd = -1, used: u64 = 0 };
+
+    pub fn take(self: *FdCache, node_id: u64) ?sys.Fd {
+        for (&self.slots) |*s| if (s.fd >= 0 and s.node_id == node_id) {
+            const fd = s.fd;
+            s.* = .{};
+            return fd;
+        };
+        return null;
+    }
+
+    pub fn put(self: *FdCache, node_id: u64, fd: sys.Fd) void {
+        self.tick += 1;
+        var victim: usize = 0;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (&self.slots, 0..) |*s, i| {
+            if (s.fd >= 0 and s.node_id == node_id) {
+                sys.close(s.fd);
+                s.* = .{ .node_id = node_id, .fd = fd, .used = self.tick };
+                return;
+            }
+            if (s.fd < 0) {
+                s.* = .{ .node_id = node_id, .fd = fd, .used = self.tick };
+                return;
+            }
+            if (s.used < oldest) {
+                oldest = s.used;
+                victim = i;
+            }
+        }
+        sys.close(self.slots[victim].fd);
+        self.slots[victim] = .{ .node_id = node_id, .fd = fd, .used = self.tick };
+    }
+
+    pub fn evict(self: *FdCache, node_id: u64) void {
+        for (&self.slots) |*s| if (s.fd >= 0 and s.node_id == node_id) {
+            sys.close(s.fd);
+            s.* = .{};
+            return;
+        };
+    }
+
+    pub fn evictAll(self: *FdCache) void {
+        for (&self.slots) |*s| if (s.fd >= 0) {
+            sys.close(s.fd);
+            s.* = .{};
+        };
+    }
+};
+
 pub const Branch = struct {
+    /// Per-branch lock, always acquired after `Fs.mu.rlock()` (and never needed under `Fs.mu.wlock()`).
+    mu: sys.Lock = .{},
+    /// Monotonic 1-based slot index in `Fs.slots`; encoded in high 32 bits of inner node handles.
+    slot: u32 = 0,
     folder: []const u8,
     project: *Project,
     node: *Node = undefined,
@@ -84,6 +145,8 @@ pub const Branch = struct {
     removed: sys.Fd,
     tmp: sys.Fd,
     log: sys.Fd,
+    /// Tracked length of `undo.log`, avoiding `fstat(b.log)` before every undo record.
+    log_size: i64 = 0,
     base: ?Oid,
     base_time_ns: i64,
     /// Times of base paths that changed when the base moved. Every other path keeps its time.
@@ -92,12 +155,25 @@ pub const Branch = struct {
     /// The tree whose complete listing `buildIndex` has already asked for.
     listed: ?Oid = null,
     /// When a program last did more than ask for attributes here.
-    used_ms: i64 = 0,
+    used_ms: std.atomic.Value(i64) = .init(0),
+
+    /// Per-branch inner nodes, child map, name arena, and intra-branch hardlink tracking.
+    arena: std.heap.ArenaAllocator,
+    nodes: std.ArrayListUnmanaged(*Node) = .empty,
+    kids: std.HashMapUnmanaged(KidKey, *Node, KidContext, 80) = .{},
+    linked: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    twins: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(*Node)) = .empty,
+    fd_cache: FdCache = .{},
 
     clock: u64 = 1,
+    /// Incremented only on real mutations, never on read-only `changesSince` queries.
+    edit_clock: u64 = 1,
     /// Clock when someone last asked what changed; a file noted since then need not be noted again.
     asked: u64 = 0,
     changes: std.StringHashMapUnmanaged(u64) = .{},
+    /// Chronological tail of change records for O(changed) `changesSince` answers.
+    change_log: std.ArrayListUnmanaged(ChangeRec) = .empty,
+    change_log_floor: u64 = 0,
     /// Changes at or before this clock are no longer listed one by one.
     forgotten: u64 = 0,
 
@@ -107,6 +183,8 @@ pub const Branch = struct {
     next_removed: u64 = 1,
     last_kind: undo.Kind = .mark,
     scan: Scan = .{},
+
+    const ChangeRec = struct { clock: u64, key: []const u8 };
 
     const Scan = struct {
         recent: [4]?*Node = @splat(null),
@@ -120,6 +198,9 @@ pub const Branch = struct {
 const DirState = struct {
     lower: ?*tree.Tree,
     ctl: std.StringHashMapUnmanaged(Ctl) = .{},
+    /// Authoritative map of non-control local entries on disk (folded key -> stored spelling + kind).
+    /// Eliminates negative-lookup `fstatat`, `getattrlistat`, and disk `DirIter` scans in `list()`.
+    local: std.StringHashMapUnmanaged(LocalEnt) = .{},
     native: bool,
     listing: ?[]Item = null,
     const Ctl = struct {
@@ -127,6 +208,10 @@ const DirState = struct {
         ref: ?Low = null,
         /// How the metadata-only entry is spelled; the map's key may be folded.
         spelled: []const u8 = "",
+    };
+    const LocalEnt = struct {
+        spelled: []const u8,
+        kind: u8,
     };
 };
 
@@ -141,6 +226,10 @@ pub const Node = struct {
     branch: ?*Branch = null,
     ds: ?*DirState = null,
     dead: bool = false,
+    /// Cached `isRegenerated` bit so hot write/delete/commit paths avoid walking parents.
+    regen: enum(u2) { unknown, no, yes } = .unknown,
+    /// True once this node was observed with `nlink > 1`.
+    is_linked: bool = false,
     noted: u64 = 0,
     ghost: ?*Ghost = null,
     /// What `stat` last said about the local entry. Only this daemon changes local entries, so it
@@ -238,11 +327,20 @@ fn isControlName(name: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, ".sfs-");
 }
 
+fn isAscii(s: []const u8) bool {
+    for (s) |ch| if (ch >= 0x80) return false;
+    return true;
+}
+
 pub const PathBuf = [c.PATH_MAX]u8;
+
+/// Thread-local fetch need set whenever any engine method returns `error.Pending`, so concurrent
+/// branches never overwrite each other's pending need.
+threadlocal var tls_need: fetch.Need = undefined;
 
 pub const Fs = struct {
     gpa: std.mem.Allocator,
-    mu: sys.Lock = .{},
+    mu: sys.RwLock = .{},
     cache: *cache_mod.BlobCache,
     fetcher: *fetch.Fetcher,
     hooks: Hooks,
@@ -252,22 +350,56 @@ pub const Fs = struct {
     /// This engine ends before the fetcher does, so it asks for nothing it does not wait for.
     brief: bool = false,
     start_ns: i64,
-    need: fetch.Need = undefined,
     arena: std.heap.ArenaAllocator,
+    /// Global nodes only: `.root`, `.project`, `.branch` (ids `2..`).
     nodes: std.ArrayListUnmanaged(*Node) = .empty,
+    /// Children of `.root` and `.project` nodes. Inner branch children live in `Branch.kids`.
     kids: std.HashMapUnmanaged(KidKey, *Node, KidContext, 80) = .{},
-    linked: std.AutoHashMapUnmanaged(u64, u64) = .{},
-    /// Nodes that were given to one local file as further names, by its number. Only a hint: a name
-    /// may be gone or may be another file by now.
-    twins: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(*Node)) = .{},
+    /// Open branches indexed by `b.slot - 1`. Slots are never reused so stale handles fail fast.
+    slots: std.ArrayListUnmanaged(?*Branch) = .empty,
     projects: std.StringHashMapUnmanaged(*Project) = .{},
     virtual_ns: i64,
     making: std.StringHashMapUnmanaged(*Making) = .{},
     /// The clock the last opened folder started from; see `addBranch`.
     epoch: u64 = 0,
     /// Files written since `Dedup` last looked, oldest first from `settled_at`.
-    settling: std.ArrayListUnmanaged(*Node) = .empty,
+    settling_mu: sys.Lock = .{},
+    settling: std.ArrayListUnmanaged(SettleItem) = .empty,
     settled_at: usize = 0,
+
+    const SettleItem = struct { branch_slot: u32, node_id: u64 };
+
+    pub fn pendingNeed(_: *const Fs) fetch.Need {
+        return tls_need;
+    }
+
+    pub fn slotBranch(self: *const Fs, slot: u32) ?*Branch {
+        if (slot == 0 or slot > self.slots.items.len) return null;
+        return self.slots.items[slot - 1];
+    }
+
+    /// Resolve the owning branch for a file handle `id`, or null for root/project/unopened branch.
+    /// Caller must hold `self.mu.rlock()` or `self.mu.wlock()`.
+    pub fn branchForHandle(self: *const Fs, id: u64) ?*Branch {
+        const slot: u32 = @intCast(id >> 32);
+        if (slot > 0) return self.slotBranch(slot);
+        if (id < 2 or id - 2 >= self.nodes.items.len) return null;
+        const n = self.nodes.items[id - 2];
+        if (n.dead or n.kind != .branch) return null;
+        return n.branch;
+    }
+
+    /// Pick a valid or near-valid handle ID for fuzzing across global and branch-local nodes.
+    pub fn fuzzHandleId(self: *const Fs, rand: std.Random) u64 {
+        if (self.slots.items.len > 0 and rand.uintLessThan(u8, 4) != 0) {
+            const si = rand.uintLessThan(usize, self.slots.items.len);
+            if (self.slots.items[si]) |b| {
+                const local = rand.uintLessThan(u64, b.nodes.items.len + 2);
+                return (@as(u64, b.slot) << 32) | local;
+            }
+        }
+        return rand.uintLessThan(u64, self.nodes.items.len + 4);
+    }
 
     /// One request to put a branch folder in place, shared by everyone waiting for it.
     const Making = struct {
@@ -282,8 +414,8 @@ pub const Fs = struct {
         fn run(ctx: *anyopaque, _: usize) fetch.Error!void {
             const m: *Making = @ptrCast(@alignCast(ctx));
             const failure: ?Error = if (m.fs.hooks.make_branch(m.fs.hooks.ctx, m.project, m.folder, m.create)) null else |e| e;
-            m.fs.mu.lock();
-            defer m.fs.mu.unlock();
+            m.fs.mu.wlock();
+            defer m.fs.mu.wunlock();
             m.failure = failure;
             m.done = true;
         }
@@ -319,32 +451,58 @@ pub const Fs = struct {
         self.projects.deinit(self.gpa);
         self.making.deinit(self.gpa);
         self.settling.deinit(self.gpa);
+        self.slots.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
         self.kids.deinit(self.gpa);
-        self.linked.deinit(self.gpa);
-        var tw = self.twins.valueIterator();
-        while (tw.next()) |l| l.deinit(self.gpa);
-        self.twins.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.destroy(self);
     }
 
     fn freeBranch(self: *Fs, b: *Branch) void {
+        b.fd_cache.evictAll();
+        for (b.nodes.items) |n| {
+            self.dropDir(n);
+            self.freeGhost(n);
+        }
         for ([_]sys.Fd{ b.upper, b.removed, b.tmp, b.log, b.dir }) |fd| sys.close(fd);
         var it = b.changes.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         b.changes.deinit(self.gpa);
+        b.change_log.deinit(self.gpa);
         var ti = b.times.keyIterator();
         while (ti.next()) |k| self.gpa.free(k.*);
         b.times.deinit(self.gpa);
         b.scan.stack.deinit(self.gpa);
+        b.nodes.deinit(self.gpa);
+        b.kids.deinit(self.gpa);
+        b.linked.deinit(self.gpa);
+        var tw = b.twins.valueIterator();
+        while (tw.next()) |l| l.deinit(self.gpa);
+        b.twins.deinit(self.gpa);
+        b.arena.deinit();
         self.gpa.destroy(b);
     }
 
     // -----------------------------------------------------------------------------------------
     // Nodes
 
+    fn kidsOf(self: *Fs, parent: *const Node) *std.HashMapUnmanaged(KidKey, *Node, KidContext, 80) {
+        return if (parent.branch) |b| &b.kids else &self.kids;
+    }
+
     fn newNode(self: *Fs, parent: ?*Node, name: []const u8, kind: @FieldType(Node, "kind")) error{OutOfMemory}!*Node {
+        if (kind == .inner) {
+            const p = parent.?;
+            const b = p.branch.?;
+            const a = b.arena.allocator();
+            const n = try a.create(Node);
+            const id: u64 = (@as(u64, b.slot) << 32) | @as(u64, @intCast(b.nodes.items.len));
+            n.* = .{ .id = id, .parent = p, .name = try a.dupe(u8, name), .kind = .inner, .project = p.project, .branch = b };
+            try b.nodes.append(self.gpa, n);
+            errdefer b.nodes.items.len -= 1;
+            try b.kids.put(self.gpa, .{ .parent = p.id, .name = n.name }, n);
+            return n;
+        }
         const a = self.arena.allocator();
         const n = try a.create(Node);
         n.* = .{ .id = self.nodes.items.len + 2, .parent = parent, .name = try a.dupe(u8, name), .kind = kind };
@@ -363,20 +521,29 @@ pub const Fs = struct {
     }
 
     pub fn node(self: *Fs, id: u64) Error!*Node {
-        if (id < 2 or id - 2 >= self.nodes.items.len) return error.Stale;
-        const n = self.nodes.items[id - 2];
+        const slot: u32 = @intCast(id >> 32);
+        const n = if (slot == 0) blk: {
+            if (id < 2 or id - 2 >= self.nodes.items.len) return error.Stale;
+            break :blk self.nodes.items[id - 2];
+        } else blk: {
+            const b = self.slotBranch(slot) orelse return error.Stale;
+            const local: usize = @intCast(id & 0xffff_ffff);
+            if (local >= b.nodes.items.len) return error.Stale;
+            break :blk b.nodes.items[local];
+        };
         var p: ?*Node = n;
         while (p) |x| : (p = x.parent) if (x.dead) return error.Stale;
         return n;
     }
 
     pub fn intern(self: *Fs, parent: *Node, name: []const u8) Error!*Node {
-        if (self.kids.get(.{ .parent = parent.id, .name = name })) |n| return n;
+        if (self.kidsOf(parent).get(.{ .parent = parent.id, .name = name })) |n| return n;
         return self.newNode(parent, name, .inner);
     }
 
     fn forget(self: *Fs, parent: *Node, name: []const u8) void {
-        if (self.kids.fetchRemove(.{ .parent = parent.id, .name = name })) |kv| {
+        if (self.kidsOf(parent).fetchRemove(.{ .parent = parent.id, .name = name })) |kv| {
+            if (kv.value.branch) |b| b.fd_cache.evict(kv.value.id);
             kv.value.dead = true;
             self.freeGhost(kv.value);
         }
@@ -395,8 +562,55 @@ pub const Fs = struct {
         var it = ds.ctl.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         ds.ctl.deinit(self.gpa);
+        var li = ds.local.iterator();
+        while (li.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            self.gpa.free(kv.value_ptr.spelled);
+        }
+        ds.local.deinit(self.gpa);
         self.gpa.destroy(ds);
         n.ds = null;
+    }
+
+    fn localPut(self: *Fs, dir: *Node, ds: *DirState, name: []const u8, kind: u8) void {
+        if (!ds.native) return;
+        var kb: [256]u8 = undefined;
+        const key = self.foldKey(&kb, name);
+        if (ds.local.getPtr(key)) |ent| {
+            if (!std.mem.eql(u8, ent.spelled, name)) {
+                const sp = self.gpa.dupe(u8, name) catch {
+                    self.dropDir(dir);
+                    return;
+                };
+                self.gpa.free(ent.spelled);
+                ent.spelled = sp;
+            }
+            ent.kind = kind;
+            return;
+        }
+        const k = self.gpa.dupe(u8, key) catch {
+            self.dropDir(dir);
+            return;
+        };
+        const sp = self.gpa.dupe(u8, name) catch {
+            self.gpa.free(k);
+            self.dropDir(dir);
+            return;
+        };
+        ds.local.put(self.gpa, k, .{ .spelled = sp, .kind = kind }) catch {
+            self.gpa.free(k);
+            self.gpa.free(sp);
+            self.dropDir(dir);
+        };
+    }
+
+    fn localDel(self: *Fs, ds: *DirState, name: []const u8) void {
+        if (!ds.native) return;
+        var kb: [256]u8 = undefined;
+        if (ds.local.fetchRemove(self.foldKey(&kb, name))) |kv| {
+            self.gpa.free(kv.key);
+            self.gpa.free(kv.value.spelled);
+        }
     }
 
     fn dropListing(self: *Fs, ds: *DirState) void {
@@ -446,15 +660,27 @@ pub const Fs = struct {
     }
 
     /// Nothing here needs to survive a power failure, and nothing here is worth an attribute file.
-    /// Needs the lock.
-    pub fn isRegenerated(n: *const Node) bool {
-        var p = n;
-        while (p.kind == .inner) : (p = p.parent.?) if (generated(p.parent.?, p.name)) return true;
-        return false;
+    /// Needs the branch lock.
+    pub fn isRegenerated(n: *Node) bool {
+        if (n.regen != .unknown) return n.regen == .yes;
+        var p: *const Node = n;
+        var yes = false;
+        while (p.kind == .inner) : (p = p.parent.?) {
+            if (p.regen != .unknown) {
+                yes = p.regen == .yes;
+                break;
+            }
+            if (generated(p.parent.?, p.name)) {
+                yes = true;
+                break;
+            }
+        }
+        n.regen = if (yes) .yes else .no;
+        return yes;
     }
 
     /// True below a directory of regenerated files, and for noise files.
-    fn isScratch(dir: *const Node, name: []const u8) bool {
+    fn isScratch(dir: *Node, name: []const u8) bool {
         return isNoiseName(name) or generated(dir, name) or isRegenerated(dir);
     }
 
@@ -462,8 +688,12 @@ pub const Fs = struct {
     // Resolving names
 
     pub fn getTree(self: *Fs, p: *Project, oid: Oid) Error!*tree.Tree {
-        if (p.trees.get(oid)) |t| return t;
-        self.need = .{ .tree = .{ .src = &p.source, .oid = oid } };
+        _ = self;
+        p.trees_mu.rlock();
+        const found = p.trees.get(oid);
+        p.trees_mu.runlock();
+        if (found) |t| return t;
+        tls_need = .{ .tree = .{ .src = &p.source, .oid = oid } };
         return error.Pending;
     }
 
@@ -509,7 +739,19 @@ pub const Fs = struct {
                     const text = try sys.readlink(b.upper, try childPath(n, undo.ref_prefix, name, &pb), &tb);
                     const ctl = try self.ctlPtr(ds, name);
                     ctl.ref = parseRef(text) orelse return error.Io;
-                    ctl.spelled = try self.arena.allocator().dupe(u8, name);
+                    ctl.spelled = try b.arena.allocator().dupe(u8, name);
+                } else if (!isControlName(e.name)) {
+                    var kb: [256]u8 = undefined;
+                    const key = self.foldKey(&kb, e.name);
+                    const gop = try ds.local.getOrPut(self.gpa, key);
+                    if (!gop.found_existing) {
+                        gop.key_ptr.* = try self.gpa.dupe(u8, key);
+                        errdefer {
+                            self.gpa.free(gop.key_ptr.*);
+                            ds.local.removeByPtr(gop.key_ptr);
+                        }
+                        gop.value_ptr.* = .{ .spelled = try self.gpa.dupe(u8, e.name), .kind = e.kind };
+                    }
                 }
             }
         }
@@ -557,13 +799,14 @@ pub const Fs = struct {
         var out = Child{ .name = name };
         if (isControlName(name) or name.len > max_name) return out;
         const b = try self.inside(dir);
-        if (std.mem.startsWith(u8, name, "._")) if (self.kids.get(.{ .parent = dir.id, .name = name })) |k| if (k.ghost) |g| {
+        if (std.mem.startsWith(u8, name, "._")) if (b.kids.get(.{ .parent = dir.id, .name = name })) |k| if (k.ghost) |g| {
             out.ghost = g;
             return out;
         };
         const ds = try self.dirState(dir);
         var kb: [256]u8 = undefined;
-        const ctl: DirState.Ctl = if (ds.ctl.count() == 0) .{} else ds.ctl.get(self.foldKey(&kb, name)) orelse .{};
+        const key = if (ds.ctl.count() > 0 or ds.native) self.foldKey(&kb, name) else name;
+        const ctl: DirState.Ctl = if (ds.ctl.count() == 0) .{} else ds.ctl.get(key) orelse .{};
         if (ds.lower) |t| if (t.get(name, self.fold_case)) |e| {
             out.in_tree = true;
             if (!ctl.white) {
@@ -583,16 +826,29 @@ pub const Fs = struct {
             out.low = r;
         }
         if (ds.native) {
-            const known = self.kids.get(.{ .parent = dir.id, .name = name });
+            const known = b.kids.get(.{ .parent = dir.id, .name = name });
             out.up = if (known) |k| k.st else null;
             if (out.up == null) {
-                var pb: PathBuf = undefined;
-                if (sys.stat(b.upper, try childPath(dir, "", name, &pb))) |st| {
-                    out.up = st;
-                    if (known) |k| remember(k, st);
-                } else |e| switch (e) {
-                    error.NotFound, error.NotDir => {},
-                    else => return e,
+                const ascii = isAscii(name);
+                const loc = if (ascii) ds.local.get(key) else null;
+                if (!ascii or loc != null) {
+                    const lookup_name = if (loc) |l| l.spelled else name;
+                    if (loc) |l| {
+                        out.name = l.spelled;
+                        if (known == null) if (b.kids.get(.{ .parent = dir.id, .name = l.spelled })) |k2| {
+                            out.up = k2.st;
+                        };
+                    }
+                    if (out.up == null) {
+                        var pb: PathBuf = undefined;
+                        if (sys.stat(b.upper, try childPath(dir, "", lookup_name, &pb))) |st| {
+                            out.up = st;
+                            if (known) |k| remember(k, st) else if (loc) |l| if (b.kids.get(.{ .parent = dir.id, .name = l.spelled })) |k2| remember(k2, st);
+                        } else |e| switch (e) {
+                            error.NotFound, error.NotDir => {},
+                            else => return e,
+                        }
+                    }
                 }
             }
             if (out.up) |st| if (kindOf(st) != .dir or (out.low != null and out.low.?.kind != .dir)) {
@@ -603,7 +859,13 @@ pub const Fs = struct {
     }
 
     fn remember(n: *Node, st: sys.Stat) void {
-        n.st = if (kindOf(st) == .file and st.nlink > 1) null else st;
+        if (kindOf(st) == .file and st.nlink > 1) {
+            n.st = null;
+            n.is_linked = true;
+            if (n.branch) |b| b.links = true;
+        } else {
+            n.st = st;
+        }
     }
 
     fn attrOf(self: *Fs, n: *Node, ch: *const Child) Attr {
@@ -612,11 +874,14 @@ pub const Fs = struct {
             const kind = kindOf(st);
             var id = n.id;
             if (kind == .file and st.nlink > 1) {
-                if (n.branch) |b| b.links = true;
-                if (self.linked.getOrPut(self.gpa, st.ino)) |gop| {
-                    if (!gop.found_existing) gop.value_ptr.* = id;
-                    id = gop.value_ptr.*;
-                } else |_| {}
+                n.is_linked = true;
+                if (n.branch) |b| {
+                    b.links = true;
+                    if (b.linked.getOrPut(self.gpa, st.ino)) |gop| {
+                        if (!gop.found_existing) gop.value_ptr.* = id;
+                        id = gop.value_ptr.*;
+                    } else |_| {}
+                }
             }
             return .{
                 .kind = kind,
@@ -704,11 +969,12 @@ pub const Fs = struct {
             .branch, .inner => {
                 const ch = try self.resolve(dir, name);
                 if (!ch.visible()) return error.NotFound;
-                if (self.kids.get(.{ .parent = dir.id, .name = ch.name })) |n| return n;
-                if (ch.up != null and self.fold_case) {
+                const b = dir.branch.?;
+                if (b.kids.get(.{ .parent = dir.id, .name = ch.name })) |n| return n;
+                if (ch.up != null and self.fold_case and !isAscii(name)) {
                     var pb: PathBuf = undefined;
                     var nb: [1024]u8 = undefined;
-                    const n = try self.intern(dir, self.storedName(dir.branch.?, try childPath(dir, "", name, &pb), ch.name, &nb));
+                    const n = try self.intern(dir, self.storedName(b, try childPath(dir, "", name, &pb), ch.name, &nb));
                     remember(n, ch.up.?);
                     return n;
                 }
@@ -719,8 +985,67 @@ pub const Fs = struct {
         }
     }
 
+    /// Lookup returning both node and attributes in one `resolve` pass (no double resolve in NFS LOOKUP).
+    pub fn lookupAttr(self: *Fs, dir: *Node, name: []const u8) Error!struct { *Node, Attr } {
+        if (dir.kind == .root or dir.kind == .project or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            const k = try self.lookup(dir, name);
+            return .{ k, try self.attr(k) };
+        }
+        if (name.len > max_name) return error.NameTooLong;
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\x00") != null) return error.Invalid;
+        const ch = try self.resolve(dir, name);
+        if (!ch.visible()) return error.NotFound;
+        const b = dir.branch.?;
+        const k = if (b.kids.get(.{ .parent = dir.id, .name = ch.name })) |n| n else blk: {
+            if (ch.up != null and self.fold_case and !isAscii(name)) {
+                var pb: PathBuf = undefined;
+                var nb: [1024]u8 = undefined;
+                const n = try self.intern(dir, self.storedName(b, try childPath(dir, "", name, &pb), ch.name, &nb));
+                remember(n, ch.up.?);
+                break :blk n;
+            }
+            const n = try self.intern(dir, ch.name);
+            if (ch.up) |st| remember(n, st);
+            break :blk n;
+        };
+        return .{ k, self.attrOf(k, &ch) };
+    }
+
     // -----------------------------------------------------------------------------------------
     // Listing
+
+    /// Fast O(1) emptiness check without allocating or sorting a listing.
+    fn isDirEmpty(self: *Fs, dir: *Node) Error!bool {
+        const ds = try self.dirState(dir);
+        if (ds.listing) |l| return l.len == 0;
+        if (ds.native) {
+            if (ds.local.count() > 0) {
+                // Hidden `._x` only hides beside an existing `x`, so if any local entry is not `._*`
+                // or has no peer, the directory is definitely non-empty.
+                var li = ds.local.valueIterator();
+                while (li.next()) |e| {
+                    if (!std.mem.startsWith(u8, e.spelled, "._")) return false;
+                }
+                // Only `._*` local files: fall back to full list() for exact hiding rules.
+                return (try self.list(dir)).len == 0;
+            }
+            if (ds.ctl.count() > 0) {
+                var ci = ds.ctl.valueIterator();
+                while (ci.next()) |ctl| if (ctl.ref != null) return false;
+            }
+        }
+        if (ds.lower) |t| {
+            var kb: [256]u8 = undefined;
+            for (t.entries) |e| {
+                if (isControlName(e.name) or e.name.len > max_name) continue;
+                if (ds.ctl.count() > 0) {
+                    if (ds.ctl.get(self.foldKey(&kb, e.name))) |ctl| if (ctl.white) continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// Names in `nameCookie` order. Valid until the directory changes or the lock is released.
     pub fn list(self: *Fs, dir: *Node) Error![]const Item {
@@ -747,58 +1072,46 @@ pub const Fs = struct {
         }
         const ds = try self.dirState(dir);
         if (ds.listing) |l| return l;
-        const b = dir.branch.?;
         var out: std.ArrayListUnmanaged(Item) = .empty;
         errdefer self.freeItems(&out);
-        var seen: std.StringHashMapUnmanaged(void) = .{};
-        defer {
-            var ki = seen.keyIterator();
-            while (ki.next()) |k| self.gpa.free(k.*);
-            seen.deinit(self.gpa);
-        }
         const merged = ds.lower != null or ds.ctl.count() > 0;
         var kb: [256]u8 = undefined;
         if (ds.native) {
-            var pb: PathBuf = undefined;
-            const path = if (dir.kind == .branch) "." else try childPath(dir.parent.?, "", dir.name, &pb);
-            var it = try sys.DirIter.init(b.upper, path);
-            defer it.deinit();
-            while (it.next()) |e| {
-                if (isControlName(e.name)) continue;
-                try self.addItem(&out, e.name);
-                if (merged) {
-                    const k = try self.gpa.dupe(u8, self.foldKey(&kb, e.name));
-                    errdefer self.gpa.free(k);
-                    try seen.put(self.gpa, k, {});
-                }
-            }
-            // A metadata-only entry keeps its own spelling in its file name.
+            try out.ensureTotalCapacity(self.gpa, ds.local.count() + ds.ctl.count() + (if (ds.lower) |t| t.entries.len else 0));
+            var li = ds.local.valueIterator();
+            while (li.next()) |e| try self.addItem(&out, e.spelled);
+            // Metadata-only entries that are not shadowed by a local entry.
             if (ds.ctl.count() > 0) {
-                var rt = try sys.DirIter.init(b.upper, path);
-                defer rt.deinit();
-                while (rt.next()) |e| {
-                    if (!std.mem.startsWith(u8, e.name, undo.ref_prefix)) continue;
-                    const name = e.name[undo.ref_prefix.len..];
-                    const key = self.foldKey(&kb, name);
-                    if (seen.contains(key)) continue;
-                    try self.addItem(&out, name);
-                    const k = try self.gpa.dupe(u8, key);
-                    errdefer self.gpa.free(k);
-                    try seen.put(self.gpa, k, {});
+                var ci = ds.ctl.iterator();
+                while (ci.next()) |kv| {
+                    if (kv.value_ptr.ref == null) continue;
+                    if (ds.local.contains(kv.key_ptr.*)) continue;
+                    try self.addItem(&out, kv.value_ptr.spelled);
                 }
             }
         }
-        if (ds.lower) |t| for (t.entries) |e| {
-            if (isControlName(e.name) or e.name.len > max_name) continue;
-            const key = self.foldKey(&kb, e.name);
-            if (seen.contains(key)) continue;
-            if (ds.ctl.get(key)) |ctl| if (ctl.white) continue;
-            if (self.fold_case and t.case_collision and t.get(key, true) != t.get(e.name, false)) {
-                const first = t.get(key, true).?;
-                if (!std.mem.eql(u8, first.name, e.name)) continue;
+        if (ds.lower) |t| {
+            if (!ds.native) try out.ensureTotalCapacity(self.gpa, t.entries.len);
+            for (t.entries) |e| {
+                if (isControlName(e.name) or e.name.len > max_name) continue;
+                if (merged) {
+                    const key = self.foldKey(&kb, e.name);
+                    if (ds.native and ds.local.contains(key)) continue;
+                    if (ds.ctl.get(key)) |ctl| if (ctl.white or ctl.ref != null) continue;
+                    if (self.fold_case and t.case_collision and t.get(key, true) != t.get(e.name, false)) {
+                        const first = t.get(key, true).?;
+                        if (!std.mem.eql(u8, first.name, e.name)) continue;
+                    }
+                } else if (self.fold_case and t.case_collision) {
+                    const key = self.foldKey(&kb, e.name);
+                    if (t.get(key, true) != t.get(e.name, false)) {
+                        const first = t.get(key, true).?;
+                        if (!std.mem.eql(u8, first.name, e.name)) continue;
+                    }
+                }
+                try self.addItem(&out, e.name);
             }
-            try self.addItem(&out, e.name);
-        };
+        }
         if (ds.native) try self.hideAttributes(ds, &out);
         return self.sealListing(ds, &out);
     }
@@ -895,6 +1208,29 @@ pub const Fs = struct {
         return sys.open(b.upper, path, .{ .ACCMODE = acc, .NOFOLLOW = true }, 0);
     }
 
+    /// Open for reading and return attributes in one `resolve` pass (used by NFS READ).
+    pub fn openReadWithAttr(self: *Fs, n: *Node) Error!struct { Data, Attr } {
+        if (n.kind != .inner) return error.IsDir;
+        const dir = n.parent.?;
+        if (dir.kind == .branch and std.mem.eql(u8, n.name, ".git")) try self.hooks.git_wanted(self.hooks.ctx, try self.inside(dir));
+        const ch = try self.resolve(dir, n.name);
+        if (!ch.visible()) return error.Stale;
+        if (ch.kind() == .dir) return error.IsDir;
+        const a = self.attrOf(n, &ch);
+        if (ch.ghost) |g| return .{ .{ .memory = g.data.items }, a };
+        if (ch.up != null) {
+            var pb: PathBuf = undefined;
+            const path = try childPath(dir, "", n.name, &pb);
+            const fd = sys.open(n.branch.?.upper, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch |e| switch (e) {
+                error.Access => try self.openForced(n.branch.?, path, ch.up.?.mode, .RDONLY),
+                else => return e,
+            };
+            return .{ .{ .fd = fd }, a };
+        }
+        if (ch.low.?.size == 0) return .{ .empty, a };
+        return .{ .{ .fd = try self.openBlob(dir, ch.low.?) }, a };
+    }
+
     pub fn openBlob(self: *Fs, dir: *Node, l: Low) Error!sys.Fd {
         const p = dir.project.?;
         switch (self.cache.open(l.oid)) {
@@ -905,7 +1241,7 @@ pub const Fs = struct {
             .missing => self.scanMiss(dir),
             .unverified => {},
         }
-        self.need = .{ .blob = .{ .src = &p.source, .oid = l.oid, .size = l.size } };
+        tls_need = .{ .blob = .{ .src = &p.source, .oid = l.oid, .size = l.size } };
         return error.Pending;
     }
 
@@ -987,7 +1323,10 @@ pub const Fs = struct {
             const e = &top.t.entries[top.i];
             top.i += 1;
             if (e.kind == .dir) {
-                if (b.project.trees.get(e.oid)) |t| s.stack.append(self.gpa, .{ .t = t, .i = 0 }) catch return;
+                b.project.trees_mu.rlock();
+                const child_tree = b.project.trees.get(e.oid);
+                b.project.trees_mu.runlock();
+                if (child_tree) |t| s.stack.append(self.gpa, .{ .t = t, .i = 0 }) catch return;
             } else if (self.prefetch(b.project, e)) {
                 count += 1;
                 bytes += e.size;
@@ -1035,7 +1374,7 @@ pub const Fs = struct {
             break :blk m;
         };
         if (!m.done) {
-            self.need = .{ .call = .{ .run = Making.run, .ctx = m, .arg = 0 } };
+            tls_need = .{ .call = .{ .run = Making.run, .ctx = m, .arg = 0 } };
             return error.Pending;
         }
         _ = self.making.remove(key);
@@ -1060,20 +1399,36 @@ pub const Fs = struct {
     fn changed(self: *Fs, dir: *Node, name: []const u8, deletion: bool) void {
         const b = dir.branch.?;
         dir.st = null;
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |k| k.st = null;
+        if (b.kids.get(.{ .parent = dir.id, .name = name })) |k| k.st = null;
         if (dir.ds) |ds| self.dropListing(ds);
         if (!deletion and !isScratch(dir, name)) self.logMark(b);
+        self.note(dir, name);
+    }
+
+    /// Record a metadata-only change (SETATTR) without dropping directory listings or parent `st`.
+    fn changedAttr(self: *Fs, dir: *Node, name: []const u8) void {
+        const b = dir.branch.?;
+        if (!isScratch(dir, name)) self.logMark(b);
         self.note(dir, name);
     }
 
     fn note(self: *Fs, dir: *Node, name: []const u8) void {
         const b = dir.branch.?;
         b.clock += 1;
+        b.edit_clock += 1;
         defer if (b.links and !isScratch(dir, name)) {
-            // Other names of the file changed with it, and nobody knows which they are. The answer to
-            // the next change query is then every local name.
-            var lb: PathBuf = undefined;
-            const many = if (childPath(dir, "", name, &lb)) |x| (if (sys.stat(b.upper, x)) |st| kindOf(st) == .file and st.nlink > 1 else |_| false) else |_| true;
+            // Only check hardlink siblings when this node is actually known to have multiple names,
+            // or its stat is uncached and needs verification.
+            const known = b.kids.get(.{ .parent = dir.id, .name = name });
+            const many = if (known) |k| blk: {
+                if (k.is_linked) break :blk true;
+                if (k.st != null) break :blk false;
+                var lb: PathBuf = undefined;
+                break :blk if (childPath(dir, "", name, &lb)) |x| (if (sys.stat(b.upper, x)) |st| kindOf(st) == .file and st.nlink > 1 else |_| false) else |_| true;
+            } else blk: {
+                var lb: PathBuf = undefined;
+                break :blk if (childPath(dir, "", name, &lb)) |x| (if (sys.stat(b.upper, x)) |st| kindOf(st) == .file and st.nlink > 1 else |_| false) else |_| true;
+            };
             if (many) b.forgotten = b.clock;
         };
         // A regenerated directory is noted as a whole, for the files Git may track in it, and once for
@@ -1099,14 +1454,24 @@ pub const Fs = struct {
             b.forgotten = b.clock;
             return;
         };
-        if (b.changes.getPtr(path)) |v| {
-            v.* = b.clock;
+        if (b.changes.getEntry(path)) |ent| {
+            const prev = ent.value_ptr.*;
+            ent.value_ptr.* = b.clock;
+            if (prev <= b.asked) {
+                self.appendChangeLog(b, ent.key_ptr.*);
+            } else if (b.change_log.items.len > 0 and b.change_log.items[b.change_log.items.len - 1].key.ptr == ent.key_ptr.*.ptr) {
+                b.change_log.items[b.change_log.items.len - 1].clock = b.clock;
+            } else {
+                self.appendChangeLog(b, ent.key_ptr.*);
+            }
             return;
         }
         if (b.changes.count() >= 100_000) {
             var it = b.changes.keyIterator();
             while (it.next()) |k| self.gpa.free(k.*);
             b.changes.clearRetainingCapacity();
+            b.change_log.clearRetainingCapacity();
+            b.change_log_floor = b.clock;
             b.forgotten = b.clock;
             return;
         }
@@ -1117,6 +1482,22 @@ pub const Fs = struct {
         b.changes.put(self.gpa, key, b.clock) catch {
             self.gpa.free(key);
             b.forgotten = b.clock;
+            return;
+        };
+        self.appendChangeLog(b, key);
+    }
+
+    fn appendChangeLog(self: *Fs, b: *Branch, key: []const u8) void {
+        if (b.change_log.items.len >= 131_072) {
+            // Trim the oldest half; queries older than floor fall back cleanly to `b.changes`.
+            const half = b.change_log.items.len / 2;
+            b.change_log_floor = b.change_log.items[half].clock;
+            const tail = b.change_log.items[half..];
+            std.mem.copyForwards(Branch.ChangeRec, b.change_log.items[0..tail.len], tail);
+            b.change_log.items.len = tail.len;
+        }
+        b.change_log.append(self.gpa, .{ .clock = b.clock, .key = key }) catch {
+            b.change_log_floor = b.clock;
         };
     }
 
@@ -1129,12 +1510,25 @@ pub const Fs = struct {
     fn logUndo(_: *Fs, b: *Branch, r: undo.Record) Error!void {
         var buf: [2400]u8 = undefined;
         const line = undo.encode(&buf, r) orelse return error.NameTooLong;
-        const size = (try sys.fstat(b.log)).size;
+        const size = b.log_size;
         sys.writeAll(b.log, line) catch |e| {
             _ = c.ftruncate(b.log, size); // half a record would spoil the next
             return e;
         };
+        b.log_size = size + @as(i64, @intCast(line.len));
         b.last_kind = r.kind;
+    }
+
+    /// Write raw pre-encoded undo lines in one syscall, rolling back on failure.
+    fn logUndoRaw(_: *Fs, b: *Branch, bytes: []const u8, last_kind: undo.Kind) Error!void {
+        if (bytes.len == 0) return;
+        const size = b.log_size;
+        sys.writeAll(b.log, bytes) catch |e| {
+            _ = c.ftruncate(b.log, size);
+            return e;
+        };
+        b.log_size = size + @as(i64, @intCast(bytes.len));
+        b.last_kind = last_kind;
     }
 
     /// Something other than a deletion happened. Without the record an undo may bring back too much,
@@ -1151,6 +1545,7 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const path = try childPath(dir.parent.?, "", dir.name, &pb);
         sys.mkdir(dir.branch.?.upper, path, 0o755) catch |e| if (e != error.Exists) return e;
+        if (dir.parent.?.ds) |pds| self.localPut(dir.parent.?, pds, dir.name, c.DT.DIR);
         dir.parent.?.st = null;
         dir.st = null;
         ds.native = true;
@@ -1177,7 +1572,7 @@ pub const Fs = struct {
         const path = try childPath(dir, undo.ref_prefix, name, &pb);
         var tb: [128]u8 = undefined;
         const text = formatRef(&tb, l);
-        const spelled = if (ctl.ref != null and std.mem.eql(u8, ctl.spelled, name)) ctl.spelled else try self.arena.allocator().dupe(u8, name);
+        const spelled = if (ctl.ref != null and std.mem.eql(u8, ctl.spelled, name)) ctl.spelled else try b.arena.allocator().dupe(u8, name);
         sys.symlink(text, b.upper, path) catch |e| switch (e) {
             error.Exists => {
                 var nb: [64]u8 = undefined;
@@ -1229,6 +1624,7 @@ pub const Fs = struct {
         self.hooks.keep_original(self.hooks.ctx, b.project, l.oid);
         var pb: PathBuf = undefined;
         try sys.rename(b.tmp, t, b.upper, try childPath(dir, "", ch.name, &pb));
+        if (dir.ds) |ds| self.localPut(dir, ds, ch.name, c.DT.REG);
         try self.dropRef(dir, ch.name);
     }
 
@@ -1256,6 +1652,20 @@ pub const Fs = struct {
         return fd;
     }
 
+    /// Borrow a cached writable descriptor if present (0 `openat`), falling back to `openLocal`.
+    /// Caller must call `wroteWithStat(n, post_st, fd, keep)` afterwards.
+    pub fn openWriteCached(self: *Fs, n: *Node) Error!sys.Fd {
+        if (n.kind != .inner) return error.IsDir;
+        const b = n.branch.?;
+        if (b.fd_cache.take(n.id)) |fd| {
+            n.writers += 1;
+            return fd;
+        }
+        const fd = try self.openLocal(n);
+        n.writers += 1;
+        return fd;
+    }
+
     fn openLocal(self: *Fs, n: *Node) Error!sys.Fd {
         if (n.kind != .inner) return error.IsDir;
         const dir = n.parent.?;
@@ -1278,10 +1688,25 @@ pub const Fs = struct {
     /// Contents changed. Runs after the bytes are in place, so a change query answered in between
     /// is followed by another report of the same file.
     pub fn wrote(self: *Fs, n: *Node) void {
+        self.wroteInternal(n, null);
+    }
+
+    /// Variant of `wrote` for NFS WRITE: caches the unlocked `fstat(fd)` result so WCC executes 0
+    /// `fstatat`s under lock, and returns `fd` to `b.fd_cache` when reusable.
+    pub fn wroteWithStat(self: *Fs, n: *Node, post_st: ?sys.Stat, fd: sys.Fd, keep_fd: bool) void {
+        self.wroteInternal(n, post_st);
+        if (keep_fd and !n.dead and n.branch != null) {
+            n.branch.?.fd_cache.put(n.id, fd);
+        } else {
+            sys.close(fd);
+        }
+    }
+
+    fn wroteInternal(self: *Fs, n: *Node, post_st: ?sys.Stat) void {
         n.writers -= 1;
         self.unsettle(n);
         const b = n.branch orelse return;
-        n.st = null;
+        if (post_st) |st| remember(n, st) else n.st = null;
         if (n.dead or n.kind != .inner) return;
         if (n.noted > b.asked and n.noted > 0 and b.last_kind == .mark) return;
         const dir = n.parent.?;
@@ -1293,74 +1718,108 @@ pub const Fs = struct {
     fn unsettle(self: *Fs, n: *Node) void {
         n.written_ms = sys.monoMs();
         if (n.settling) return;
+        const b = n.branch orelse return;
+        self.settling_mu.lock();
+        defer self.settling_mu.unlock();
+        if (self.settled_at > 1024 and self.settled_at * 2 >= self.settling.items.len) {
+            const tail = self.settling.items[self.settled_at..];
+            std.mem.copyForwards(SettleItem, self.settling.items[0..tail.len], tail);
+            self.settling.items.len = tail.len;
+            self.settled_at = 0;
+        }
         // Missing one only costs the space of a second copy.
-        self.settling.append(self.gpa, n) catch return;
+        self.settling.append(self.gpa, .{ .branch_slot = b.slot, .node_id = n.id }) catch return;
         n.settling = true;
     }
 
     /// A file nobody has written for a while, open for reading.
-    pub const Settled = struct { node: *Node, fd: sys.Fd, written_ms: i64 };
+    pub const Settled = struct { branch_slot: u32, node_id: u64, fd: sys.Fd, written_ms: i64 };
 
     pub fn takeSettled(self: *Fs, before_ms: i64) ?Settled {
-        self.mu.lock();
-        defer self.mu.unlock();
-        while (self.settled_at < self.settling.items.len) {
-            const n = self.settling.items[self.settled_at];
-            // The queue is in order of first writes, so a file still being written is moved back.
-            const live = self.node(n.id) catch null != null and n.branch != null;
-            if (live and (n.writers > 0 or n.written_ms > before_ms)) {
-                if (n.writers == 0 and self.settled_at == self.settling.items.len - 1) return null;
-                if (!self.anySettled(before_ms)) return null;
-                self.settling.append(self.gpa, n) catch return null;
-                self.settled_at += 1;
+        self.mu.rlock();
+        defer self.mu.runlock();
+        var checked: usize = 0;
+        while (true) {
+            self.settling_mu.lock();
+            const avail = self.settling.items.len - self.settled_at;
+            if (avail == 0) {
+                self.settling.clearRetainingCapacity();
+                self.settled_at = 0;
+                self.settling_mu.unlock();
+                return null;
+            }
+            if (checked >= avail) {
+                self.settling_mu.unlock();
+                return null;
+            }
+            const item = self.settling.items[self.settled_at];
+            self.settled_at += 1;
+            self.settling_mu.unlock();
+            checked += 1;
+
+            const b = self.slotBranch(item.branch_slot) orelse continue;
+            b.mu.lock();
+            const n = self.node(item.node_id) catch {
+                b.mu.unlock();
+                continue;
+            };
+            if (n.writers > 0 or n.written_ms > before_ms) {
+                b.mu.unlock();
+                self.settling_mu.lock();
+                self.settling.append(self.gpa, item) catch {
+                    self.settling_mu.unlock();
+                    b.mu.lock();
+                    n.settling = false;
+                    b.mu.unlock();
+                    return null;
+                };
+                self.settling_mu.unlock();
                 continue;
             }
-            self.settled_at += 1;
             n.settling = false;
-            if (!live) continue;
+            const written_ms = n.written_ms;
             var pb: PathBuf = undefined;
-            const path = childPath(n.parent.?, "", n.name, &pb) catch continue;
-            const fd = sys.open(n.branch.?.upper, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch continue;
-            return .{ .node = n, .fd = fd, .written_ms = n.written_ms };
+            const path = childPath(n.parent.?, "", n.name, &pb) catch {
+                b.mu.unlock();
+                continue;
+            };
+            const upper = b.upper;
+            // Release branch lock BEFORE `sys.open`: `b.upper` stays valid under `self.mu.rlock()`.
+            b.mu.unlock();
+            const fd = sys.open(upper, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch continue;
+            return .{ .branch_slot = item.branch_slot, .node_id = item.node_id, .fd = fd, .written_ms = written_ms };
         }
-        self.settling.clearRetainingCapacity();
-        self.settled_at = 0;
-        return null;
     }
 
-    fn anySettled(self: *Fs, before_ms: i64) bool {
-        const rest = self.settling.items[self.settled_at..];
-        for (rest[0..@min(rest.len, 64)]) |n| if (n.writers == 0 and n.written_ms <= before_ms) return true;
-        return false;
-    }
-
-    /// True while the file is the one that was read, with the same contents. Needs the lock.
-    fn unchanged(self: *Fs, t: Settled, was: sys.Stat) ?sys.Stat {
-        const n = t.node;
-        if (n.writers > 0 or n.written_ms != t.written_ms or n.branch == null) return null;
-        _ = self.node(n.id) catch return null;
+    /// True while the file is the one that was read, with the same contents. Needs `b.mu`.
+    fn unchanged(self: *Fs, b: *Branch, t: Settled, was: sys.Stat) ?struct { *Node, sys.Stat } {
+        const n = self.node(t.node_id) catch return null;
+        if (n.writers > 0 or n.written_ms != t.written_ms or n.branch != b) return null;
         var pb: PathBuf = undefined;
-        const now = sys.stat(n.branch.?.upper, childPath(n.parent.?, "", n.name, &pb) catch return null) catch return null;
+        const now = sys.stat(b.upper, childPath(n.parent.?, "", n.name, &pb) catch return null) catch return null;
         const same = now.ino == was.ino and now.size == was.size and now.mode == was.mode and now.nlink == was.nlink and
             sys.specToNs(now.mtimespec) == sys.specToNs(was.mtimespec);
-        return if (same) now else null;
+        return if (same) .{ n, now } else null;
     }
 
     pub fn stillSettled(self: *Fs, t: Settled, was: sys.Stat) bool {
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.unchanged(t, was) != null;
+        self.mu.rlock();
+        defer self.mu.runlock();
+        const b = self.slotBranch(t.branch_slot) orelse return false;
+        b.mu.lock();
+        defer b.mu.unlock();
+        return self.unchanged(b, t, was) != null;
     }
 
     /// Every name of a settled file, or null when one of them is not known or was written later.
-    fn namesOf(self: *Fs, t: *const Settled, was: sys.Stat, room: *[8]*Node) ?[]*Node {
-        room[0] = t.node;
+    fn namesOf(_: *Fs, b: *Branch, n: *Node, t: *const Settled, was: sys.Stat, room: *[8]*Node) ?[]*Node {
+        room[0] = n;
         var k: usize = 1;
-        if (was.nlink > 1) for ((self.twins.get(was.ino) orelse return null).items) |m| {
+        if (was.nlink > 1) for ((b.twins.get(was.ino) orelse return null).items) |m| {
             if (std.mem.indexOfScalar(*Node, room[0..k], m) != null) continue;
-            if (m.dead or m.kind != .inner or m.branch != t.node.branch) continue;
+            if (m.dead or m.kind != .inner or m.branch != b) continue;
             var pb: PathBuf = undefined;
-            const st = sys.stat(m.branch.?.upper, childPath(m.parent.?, "", m.name, &pb) catch continue) catch continue;
+            const st = sys.stat(b.upper, childPath(m.parent.?, "", m.name, &pb) catch continue) catch continue;
             if (st.ino != was.ino) continue;
             if (m.writers > 0 or m.written_ms > t.written_ms or k == room.len) return null;
             room[k] = m;
@@ -1372,12 +1831,16 @@ pub const Fs = struct {
     /// Put an identical file in its place, under all its names. False when the file has changed or
     /// moved away, or has a name nobody knows. `name` is then still there.
     pub fn replaceSettled(self: *Fs, t: Settled, was: sys.Stat, dir: sys.Fd, name: [:0]const u8) Error!bool {
-        self.mu.lock();
-        defer self.mu.unlock();
-        const old = self.unchanged(t, was) orelse return false;
+        self.mu.rlock();
+        defer self.mu.runlock();
+        const b = self.slotBranch(t.branch_slot) orelse return false;
+        b.mu.lock();
+        defer b.mu.unlock();
+        const n, const old = self.unchanged(b, t, was) orelse return false;
         var room: [8]*Node = undefined;
-        const names = self.namesOf(&t, was, &room) orelse return false;
-        const upper = t.node.branch.?.upper;
+        const names = self.namesOf(b, n, &t, was, &room) orelse return false;
+        for (names) |m| b.fd_cache.evict(m.id);
+        const upper = b.upper;
         const real = sys.specToNs(old.ctimespec);
         var pb: PathBuf = undefined;
         // A crash in between leaves the names with one file each, of the same contents.
@@ -1388,16 +1851,16 @@ pub const Fs = struct {
             errdefer sys.unlink(dir, extra) catch {};
             try sys.rename(dir, extra, upper, try childPath(m.parent.?, "", m.name, &pb));
         }
-        try sys.rename(dir, name, upper, try childPath(t.node.parent.?, "", t.node.name, &pb));
-        const st = try sys.stat(upper, try childPath(t.node.parent.?, "", t.node.name, &pb));
+        try sys.rename(dir, name, upper, try childPath(n.parent.?, "", n.name, &pb));
+        const st = try sys.stat(upper, try childPath(n.parent.?, "", n.name, &pb));
         for (names) |m| {
-            m.st = st;
+            remember(m, st);
             m.ctime = .{ .real = sys.specToNs(st.ctimespec), .shown = if (m.ctime.real == real) m.ctime.shown else real };
         }
-        if (self.linked.fetchRemove(was.ino)) |kv| try self.linked.put(self.gpa, st.ino, kv.value);
-        if (self.twins.fetchRemove(was.ino)) |kv| {
+        if (b.linked.fetchRemove(was.ino)) |kv| try b.linked.put(self.gpa, st.ino, kv.value);
+        if (b.twins.fetchRemove(was.ino)) |kv| {
             var l = kv.value;
-            const gop = self.twins.getOrPut(self.gpa, st.ino) catch |e| {
+            const gop = b.twins.getOrPut(self.gpa, st.ino) catch |e| {
                 l.deinit(self.gpa);
                 return e;
             };
@@ -1451,31 +1914,71 @@ pub const Fs = struct {
                     try self.nativize(dir);
                     var nb: [64]u8 = undefined;
                     const t = sys.tmpName(&nb);
-                    const fd = try sys.open(b.tmp, t, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+                    const fd = try sys.open(b.tmp, t, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @intCast(ch.low.?.mode & 0o777));
                     sys.close(fd);
-                    try sys.chmod(b.tmp, t, @intCast(ch.low.?.mode & 0o777));
                     try sys.rename(b.tmp, t, b.upper, path);
+                    if (dir.ds) |ds| self.localPut(dir, ds, ch.name, c.DT.REG);
                     try self.dropRef(dir, ch.name);
+                    if (set.mode == null and set.mtime_ns == null) {
+                        self.changed(dir, n.name, false);
+                        n.st = null;
+                        n.noted = 0;
+                        return;
+                    }
                 } else try self.copyUp(dir, &ch);
             }
         }
-        // Creating one file, macOS sets the mode it already has three times and its size once more.
-        if (ch.up) |st| if (kind == .file and set.mtime_ns == null) {
-            const same_mode = if (set.mode) |m| m & 0o777 == st.mode & 0o777 else true;
-            const same_size = if (set.size) |s| s == @as(u64, @intCast(@max(st.size, 0))) else true;
-            if (same_mode and same_size) return;
-        };
-        if (set.size) |size| {
-            const fd = try self.openLocal(n);
-            defer sys.close(fd);
+        // Check each attribute independently so redundant chmod/ftruncate/utimensat calls are skipped
+        // even when another attribute (like mtime) is also being set.
+        const need_size = if (set.size) |s| (if (ch.up) |st| s != @as(u64, @intCast(@max(st.size, 0))) else true) else false;
+        const need_mode = if (set.mode) |m| (kind != .symlink and (if (ch.up) |st| (m & 0o777) != (st.mode & 0o777) else true)) else false;
+        const need_mtime = if (set.mtime_ns) |t| (if (ch.up) |st| t != sys.specToNs(st.mtimespec) else true) else false;
+        if (ch.up != null and !need_size and !need_mode and !need_mtime) return;
+
+        var cached_fd: ?sys.Fd = null;
+        if (need_size) {
+            const size = set.size.?;
+            const fd = b.fd_cache.take(n.id) orelse try self.openLocal(n);
+            cached_fd = fd;
             self.unsettle(n);
-            const rc = c.ftruncate(fd, std.math.cast(i64, size) orelse return error.Invalid);
-            if (rc != 0) return sys.errnoError(std.posix.errno(rc));
+            const rc = c.ftruncate(fd, std.math.cast(i64, size) orelse {
+                b.fd_cache.put(n.id, fd);
+                return error.Invalid;
+            });
+            if (rc != 0) {
+                b.fd_cache.put(n.id, fd);
+                return sys.errnoError(std.posix.errno(rc));
+            }
         }
-        if (set.mode) |m| if (kind != .symlink) try sys.chmod(b.upper, path, @intCast(m & 0o777));
-        if (set.mtime_ns) |t| try sys.setMtime(b.upper, path, t);
-        self.changed(dir, n.name, false);
-        n.st = null;
+        if (need_mode) {
+            const m: c.mode_t = @intCast(set.mode.? & 0o777);
+            if (m & 0o200 == 0) {
+                if (cached_fd) |fd| {
+                    sys.close(fd);
+                    cached_fd = null;
+                } else b.fd_cache.evict(n.id);
+            }
+            try sys.chmod(b.upper, path, m);
+        }
+        if (need_mtime) {
+            errdefer if (cached_fd) |fd| b.fd_cache.put(n.id, fd);
+            try sys.setMtime(b.upper, path, set.mtime_ns.?);
+        }
+        if (cached_fd) |fd| {
+            if (sys.fstat(fd)) |st| remember(n, st) else |_| n.st = null;
+            b.fd_cache.put(n.id, fd);
+        } else if (ch.up) |st0| {
+            // Update cached stat in place when only mode/mtime changed on a single-link entry.
+            if (!n.is_linked and (kind != .file or st0.nlink == 1)) {
+                var st = st0;
+                if (need_mode) st.mode = (st.mode & ~@as(@TypeOf(st.mode), 0o777)) | @as(@TypeOf(st.mode), @intCast(set.mode.? & 0o777));
+                if (need_mtime) st.mtimespec = sys.nsToSpec(set.mtime_ns.?);
+                n.st = st;
+            } else n.st = null;
+        } else {
+            n.st = null;
+        }
+        if (ch.up == null) self.changed(dir, n.name, false) else self.changedAttr(dir, n.name);
         n.noted = 0;
     }
 
@@ -1502,13 +2005,21 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const path = try childPath(dir, "", name, &pb);
         const fd = try sys.open(b.upper, path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @intCast(mode & 0o777));
-        defer sys.close(fd);
+        var fd_owned = true;
+        defer if (fd_owned) sys.close(fd);
+        if (dir.ds) |ds| self.localPut(dir, ds, name, c.DT.REG);
         self.changed(dir, name, false);
         const n = try self.fresh(dir, name);
         if (sys.fstat(fd)) |st| {
             // The daemon clears its umask; anything else that embeds the engine may not have.
-            if (st.mode & 0o777 == mode & 0o777) remember(n, st) else try sys.chmod(b.upper, path, @intCast(mode & 0o777));
+            if (st.mode & 0o777 == mode & 0o777) {
+                remember(n, st);
+            } else try sys.chmod(b.upper, path, @intCast(mode & 0o777));
         } else |_| {}
+        if (mode & 0o200 != 0) {
+            b.fd_cache.put(n.id, fd);
+            fd_owned = false;
+        }
         return n;
     }
 
@@ -1527,8 +2038,15 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         // Beside an existing whiteout the new directory is opaque, so old contents stay hidden.
         try sys.mkdir(b.upper, try childPath(dir, "", name, &pb), @intCast(mode & 0o777 | 0o700));
+        if (dir.ds) |ds| self.localPut(dir, ds, name, c.DT.DIR);
         self.changed(dir, name, false);
-        return self.fresh(dir, name);
+        const k = try self.fresh(dir, name);
+        // Pre-populate empty native DirState so the first lookup/create inside avoids `DirIter`.
+        if (self.gpa.create(DirState)) |kds| {
+            kds.* = .{ .lower = null, .native = true };
+            k.ds = kds;
+        } else |_| {}
+        return k;
     }
 
     pub fn symlink(self: *Fs, dir: *Node, name: []const u8, target: []const u8) Error!*Node {
@@ -1542,6 +2060,7 @@ pub const Fs = struct {
         try self.nativize(dir);
         var pb: PathBuf = undefined;
         try sys.symlink(t, b.upper, try childPath(dir, "", name, &pb));
+        if (dir.ds) |ds| self.localPut(dir, ds, name, c.DT.LNK);
         self.changed(dir, name, false);
         return self.fresh(dir, name);
     }
@@ -1564,15 +2083,18 @@ pub const Fs = struct {
         const from = try childPath(src_dir, "", n.name, &p1);
         const st = try sys.stat(b.upper, from);
         b.links = true;
+        n.is_linked = true;
         // Both names must report one file number from now on.
-        const gop = try self.linked.getOrPut(self.gpa, st.ino);
+        const gop = try b.linked.getOrPut(self.gpa, st.ino);
         if (!gop.found_existing or st.nlink == 1) gop.value_ptr.* = n.id;
         try sys.link(b.upper, from, b.upper, try childPath(dir, "", name, &p2));
+        if (dir.ds) |ds| self.localPut(dir, ds, name, c.DT.REG);
         self.changed(src_dir, n.name, false);
         self.changed(dir, name, false);
         n.st = null;
         const other = try self.fresh(dir, name);
-        const tw = try self.twins.getOrPut(self.gpa, st.ino);
+        other.is_linked = true;
+        const tw = try b.twins.getOrPut(self.gpa, st.ino);
         if (!tw.found_existing or st.nlink == 1) {
             if (tw.found_existing) tw.value_ptr.clearRetainingCapacity() else tw.value_ptr.* = .empty;
             try tw.value_ptr.append(self.gpa, n);
@@ -1599,10 +2121,31 @@ pub const Fs = struct {
 
     pub fn unlink(self: *Fs, dir: *Node, name: []const u8) Error!void {
         const b = try self.inside(dir);
-        const ch = try self.resolve(dir, name);
-        if (!ch.visible()) return error.NotFound;
+        var ch = try self.resolve(dir, name);
+        if (!ch.visible()) {
+            // Cold path: catch a file created directly in `upper/` outside `Fs` before returning NotFound.
+            if (dir.ds) |ds| if (ds.native and !isControlName(name) and name.len <= max_name) {
+                var pb_chk: PathBuf = undefined;
+                if (sys.stat(b.upper, try childPath(dir, "", name, &pb_chk))) |st| {
+                    const dt_kind: u8 = switch (kindOf(st)) {
+                        .dir => c.DT.DIR,
+                        .symlink => c.DT.LNK,
+                        else => c.DT.REG,
+                    };
+                    self.localPut(dir, ds, name, dt_kind);
+                    ch = try self.resolve(dir, name);
+                } else |_| {}
+            };
+            if (!ch.visible()) return error.NotFound;
+        }
         if (ch.kind() == .dir) return error.IsDir;
         if (ch.ghost != null) return self.forget(dir, name);
+        // Copy `ch.name` before mutating `ds.local`, which may own `ch.name`'s slice.
+        var cnb: [max_name]u8 = undefined;
+        @memcpy(cnb[0..ch.name.len], ch.name);
+        ch.name = cnb[0..ch.name.len];
+        if (b.kids.get(.{ .parent = dir.id, .name = ch.name })) |k| b.fd_cache.evict(k.id);
+        if (!std.mem.eql(u8, ch.name, name)) if (b.kids.get(.{ .parent = dir.id, .name = name })) |k| b.fd_cache.evict(k.id);
         const scratch = isScratch(dir, name);
         try self.hideLower(dir, &ch, !scratch);
         if (ch.up != null) {
@@ -1617,6 +2160,10 @@ pub const Fs = struct {
                 try self.logUndo(b, .{ .kind = .file, .ms = nowMs(), .n = k, .aux = "", .path = path });
                 try sys.rename(b.upper, path, b.removed, std.fmt.bufPrintSentinel(&nb, "{d}", .{k}, 0) catch unreachable);
             }
+            if (dir.ds) |ds| {
+                self.localDel(ds, ch.name);
+                if (!std.mem.eql(u8, ch.name, name)) self.localDel(ds, name);
+            }
         }
         self.changed(dir, ch.name, true);
         self.forget(dir, ch.name);
@@ -1626,21 +2173,27 @@ pub const Fs = struct {
     pub fn rmdir(self: *Fs, dir: *Node, name: []const u8) Error!void {
         if (dir.kind == .project) {
             const n = try self.lookup(dir, name);
-            if ((try self.list(n)).len != 0) return error.NotEmpty;
+            if (!try self.isDirEmpty(n)) return error.NotEmpty;
             const b = n.branch.?;
             try self.hooks.put_away(self.hooks.ctx, b);
             self.removeBranch(b);
             return;
         }
         _ = try self.inside(dir);
-        const ch = try self.resolve(dir, name);
+        var ch = try self.resolve(dir, name);
         if (!ch.visible()) return error.NotFound;
         if (ch.kind() != .dir) return error.NotDir;
+        var cnb: [max_name]u8 = undefined;
+        @memcpy(cnb[0..ch.name.len], ch.name);
+        ch.name = cnb[0..ch.name.len];
         const n = try self.lookup(dir, name);
-        if ((try self.list(n)).len != 0) return error.NotEmpty;
+        if (!try self.isDirEmpty(n)) return error.NotEmpty;
         const scratch = isScratch(dir, name);
         try self.hideLower(dir, &ch, !scratch);
-        if (ch.up) |st| try self.removeEmptyLocal(dir, n, st.mode, !scratch);
+        if (ch.up) |st| {
+            try self.removeEmptyLocal(dir, n, st.mode, !scratch);
+            if (dir.ds) |ds| self.localDel(ds, ch.name);
+        }
         self.changed(dir, ch.name, true);
         self.forget(dir, ch.name);
         self.dropDir(n);
@@ -1651,6 +2204,48 @@ pub const Fs = struct {
         const b = dir.branch.?;
         var pb: PathBuf = undefined;
         const path = try childPath(dir, "", n.name, &pb);
+        // Fast path: when `n.ds` is populated and has no local files, unlink any known control
+        // files directly and batch their undo records in one write (0 `DirIter`s).
+        if (n.ds) |nds| if (nds.native and nds.local.count() == 0) {
+            if (nds.ctl.count() > 0) {
+                var batch: std.ArrayListUnmanaged(u8) = .empty;
+                defer batch.deinit(self.gpa);
+                const ms = nowMs();
+                var ci = nds.ctl.iterator();
+                while (ci.next()) |kv| {
+                    if (log and kv.value_ptr.white) {
+                        var qb: PathBuf = undefined;
+                        var lb: [2400]u8 = undefined;
+                        const rec = undo.encode(&lb, .{ .kind = .old_white, .ms = ms, .n = 0, .aux = "", .path = try childPath(n, "", kv.key_ptr.*, &qb) }) orelse return error.NameTooLong;
+                        try batch.appendSlice(self.gpa, rec);
+                    }
+                }
+                if (batch.items.len > 0) try self.logUndoRaw(b, batch.items, .old_white);
+                var ci2 = nds.ctl.iterator();
+                while (ci2.next()) |kv| {
+                    var qb: PathBuf = undefined;
+                    if (kv.value_ptr.white) {
+                        sys.unlink(b.upper, try childPath(n, undo.white_prefix, kv.key_ptr.*, &qb)) catch |e| if (e != error.NotFound) return e;
+                        kv.value_ptr.white = false;
+                    }
+                    if (kv.value_ptr.ref != null) {
+                        sys.unlink(b.upper, try childPath(n, undo.ref_prefix, kv.value_ptr.spelled, &qb)) catch |e| if (e != error.NotFound) return e;
+                        kv.value_ptr.ref = null;
+                    }
+                }
+            }
+            if (log) try self.logUndo(b, .{ .kind = .dir, .ms = nowMs(), .n = mode & 0o777, .aux = "", .path = path });
+            sys.rmdir(b.upper, path) catch |e| {
+                if (e != error.NotEmpty) return e;
+                // Fall back to disk scan if case-differing whiteout files remain.
+                return self.removeEmptyLocalScan(b, n, path, mode, false);
+            };
+            return;
+        };
+        return self.removeEmptyLocalScan(b, n, path, mode, log);
+    }
+
+    fn removeEmptyLocalScan(self: *Fs, b: *Branch, n: *Node, path: [:0]const u8, mode: u32, log: bool) Error!void {
         while (true) {
             var it = try sys.DirIter.init(b.upper, path);
             defer it.deinit();
@@ -1674,8 +2269,11 @@ pub const Fs = struct {
         const b = try self.inside(d1);
         if (try self.inside(d2) != b) return error.CrossDevice;
         checkNew(n2) catch |e| return if (e == error.Exists) error.Invalid else e;
-        const src = try self.resolve(d1, n1);
+        var src = try self.resolve(d1, n1);
         if (!src.visible()) return error.NotFound;
+        var snb: [max_name]u8 = undefined;
+        @memcpy(snb[0..src.name.len], src.name);
+        src.name = snb[0..src.name.len];
         const from = try self.lookup(d1, n1);
         if (src.ghost != null) {
             const at = try self.resolve(d2, n2);
@@ -1683,16 +2281,22 @@ pub const Fs = struct {
             if (at.visible()) try self.unlink(d2, n2);
             self.forgetKeepNode(d1, n1);
             from.parent = d2;
-            from.name = try self.arena.allocator().dupe(u8, n2);
-            return self.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
+            from.name = try b.arena.allocator().dupe(u8, n2);
+            return b.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
         }
         const src_dir = src.kind() == .dir;
         if (src_dir) {
             var p: ?*Node = d2;
             while (p) |x| : (p = x.parent) if (x == from) return error.Invalid;
         }
-        if ((try self.resolve(d2, n2)).ghost != null) self.forget(d2, n2);
-        const dst = try self.resolve(d2, n2);
+        var dst = try self.resolve(d2, n2);
+        if (dst.ghost != null) {
+            self.forget(d2, n2);
+            dst = try self.resolve(d2, n2);
+        }
+        var dnb: [max_name]u8 = undefined;
+        @memcpy(dnb[0..dst.name.len], dst.name);
+        dst.name = dnb[0..dst.name.len];
         const same_entry = d1 == d2 and dst.visible() and std.mem.eql(u8, src.name, dst.name);
         if (same_entry and std.mem.eql(u8, n1, n2)) return;
         if (dst.visible() and !same_entry) {
@@ -1700,7 +2304,7 @@ pub const Fs = struct {
                 if (!src_dir) return error.IsDir;
                 const t = try self.lookup(d2, n2);
                 if (t == from) return;
-                if ((try self.list(t)).len != 0) return error.NotEmpty;
+                if (!try self.isDirEmpty(t)) return error.NotEmpty;
             } else if (src_dir) return error.NotDir;
         }
         try self.nativize(d2);
@@ -1714,10 +2318,18 @@ pub const Fs = struct {
             // An empty directory in the way.
             const t = try self.lookup(d2, n2);
             try self.hideLower(d2, &dst, false);
-            if (dst.up) |st| try self.removeEmptyLocal(d2, t, st.mode, false);
+            if (dst.up) |st| {
+                try self.removeEmptyLocal(d2, t, st.mode, false);
+                if (d2.ds) |ds2| self.localDel(ds2, dst.name);
+            }
             self.dropDir(t);
         }
         if (silly and !isScratch(d1, n1)) try self.logUndo(b, .{ .kind = .silly, .ms = nowMs(), .n = 0, .aux = new_path, .path = old_path });
+
+        if (!same_entry) {
+            if (b.kids.get(.{ .parent = d2.id, .name = if (dst.visible()) dst.name else n2 })) |dk| b.fd_cache.evict(dk.id);
+        }
+        b.fd_cache.evict(from.id);
 
         if (src.up == null or src_dir) {
             if (src.low) |l| try self.setRef(d2, n2, l) else if (dst.ref) try self.dropRef(d2, n2);
@@ -1728,9 +2340,19 @@ pub const Fs = struct {
             if (!src_dir and src.in_tree and !src.white) try self.setWhite(d1, src.name);
             if (!src_dir and src.ref) try self.dropRef(d1, src.name);
             try sys.rename(b.upper, old_path, b.upper, new_path);
+            const dt_kind: u8 = switch (kindOf(src.up.?)) {
+                .dir => c.DT.DIR,
+                .symlink => c.DT.LNK,
+                else => c.DT.REG,
+            };
+            if (d1.ds) |ds1| {
+                if (!same_entry) self.localDel(ds1, src.name);
+            }
+            if (d2.ds) |ds2| self.localPut(d2, ds2, n2, dt_kind);
             if (!src_dir and dst.ref and !same_entry) try self.dropRef(d2, n2);
         } else if (dst.up != null and !src_dir and !same_entry) {
             try sys.unlink(b.upper, new_path); // the metadata-only entry written above now shows
+            if (d2.ds) |ds2| self.localDel(ds2, dst.name);
         }
         if (!(same_entry and self.sameKey(src.name, n2))) try self.hideLower(d1, &(try self.resolveControl(d1, src.name)), false);
 
@@ -1738,8 +2360,15 @@ pub const Fs = struct {
         self.forgetKeepNode(d1, src.name);
         from.parent = d2;
         from.st = null;
-        from.name = try self.arena.allocator().dupe(u8, n2);
-        try self.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
+        from.regen = .unknown;
+        if (src_dir) {
+            // Reset cached regen bit on descendants since their ancestry changed.
+            for (b.nodes.items) |cand| if (cand.regen != .unknown) {
+                cand.regen = .unknown;
+            };
+        }
+        from.name = try b.arena.allocator().dupe(u8, n2);
+        try b.kids.put(self.gpa, .{ .parent = d2.id, .name = from.name }, from);
         if (from.ds) |ds| {
             self.dropListing(ds);
             // A directory that was only a tree entry is now a metadata-only one; its state holds.
@@ -1763,7 +2392,7 @@ pub const Fs = struct {
     }
 
     fn forgetKeepNode(self: *Fs, dir: *Node, name: []const u8) void {
-        _ = self.kids.remove(.{ .parent = dir.id, .name = name });
+        _ = self.kidsOf(dir).remove(.{ .parent = dir.id, .name = name });
     }
 
     /// Flush one file, or the folder's own entries, to the device.
@@ -1774,6 +2403,24 @@ pub const Fs = struct {
         if (ch.up == null or isScratch(dir, n.name)) return null;
         var pb: PathBuf = undefined;
         return sys.open(n.branch.?.upper, try childPath(dir, "", n.name, &pb), .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch null;
+    }
+
+    /// Borrow a cached descriptor for COMMIT sync (0 `openat`) or open read-only.
+    pub fn takeForSync(self: *Fs, n: *Node) Error!struct { fd: ?sys.Fd, cached: bool } {
+        if (n.kind != .inner) return .{ .fd = null, .cached = false };
+        const dir = n.parent.?;
+        if (isScratch(dir, n.name)) return .{ .fd = null, .cached = false };
+        const b = n.branch.?;
+        if (b.fd_cache.take(n.id)) |fd| return .{ .fd = fd, .cached = true };
+        return .{ .fd = try self.openForSync(n), .cached = false };
+    }
+
+    pub fn returnSyncFd(_: *Fs, n: *Node, fd: sys.Fd, cached: bool) void {
+        if (cached and !n.dead and n.branch != null) {
+            n.branch.?.fd_cache.put(n.id, fd);
+        } else {
+            sys.close(fd);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1799,6 +2446,8 @@ pub const Fs = struct {
         for ([_][:0]const u8{ "upper", "removed", "tmp" }) |d| sys.mkdir(dir, d, 0o700) catch |e| if (e != error.Exists) return e;
         const b = try self.gpa.create(Branch);
         errdefer self.gpa.destroy(b);
+        const log_fd = try sys.open(dir, "undo.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+        const log_sz: i64 = if (sys.fstat(log_fd)) |st| st.size else |_| 0;
         b.* = .{
             .folder = "",
             .project = p,
@@ -1806,16 +2455,20 @@ pub const Fs = struct {
             .upper = try sys.openDir(dir, "upper"),
             .removed = try sys.openDir(dir, "removed"),
             .tmp = try sys.openDir(dir, "tmp"),
-            .log = try sys.open(dir, "undo.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600),
+            .log = log_fd,
+            .log_size = log_sz,
             .base = opts.base,
             .base_time_ns = opts.base_time_ns,
             .owner = opts.owner,
+            .arena = std.heap.ArenaAllocator.init(self.gpa),
         };
         // An index may hold a token from before this folder was closed and opened again. Every
         // number from then must read as forgotten.
         self.epoch += 1 << 32;
         b.clock = self.epoch;
+        b.edit_clock = self.epoch;
         b.forgotten = self.epoch;
+        b.change_log_floor = self.epoch;
         // A new run of the daemon does not know what happened in between; start past every old number,
         // also those only the log still names.
         if (sys.readFile(self.gpa, dir, "undo.log", 1 << 30)) |text| {
@@ -1837,6 +2490,8 @@ pub const Fs = struct {
         while (tmp.next()) |e| sys.removeTree(b.tmp, e.name) catch {};
         tmp.deinit();
         b.last_kind = .white;
+        try self.slots.append(self.gpa, b);
+        b.slot = @intCast(self.slots.items.len);
         const known = self.kids.get(.{ .parent = p.node.id, .name = folder });
         const n = known orelse try self.newNode(p.node, folder, .branch);
         self.dropDir(n);
@@ -1860,18 +2515,17 @@ pub const Fs = struct {
     }
 
     fn forgetBranch(self: *Fs, b: *Branch, stays: bool) void {
-        for (self.nodes.items) |n| if (n.branch == b) {
-            self.dropDir(n);
-            if (stays and n == b.node) {
-                n.branch = null;
-                n.st = null;
-                continue;
-            }
-            self.freeGhost(n);
-            n.dead = true;
-            _ = self.kids.remove(.{ .parent = n.parent.?.id, .name = n.name });
-            n.branch = null;
-        };
+        if (b.slot > 0 and b.slot <= self.slots.items.len) self.slots.items[b.slot - 1] = null;
+        self.dropDir(b.node);
+        if (stays) {
+            b.node.branch = null;
+            b.node.st = null;
+        } else {
+            self.freeGhost(b.node);
+            b.node.dead = true;
+            _ = self.kids.remove(.{ .parent = b.node.parent.?.id, .name = b.node.name });
+            b.node.branch = null;
+        }
         _ = b.project.branches.remove(b.folder);
         self.virtual_ns = sys.nowNs();
         self.freeBranch(b);
@@ -1950,16 +2604,21 @@ pub const Fs = struct {
             var tb: [64]u8 = undefined;
             const t = sys.tmpName(&tb);
             try sys.rename(b.upper, at, b.tmp, t);
+            if (dir.ds) |ds| self.localDel(ds, name);
             sys.removeTree(b.tmp, t) catch {};
             return true;
         }
         const known = copies.get(path) orelse return false;
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| if (n.writers > 0) return false;
+        if (b.kids.get(.{ .parent = dir.id, .name = name })) |n| {
+            if (n.writers > 0) return false;
+            b.fd_cache.evict(n.id);
+        }
         if (!untouched(known.st, st)) return false;
         var pb: PathBuf = undefined;
         var nb: [64]u8 = undefined;
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, sys.tmpName(&nb));
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
+        if (dir.ds) |ds| self.localDel(ds, name);
+        if (b.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
         return true;
     }
 
@@ -2010,11 +2669,15 @@ pub const Fs = struct {
         }
         try sys.setMtime(b.dir, "upper", now_ns);
         b.base = new;
-        for (self.nodes.items) |n| if (n.branch == b) {
+        self.dropDir(b.node);
+        b.node.st = null;
+        b.node.noted = 0;
+        for (b.nodes.items) |n| {
             self.dropDir(n);
             n.st = null;
             n.noted = 0;
-        };
+            n.regen = .unknown;
+        }
         for (paths) |p| {
             const gop = try b.changes.getOrPut(self.gpa, p);
             if (!gop.found_existing) gop.key_ptr.* = self.gpa.dupe(u8, p) catch |e| {
@@ -2022,6 +2685,7 @@ pub const Fs = struct {
                 return e;
             };
             gop.value_ptr.* = b.clock;
+            self.appendChangeLog(b, gop.key_ptr.*);
         }
     }
 
@@ -2034,7 +2698,11 @@ pub const Fs = struct {
         try self.keepVisible(b.node, old, try self.getTree(b.project, new));
         try persist(ctx);
         b.base = new;
-        for (self.nodes.items) |n| if (n.branch == b) self.dropDir(n);
+        self.dropDir(b.node);
+        for (b.nodes.items) |n| {
+            self.dropDir(n);
+            n.regen = .unknown;
+        }
     }
 
     fn keepVisible(self: *Fs, dir: *Node, old: ?*tree.Tree, new: ?*tree.Tree) Error!void {
@@ -2092,7 +2760,10 @@ pub const Fs = struct {
         if (ch.white or ch.ref or !ch.in_tree or kindOf(up) == .dir) return false;
         const e = (try self.dirState(dir)).lower.?.get(name, false) orelse return false;
         if (!std.mem.eql(u8, &e.oid, &s.oid)) return false;
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| if (n.writers > 0) return false;
+        if (b.kids.get(.{ .parent = dir.id, .name = name })) |n| {
+            if (n.writers > 0) return false;
+            b.fd_cache.evict(n.id);
+        }
         var pb: PathBuf = undefined;
         const path = try childPath(dir, "", name, &pb);
         const st = try sys.stat(b.upper, path);
@@ -2104,10 +2775,11 @@ pub const Fs = struct {
         const parent: [:0]const u8 = if (dir.kind == .branch) "." else try childPath(dir.parent.?, "", dir.name, &db);
         const before = try sys.stat(b.upper, parent);
         try sys.unlink(b.upper, path);
+        if (dir.ds) |ds| self.localDel(ds, name);
         // Nothing in the folder changed for anyone who looks, so its time stays too.
         sys.setMtime(b.upper, parent, sys.specToNs(before.mtimespec)) catch {};
         dir.st = null;
-        if (self.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
+        if (b.kids.get(.{ .parent = dir.id, .name = name })) |n| n.st = null;
         return true;
     }
 
@@ -2135,6 +2807,7 @@ pub const Fs = struct {
         var pb: PathBuf = undefined;
         const t = sys.tmpName(buf);
         try sys.rename(b.upper, try childPath(dir, "", name, &pb), b.tmp, t);
+        if (dir.ds) |ds| self.localDel(ds, name);
         self.dropBelow(dir, name);
         self.changed(dir, name, true);
         self.forget(dir, name);
@@ -2143,10 +2816,12 @@ pub const Fs = struct {
 
     /// Forget what is remembered about a local folder that just went, and about all it held.
     fn dropBelow(self: *Fs, dir: *Node, name: []const u8) void {
-        const top = self.kids.get(.{ .parent = dir.id, .name = name }) orelse return;
-        for (self.nodes.items) |n| {
+        const b = dir.branch orelse return;
+        const top = b.kids.get(.{ .parent = dir.id, .name = name }) orelse return;
+        for (b.nodes.items) |n| {
             var p: ?*Node = n;
             while (p) |x| : (p = x.parent) if (x == top) {
+                b.fd_cache.evict(n.id);
                 self.dropDir(n);
                 n.st = null;
                 break;
@@ -2159,35 +2834,38 @@ pub const Fs = struct {
         var w = try git.IndexWriter.init(self.gpa);
         errdefer w.deinit();
         if (b.base) |base| {
-            if (self.missingTree(b.project, base)) |hole| {
+            b.project.trees_mu.rlock();
+            const hole_opt = self.missingTreeLocked(b.project, base);
+            const root_tree = if (hole_opt == null) b.project.trees.get(base).? else null;
+            b.project.trees_mu.runlock();
+            if (hole_opt) |hole| {
                 // Everything at once first. Whatever that did not bring is asked for by itself, so
                 // each round either makes progress or fails.
                 const src = &b.project.source;
                 const first = b.listed == null or !std.mem.eql(u8, &b.listed.?, &base);
                 b.listed = base;
-                self.need = if (first) .{ .deep = .{ .src = src, .oid = base } } else .{ .tree = .{ .src = src, .oid = hole } };
+                tls_need = if (first) .{ .deep = .{ .src = src, .oid = base } } else .{ .tree = .{ .src = src, .oid = hole } };
                 return error.Pending;
             }
             var path: PathBuf = undefined;
-            _ = try self.indexDir(&w, b, b.project.trees.get(base).?, "", &path, 0);
+            b.project.trees_mu.rlock();
+            defer b.project.trees_mu.runlock();
+            _ = try self.indexDir(&w, b, root_tree.?, "", &path, 0);
         }
         _ = try w.finish(token);
         return w;
     }
 
-    fn missingTree(self: *Fs, p: *Project, oid: Oid) ?Oid {
+    fn missingTreeLocked(self: *Fs, p: *Project, oid: Oid) ?Oid {
         const t = p.trees.get(oid) orelse return oid;
-        for (t.entries) |e| if (e.kind == .dir) if (self.missingTree(p, e.oid)) |m| return m;
+        for (t.entries) |e| if (e.kind == .dir) if (self.missingTreeLocked(p, e.oid)) |m| return m;
         return null;
     }
 
     fn indexDir(self: *Fs, w: *git.IndexWriter, b: *Branch, t: *tree.Tree, name: []const u8, path: *PathBuf, len: usize) Error!void {
         const d = try w.beginDir(name);
-        const entries = try self.gpa.dupe(tree.Entry, t.entries);
-        defer self.gpa.free(entries);
-        std.mem.sort(tree.Entry, entries, {}, tree.gitOrder);
         var subdirs: u32 = 0;
-        for (entries) |e| {
+        for (t.entries) |e| {
             const end = len + e.name.len;
             if (end + 1 >= path.len) return error.NameTooLong;
             @memcpy(path[len..end], e.name);
@@ -2206,11 +2884,22 @@ pub const Fs = struct {
         try out.print(gpa, "{s}\x00{s}/\x00", .{ path, path });
     }
 
-    /// Paths changed after `since`, for Git's change query. Null when that is no longer known.
+    /// Paths changed after `since`, for Git's change query. False when that is no longer known.
     pub fn changesSince(self: *Fs, b: *Branch, since: u64, out: *std.ArrayListUnmanaged(u8)) error{OutOfMemory}!bool {
         b.asked = b.clock;
         b.clock += 1;
         if (since < b.forgotten or since > b.clock) return false;
+        // Fast O(changed) tail scan when `since` is covered by the chronological change log.
+        if (since > b.change_log_floor) {
+            var i = b.change_log.items.len;
+            while (i > 0) {
+                i -= 1;
+                const rec = b.change_log.items[i];
+                if (rec.clock < since) break;
+                try addChanged(self.gpa, out, rec.key);
+            }
+            return true;
+        }
         var it = b.changes.iterator();
         while (it.next()) |kv| if (kv.value_ptr.* >= since) {
             try addChanged(self.gpa, out, kv.key_ptr.*);

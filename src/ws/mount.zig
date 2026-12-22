@@ -20,7 +20,7 @@ pub const Options = struct {
     socket: []const u8,
     dir: [:0]const u8,
     handle: [16]u8,
-    io_size: u32 = 1 << 16,
+    io_size: u32 = 256 << 10,
     readahead: u32 = 16,
     /// Seconds the kernel may trust attributes. Everything that changes a file goes through the
     /// kernel, and the daemon itself never changes what an attribute says.
