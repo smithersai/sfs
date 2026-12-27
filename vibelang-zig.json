@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "forms": {
+    "module": {
+      "fields": {
+        "name": "id"
+      },
+      "key": "name",
+      "emit": {
+        "export": "pub const $name = @import(\"$name.zig\");\n",
+        "test": "    _ = $name;\n"
+      }
+    },
+    "manifest": {
+      "fields": {
+        "size": "u16"
+      },
+      "key": "size",
+      "emit": "    const m${size}k = try buildSyntheticManifest(alloc, ${size}_000);\n    defer alloc.free(m${size}k);\n"
+    },
+    "decode": {
+      "fields": {
+        "size": "u16",
+        "warmup": "u16",
+        "samples": "u16"
+      },
+      "key": "size",
+      "emit": "    const dec${size}k = try benchDecode(alloc, \"sfs1_decode_${size}k\", m${size}k, $warmup, $samples);\n"
+    }
+  },
+  "regions": [
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 4,
+      "lines": 4,
+      "source": "vibelang-zig/storage.vzig",
+      "view": "export"
+    },
+    {
+      "form": "module",
+      "file": "src/root.zig",
+      "start": 16,
+      "lines": 4,
+      "source": "vibelang-zig/storage.vzig",
+      "view": "test"
+    },
+    {
+      "form": "manifest",
+      "file": "src/bench.zig",
+      "start": 177,
+      "lines": 6,
+      "source": "vibelang-zig/manifest.vzig"
+    },
+    {
+      "form": "decode",
+      "file": "src/bench.zig",
+      "start": 185,
+      "lines": 3,
+      "source": "vibelang-zig/decode.vzig"
+    }
+  ]
+}
