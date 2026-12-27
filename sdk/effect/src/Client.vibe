@@ -39,11 +39,13 @@ export interface SfsRepoStatus {
 
 export interface SfsCommitResult {
   commitId: string
-  repoId: string
-  manifestSha256: string
-  gitTreeOid: string
-  gitCommitOid: string
-  message: string
+  /** sfsd requires only commitId when forwarding a Hub receipt. */
+  repoId?: string
+  manifestSha256?: string
+  gitTreeOid?: string
+  gitCommitOid?: string
+  message?: string
+  sandboxGeneration?: number
 }
 
 export service SfsControl {
@@ -58,7 +60,18 @@ export service SfsControl {
 export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Layer<SfsControl> {
   const base = ctlBaseUrl.replace(/\/+$/, "")
 
-  function requestJson<T>(method: string, path: string, body?: unknown): T!SfsError {
+  function requestJson<T>(
+    method: string,
+    path: string,
+    fields: Readonly<Record<string, "string" | "number" | "boolean" | "dirty" | "number?" | "string?">>,
+    body?: unknown,
+    repoId?: string
+  ): T!SfsError {
+    // Match the daemon's isValidRepoId before fetch can normalize the path.
+    if (repoId !== undefined && !/^(?!\.{1,2}\/)[a-zA-Z0-9_.-]{1,128}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,128}$/.test(repoId)) {
+      throw new SfsProtocolError({ operation: `${method} ${path}`, message: `invalid repo ID: ${repoId}` })
+    }
+
     const res = try(
       async (b, m, p, payload, tok) => {
         const headers: Record<string, string> = {}
@@ -82,7 +95,7 @@ export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Lay
     )
 
     if (res.status === 401 || res.status === 403) {
-      throw new SfsPermissionError({ repoId: path, message: res.text })
+      throw new SfsPermissionError({ ...(repoId !== undefined ? { repoId } : {}), message: res.text })
     }
     if (res.status === 404) {
       throw new SfsNotFoundError({ target: path, message: res.text })
@@ -91,38 +104,71 @@ export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Lay
       throw new SfsProtocolError({ operation: `${method} ${path}`, message: `HTTP ${res.status}: ${res.text}` })
     }
     return try(
-      (t, m, p) => {
+      (t, m, p, fields) => {
         const parsed = JSON.parse(t)
-        if (parsed === null || typeof parsed !== "object") {
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error(`expected JSON object from ${m} ${p}`)
+        }
+        for (const [name, kind] of Object.entries(fields)) {
+          const value = parsed[name]
+          if (kind === "dirty") {
+            if (!Array.isArray(value) || !value.every((entry) =>
+              typeof entry?.path === "string" && typeof entry.size === "number" &&
+              ["put", "mkdir", "symlink", "tombstone"].includes(entry.op)
+            )) {
+              throw new Error(`expected dirty entries from ${m} ${p}`)
+            }
+            continue
+          }
+          const optional = kind.endsWith("?")
+          if (optional && value === undefined) continue
+          const expected = optional ? kind.slice(0, -1) : kind
+          if (typeof value !== expected) {
+            throw new Error(`expected ${expected} field "${name}" from ${m} ${p}`)
+          }
         }
         return parsed as T
       },
       (cause) => new SfsProtocolError({ operation: `${method} ${path}`, message: String(cause), cause }),
       res.text,
       method,
-      path
+      path,
+      fields
     )
   }
 
   return Layer.succeed(SfsControl, {
     stats() {
-      return requestJson<SfsStats>("GET", "/ctl/stats")
+      return requestJson<SfsStats>("GET", "/ctl/stats", {
+        sandboxId: "string", actor: "string", instanceId: "number", generation: "number",
+        hydratedOk: "boolean", mountedRepos: "number", cacheHits: "number", cacheMisses: "number",
+        cacheEvictions: "number", cacheCorruptions: "number", cacheSkips: "number",
+        fetchErrors: "number", batchPrefetches: "number", manifestsLoaded: "number"
+      })
     },
     status(repoId) {
-      return requestJson<SfsRepoStatus>("GET", `/ctl/status/${repoId}`)
+      return requestJson<SfsRepoStatus>("GET", `/ctl/status/${repoId}`, {
+        repoId: "string", ref: "string", baseCommitId: "string", clock: "number",
+        writable: "boolean", dirty: "dirty", instanceId: "number?", lastDeleteClock: "number?"
+      }, undefined, repoId)
     },
     commit(repoId, message) {
-      return requestJson<SfsCommitResult>("POST", `/ctl/commit/${repoId}`, { message })
+      // sfsd forwards the Hub response. Minimal successful commits contain only a commitId.
+      return requestJson<SfsCommitResult>("POST", `/ctl/commit/${repoId}`, {
+        commitId: "string", repoId: "string?", manifestSha256: "string?", gitTreeOid: "string?",
+        gitCommitOid: "string?", message: "string?", sandboxGeneration: "number?"
+      }, { message }, repoId)
     },
     flush() {
-      return requestJson<{ flushed: number; generation?: number }>("POST", "/ctl/flush", {})
+      return requestJson<{ flushed: number; generation?: number }>("POST", "/ctl/flush", { flushed: "number", generation: "number?" }, {})
     },
     prefetch(repoId, dir) {
-      return requestJson<{ prefetched: number }>("POST", `/ctl/prefetch/${repoId}`, { dir: dir ?? "" })
+      return requestJson<{ prefetched: number }>("POST", `/ctl/prefetch/${repoId}`, { prefetched: "number" }, { dir: dir ?? "" }, repoId)
     },
     rebind(sandboxId) {
-      return requestJson<{ rebound: boolean; hydrated?: number; generation?: number }>("POST", "/ctl/rebind", { sandboxId })
+      return requestJson<{ rebound: boolean; hydrated?: number; generation?: number }>("POST", "/ctl/rebind", {
+        rebound: "boolean", hydrated: "number?", generation: "number?"
+      }, { sandboxId })
     }
   })
 }
