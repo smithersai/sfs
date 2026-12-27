@@ -5,7 +5,8 @@ export error SfsConnectionError {
 }
 
 export error SfsPermissionError {
-  repoId: string
+  /** Present only for operations scoped to a repository. */
+  repoId?: string
   message: string
 }
 

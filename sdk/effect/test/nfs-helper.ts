@@ -59,7 +59,8 @@ export class LiveNfsClient {
   private readonly nfsExport: string
   private buf: Buffer = Buffer.alloc(0)
   private xid = 1
-  private pending: ((pkt: Buffer) => void) | null = null
+  private pending: { resolve: (pkt: Buffer) => void; reject: (err: Error) => void } | null = null
+  private failure: Error | null = null
 
   private constructor(sock: nodeNet.Socket, nfsExport: string) {
     this.sock = sock
@@ -74,10 +75,19 @@ export class LiveNfsClient {
           this.buf = this.buf.subarray(4 + len)
           const cb = this.pending
           this.pending = null
-          if (cb) cb(pkt)
+          if (cb) cb.resolve(pkt)
         }
       }
     })
+    sock.on("error", (err) => this.fail(err))
+    sock.on("close", () => this.fail(new Error("NFS connection closed")))
+  }
+
+  private fail(err: Error): void {
+    this.failure ??= err
+    const cb = this.pending
+    this.pending = null
+    if (cb) cb.reject(this.failure)
   }
 
   static connect(daemon: Pick<SpawnedSfsd, "nfsPort" | "nfsExport">): Promise<LiveNfsClient> {
@@ -92,9 +102,11 @@ export class LiveNfsClient {
   }
 
   call(prog: number, vers: number, proc: number, args: Buffer[]): Promise<Buffer> {
+    if (this.failure !== null) return Promise.reject(this.failure)
+    if (this.pending !== null) return Promise.reject(new Error("NFS call already pending"))
     const id = this.xid++
-    return new Promise((resolve) => {
-      this.pending = resolve
+    return new Promise((resolve, reject) => {
+      this.pending = { resolve, reject }
       this.sock.write(rpcCall(id, prog, vers, proc, args))
     })
   }
@@ -225,6 +237,7 @@ export function spawnSfsd(opts: {
   readonly cacheDir: string
   readonly overlayDir?: string | undefined
   readonly cacheMaxBytes?: number | undefined
+  readonly binPath?: string | undefined
 }): Promise<SpawnedSfsd> {
   return new Promise((resolve, reject) => {
     const args = [
@@ -244,7 +257,7 @@ export function spawnSfsd(opts: {
     ]
     if (opts.overlayDir !== undefined) args.push("--overlay-dir", opts.overlayDir)
     if (opts.cacheMaxBytes !== undefined) args.push("--cache-max-bytes", String(opts.cacheMaxBytes))
-    const proc = nodeChild.spawn(SFSD_BIN, args, {
+    const proc = nodeChild.spawn(opts.binPath ?? SFSD_BIN, args, {
       env: opts.token === undefined ? process.env : { ...process.env, SFS_TOKEN: opts.token }
     })
     let stdout = ""
@@ -283,6 +296,12 @@ export function spawnSfsd(opts: {
     })
     proc.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8")
+    })
+    proc.once("error", (err) => {
+      if (!settled) {
+        settled = true
+        reject(new Error(`failed to start sfsd: ${err.message}`))
+      }
     })
     proc.once("exit", (code) => {
       if (!settled) {

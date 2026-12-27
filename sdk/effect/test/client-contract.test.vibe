@@ -1,0 +1,98 @@
+import { describe, expect, it } from "@effect/vitest"
+import { SfsControl, SfsControlHttp, SfsProtocolError } from "../src/index.ts"
+import { startCtlStub } from "./ctl-stub.ts"
+
+describe("SfsControlHttp contract", () => {
+  it.live("reports the repo ID only for repository permission errors", () => {
+    const stub = try(
+      async () => startCtlStub(),
+      (cause) => new SfsProtocolError({ operation: "test.stub", message: String(cause), cause })
+    )
+    try {
+      provide SfsControlHttp(stub.url) {
+        let commitRepo: string | undefined = "unset"
+        try {
+          SfsControl.commit("org/denied", "msg")
+        } catch (e) {
+          if (e._tag === "SfsPermissionError") commitRepo = e.repoId
+        }
+        expect(commitRepo).toBe("org/denied")
+
+        let statusRepo: string | undefined = "unset"
+        try {
+          SfsControl.status("org/denied")
+        } catch (e) {
+          if (e._tag === "SfsPermissionError") statusRepo = e.repoId
+        }
+        expect(statusRepo).toBe("org/denied")
+
+        let statsRepo: string | undefined = "unset"
+        try {
+          SfsControl.stats()
+        } catch (e) {
+          if (e._tag === "SfsPermissionError") statsRepo = e.repoId
+        }
+        expect(statsRepo).toBe(undefined)
+      }
+    } finally {
+      try(async (s) => s.close(), () => undefined, stub)
+    }
+  })
+
+  it.live("maps malformed success bodies to SfsProtocolError", () => {
+    const stub = try(
+      async () => startCtlStub(),
+      (cause) => new SfsProtocolError({ operation: "test.stub", message: String(cause), cause })
+    )
+    try {
+      provide SfsControlHttp(stub.url) {
+        for (const repoId of ["org/array", "org/empty", "org/null-dirty", "org/bad-entry", "org/incomplete"]) {
+          let tag = ""
+          try {
+            SfsControl.status(repoId)
+          } catch (e) {
+            tag = e._tag
+          }
+          expect(tag).toBe("SfsProtocolError")
+        }
+        let receiptTag = ""
+        try {
+          SfsControl.commit("org/incomplete", "msg")
+        } catch (e) {
+          receiptTag = e._tag
+        }
+        expect(receiptTag).toBe("SfsProtocolError")
+        expect(SfsControl.status("org/repo").dirty).toEqual([{ path: "x", op: "put", size: 1 }])
+        expect(SfsControl.flush().flushed).toBe(1)
+        expect(SfsControl.prefetch("org/repo").prefetched).toBe(4)
+        expect(SfsControl.rebind("sandbox").generation).toBe(2)
+      }
+    } finally {
+      try(async (s) => s.close(), () => undefined, stub)
+    }
+  })
+
+  it.live("rejects invalid repo IDs without sending a request", () => {
+    const stub = try(
+      async () => startCtlStub(),
+      (cause) => new SfsProtocolError({ operation: "test.stub", message: String(cause), cause })
+    )
+    try {
+      provide SfsControlHttp(stub.url) {
+        for (const repoId of ["org/repo#typo", "org/repo?typo", "org/..", "org/", "org/a/b"]) {
+          let tag = ""
+          try {
+            SfsControl.commit(repoId, "msg")
+          } catch (e) {
+            tag = e._tag
+          }
+          expect(tag).toBe("SfsProtocolError")
+        }
+        expect(sync((s) => s.requests.slice(), stub)).toEqual([])
+        expect(SfsControl.commit("org/repo", "msg").commitId).toBe("c1")
+      }
+    } finally {
+      try(async (s) => s.close(), () => undefined, stub)
+    }
+  })
+})
