@@ -78,6 +78,30 @@ pub fn main(args: []const []const u8) u8 {
     return command(arena.allocator(), args) catch |e| refuse(false, .{ .message = @errorName(e) });
 }
 
+fn parseOperation(words: []const []const u8) ?daemon.Request.Op {
+    if (words.len == 0) return .status;
+    const op = std.meta.stringToEnum(daemon.Request.Op, words[0]) orelse return null;
+    const wanted: usize = switch (op) {
+        .add, .restore => 2,
+        .login, .logout, .stop => 1,
+        .status, .ping, .changes => return null,
+    };
+    return if (words.len == wanted) op else null;
+}
+
+test "workspace CLI rejects unknown and daemon-only operations regardless of word count" {
+    var words: [99][]const u8 = @splat("arg");
+    for ([_][]const u8{ "unknown", "ping", "changes" }) |name| {
+        words[0] = name;
+        try std.testing.expect(parseOperation(words[0..1]) == null);
+        try std.testing.expect(parseOperation(&words) == null);
+    }
+    try std.testing.expect(parseOperation(&.{}) == .status);
+    try std.testing.expect(parseOperation(&.{"stop"}) == .stop);
+    try std.testing.expect(parseOperation(&.{ "add", "repo" }) == .add);
+    try std.testing.expect(parseOperation(&.{"restore"}) == null);
+}
+
 fn command(a: std.mem.Allocator, args: []const []const u8) !u8 {
     if (args.len > 0 and std.mem.eql(u8, args[0], "fsmonitor-query")) return changes(a, args[1..]);
     if (args.len > 0 and std.mem.eql(u8, args[0], "renew")) {
@@ -115,20 +139,15 @@ fn command(a: std.mem.Allocator, args: []const []const u8) !u8 {
             hub = args[i];
         } else if (x.len > 0 and x[0] == '-') bad = true else try words.append(a, x);
     }
-    const op: daemon.Request.Op = if (words.items.len == 0) .status else std.meta.stringToEnum(daemon.Request.Op, words.items[0]) orelse .ping;
-    const wanted: usize = switch (op) {
-        .status => 0,
-        .add, .restore => 2,
-        .login, .logout, .stop => 1,
-        else => 99,
-    };
-    if (bad or words.items.len != wanted or (name != null and op != .add) or (hub != null and op != .login)) {
+    const parsed = parseOperation(words.items);
+    if (bad or parsed == null or (name != null and parsed != .add) or (hub != null and parsed != .login)) {
         if (json) return refuse(true, .{ .code = "usage", .message = "That is not an sfs command.", .fix = "sfs help" });
         Out.write(2, "{s}", .{usage});
         return 2;
     }
+    const op = parsed.?;
     var q = daemon.Request{ .op = op, .name = name };
-    if (wanted == 2) q.target = words.items[1];
+    if (words.items.len == 2) q.target = words.items[1];
     switch (op) {
         .add => if (!workspace.isUrl(q.target)) {
             var buf: [c.PATH_MAX]u8 = undefined;
