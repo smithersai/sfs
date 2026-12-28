@@ -98,7 +98,7 @@ For live Linux kernel `/dev/fuse` E2E verification on Linux hosts, see [`scripts
 Every branch as a folder, with edits kept locally and identical files stored once:
 
 ```bash
-sfs add .                 # or a URL; prints ~/s/<project>
+sfs add . --name app      # expose this checkout at ~/s/app
 mkdir ~/s/app/fix-login   # a new branch from origin's newest main
 sfs                       # unsaved work, disk used, issues
 ```
