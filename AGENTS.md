@@ -27,7 +27,7 @@ Engineering rules, coding conventions, and required verification gates for contr
 
 ## Required Verification Gates
 
-Run every verification gate before landing changes:
+Run every verification gate before landing changes. Linux compiles nothing under `src/ws`, so for that folder only a Mac or the `macOS workspace` workflow counts:
 
 ```bash
 zig fmt --check src build.zig

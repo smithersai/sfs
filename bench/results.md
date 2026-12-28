@@ -22,6 +22,8 @@
 
 `bench/three-agents.sh <repository> npm <scratch directory>` runs three agents at once, each in its own branch: `npm ci`, one edit, build, search the whole folder, type check and test. It does so in three workspace folders, then in three `git worktree` folders. Repository: hono. Package caches are warm for both.
 
+To repeat it on a clean Mac: `gh workflow run macos.yml -f three-agents=true`. The job uploads one JSON object for each half.
+
 Baseline of 2026-12-21, before any optimization. Apple Silicon, macOS 27.2, `ReleaseFast`, two runs. Load average before the workspace half was 2.4 in run 1 and 3.9 in run 2, where other tests ran on the machine.
 
 | | `git worktree` | Workspace | Ratio |
