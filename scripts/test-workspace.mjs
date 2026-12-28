@@ -152,7 +152,7 @@ f.close(); os.unlink('m')
 os.makedirs('many'); [open(f'many/{i}','w').write(str(i)) for i in range(1500)]
 assert sorted(os.listdir('many'),key=int)==[str(i) for i in range(1500)]
 f=open('gone','w+'); os.unlink('gone'); f.write('still'); f.seek(0); assert f.read()=='still'; f.close()
-"; rm -rf many; git status --porcelain`)
+"; rm -rf many; git status --porcelain`, { timeout: 60_000 }) // 1,500 files, each flushed to disk: 17 s of work on a busy Mac
   assert.equal(one.sh("ls -A app/q | grep -c nfs || true"), "0")
 })
 

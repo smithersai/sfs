@@ -157,6 +157,41 @@ const Rig = struct {
     }
 };
 
+test "a removed branch stays removed when refs were read just before" {
+    var r = try Rig.start("again");
+    defer r.stop();
+    const p = try r.add();
+    try r.mkdir("app/again");
+    const app, const name = try r.parent("app/again");
+    const again = try r.walk("app/again");
+    while (true) {
+        const items = try r.go(Fs.list, .{ r.ws.fs, again });
+        if (items.len == 0) break;
+        var nb: [300]u8 = undefined;
+        try r.removeIn(again, try std.fmt.bufPrint(&nb, "{s}", .{items[0].name}));
+    }
+    const Reader = struct {
+        fn run(ws: *Workspace, proj: *ws_mod.Proj) void {
+            ws.loadRefs(proj) catch {};
+        }
+    };
+    // The reader gets as far as it can without the engine's lock. Then the folder goes.
+    r.ws.fs.mu.lock();
+    const t = std.Thread.spawn(.{}, Reader.run, .{ r.ws, p }) catch |e| {
+        r.ws.fs.mu.unlock();
+        return e;
+    };
+    const before = p.snap;
+    var waited: usize = 0;
+    while (waited < 1000 and @atomicLoad(*const anyopaque, @as(*const *const anyopaque, @ptrCast(&p.snap)), .acquire) == @as(*const anyopaque, before)) : (waited += 10) sys.sleepMs(10);
+    const gone = Fs.rmdir(r.ws.fs, app, name);
+    r.ws.fs.mu.unlock();
+    t.join();
+    try gone;
+    try std.testing.expectError(error.NotFound, r.walk("app/again"));
+    try r.mkdir("app/again");
+}
+
 test "a branch folder is made, edited, removed, brought back and forgotten" {
     var r = try Rig.start("life");
     defer r.stop();
