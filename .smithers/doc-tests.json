@@ -1,0 +1,9 @@
+{
+  "README.md": [
+    "scripts/test-http-completion.mjs",
+    "scripts/test-verified-commit.mjs",
+    "scripts/test-daemon.mjs",
+    "sdk/effect/test/control-responses.test.ts",
+    "sdk/effect/test/client-wasm.test.vibe"
+  ]
+}
