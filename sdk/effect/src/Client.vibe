@@ -2,49 +2,12 @@
  * Idiomatic Effect v4 + VibeLang client for `sfsd` control plane.
  */
 import { SfsConnectionError, type SfsError, SfsNotFoundError, SfsPermissionError, SfsProtocolError } from "./Errors.vibe"
+import {
+  decodeCommit, decodeFlush, decodePrefetch, decodeRebind, decodeStats, decodeStatus,
+  type Decoder, type SfsCommitResult, type SfsRepoStatus, type SfsStats
+} from "./Responses.ts"
 
-export interface SfsStats {
-  sandboxId: string
-  actor: string
-  instanceId: number
-  generation: number
-  hydratedOk: boolean
-  mountedRepos: number
-  cacheHits: number
-  cacheMisses: number
-  cacheEvictions: number
-  cacheCorruptions: number
-  cacheSkips: number
-  fetchErrors: number
-  batchPrefetches: number
-  manifestsLoaded: number
-}
-
-export interface SfsDirtyEntry {
-  path: string
-  op: "put" | "mkdir" | "symlink" | "tombstone"
-  size: number
-}
-
-export interface SfsRepoStatus {
-  repoId: string
-  ref: string
-  baseCommitId: string
-  instanceId?: number
-  clock: number
-  lastDeleteClock?: number
-  writable: boolean
-  dirty: ReadonlyArray<SfsDirtyEntry>
-}
-
-export interface SfsCommitResult {
-  commitId: string
-  repoId: string
-  manifestSha256: string
-  gitTreeOid: string
-  gitCommitOid: string
-  message: string
-}
+export type { SfsCommitResult, SfsDirtyEntry, SfsRepoStatus, SfsStats } from "./Responses.ts"
 
 export service SfsControl {
   stats(): SfsStats!SfsError
@@ -58,7 +21,7 @@ export service SfsControl {
 export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Layer<SfsControl> {
   const base = ctlBaseUrl.replace(/\/+$/, "")
 
-  function requestJson<T>(method: string, path: string, body?: unknown): T!SfsError {
+  function requestJson<T>(method: string, path: string, decode: Decoder<T>, body?: unknown): T!SfsError {
     const res = try(
       async (b, m, p, payload, tok) => {
         const headers: Record<string, string> = {}
@@ -91,38 +54,31 @@ export function SfsControlHttp(ctlBaseUrl: string, ctlToken?: string): Layer.Lay
       throw new SfsProtocolError({ operation: `${method} ${path}`, message: `HTTP ${res.status}: ${res.text}` })
     }
     return try(
-      (t, m, p) => {
-        const parsed = JSON.parse(t)
-        if (parsed === null || typeof parsed !== "object") {
-          throw new Error(`expected JSON object from ${m} ${p}`)
-        }
-        return parsed as T
-      },
+      (parse, text) => parse(text),
       (cause) => new SfsProtocolError({ operation: `${method} ${path}`, message: String(cause), cause }),
-      res.text,
-      method,
-      path
+      decode,
+      res.text
     )
   }
 
   return Layer.succeed(SfsControl, {
     stats() {
-      return requestJson<SfsStats>("GET", "/ctl/stats")
+      return requestJson("GET", "/ctl/stats", decodeStats)
     },
     status(repoId) {
-      return requestJson<SfsRepoStatus>("GET", `/ctl/status/${repoId}`)
+      return requestJson("GET", `/ctl/status/${repoId}`, decodeStatus)
     },
     commit(repoId, message) {
-      return requestJson<SfsCommitResult>("POST", `/ctl/commit/${repoId}`, { message })
+      return requestJson("POST", `/ctl/commit/${repoId}`, decodeCommit, { message })
     },
     flush() {
-      return requestJson<{ flushed: number; generation?: number }>("POST", "/ctl/flush", {})
+      return requestJson("POST", "/ctl/flush", decodeFlush, {})
     },
     prefetch(repoId, dir) {
-      return requestJson<{ prefetched: number }>("POST", `/ctl/prefetch/${repoId}`, { dir: dir ?? "" })
+      return requestJson("POST", `/ctl/prefetch/${repoId}`, decodePrefetch, { dir: dir ?? "" })
     },
     rebind(sandboxId) {
-      return requestJson<{ rebound: boolean; hydrated?: number; generation?: number }>("POST", "/ctl/rebind", { sandboxId })
+      return requestJson("POST", "/ctl/rebind", decodeRebind, { sandboxId })
     }
   })
 }

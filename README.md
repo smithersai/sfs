@@ -78,6 +78,10 @@ node scripts/test-daemon.mjs zig-out/bin/sfs
 
 ### Effect SDK (`sdk/effect`)
 
+`SfsControlHttp` validates successful responses for each operation. Malformed
+JSON, missing required fields and incorrect field types produce an
+`SfsProtocolError` with the HTTP method and path. Extra fields are preserved.
+
 ```bash
 cd sdk/effect
 pnpm install --frozen-lockfile
