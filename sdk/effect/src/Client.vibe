@@ -9,6 +9,10 @@ export interface SfsStats {
   instanceId: number
   generation: number
   hydratedOk: boolean
+  /** Older daemons omit recovery flags. An absent value means unknown. */
+  publicationFrozen?: boolean
+  commitPending?: boolean
+  flushOutcomeUnknown?: boolean
   mountedRepos: number
   cacheHits: number
   cacheMisses: number

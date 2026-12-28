@@ -1377,11 +1377,14 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         http_client.appendJsonString(alloc, &out, state.actor) catch return .{ .status = 500, .body = &.{} };
         const nums = std.fmt.allocPrint(
             alloc,
-            ",\"instanceId\":{d},\"generation\":{d},\"hydratedOk\":{s},\"localOnly\":{s},\"mountedRepos\":{d},\"activeViews\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"cacheSkips\":{d},\"fetchErrors\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
+            ",\"instanceId\":{d},\"generation\":{d},\"hydratedOk\":{s},\"publicationFrozen\":{s},\"commitPending\":{s},\"flushOutcomeUnknown\":{s},\"localOnly\":{s},\"mountedRepos\":{d},\"activeViews\":{d},\"cacheHits\":{d},\"cacheMisses\":{d},\"cacheEvictions\":{d},\"cacheCorruptions\":{d},\"cacheSkips\":{d},\"fetchErrors\":{d},\"batchPrefetches\":{d},\"manifestsLoaded\":{d}}}",
             .{
                 state.vfs.instance_id,
                 state.sandbox_generation,
                 if (state.hydrated_ok) "true" else "false",
+                if (state.vfs.publication_frozen) "true" else "false",
+                if (state.pending_commit != null) "true" else "false",
+                if (state.ambiguous_next_generation != 0) "true" else "false",
                 if (state.local_only) "true" else "false",
                 state.vfs.repos.count(),
                 state.vfs.views.count(),
@@ -1978,10 +1981,37 @@ test "Control plane enforces ctl_token bearer auth and strict Content-Length par
     try std.testing.expectEqual(@as(u16, 401), r2.status);
 
     const ok_auth = ParsedControlRequest{ .allocator = alloc, .raw = &.{}, .method = "GET", .path = "/ctl/stats", .body = "", .auth_bearer = "secret-ctl-token-12345" };
-    const r3 = dispatchControlRequest(&state, &ok_auth);
-    defer if (r3.body.len > 0) alloc.free(r3.body);
-    try std.testing.expectEqual(@as(u16, 200), r3.status);
-    try std.testing.expect(std.mem.indexOf(u8, r3.body, "\"sandboxId\":\"sbx_auth\"") != null);
+    // A restored intent can be present before the VFS is frozen for reconciliation.
+    // Stats report each condition independently, without reading the intent payload.
+    const Stats = struct {
+        sandboxId: []const u8,
+        hydratedOk: bool,
+        publicationFrozen: bool,
+        commitPending: bool,
+        flushOutcomeUnknown: bool,
+    };
+    var intent = "private-intent".*;
+    defer state.pending_commit = null;
+    for ([_]struct { frozen: bool, pending: bool }{
+        .{ .frozen = false, .pending = false },
+        .{ .frozen = true, .pending = false },
+        .{ .frozen = false, .pending = true },
+        .{ .frozen = true, .pending = true },
+    }) |condition| {
+        state.freezePublication(condition.frozen);
+        state.pending_commit = if (condition.pending) &intent else null;
+        const response = dispatchControlRequest(&state, &ok_auth);
+        defer alloc.free(response.body);
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "private-intent") == null);
+        const stats = try std.json.parseFromSlice(Stats, alloc, response.body, .{ .ignore_unknown_fields = true });
+        defer stats.deinit();
+        try std.testing.expectEqualStrings("sbx_auth", stats.value.sandboxId);
+        try std.testing.expect(stats.value.hydratedOk);
+        try std.testing.expectEqual(condition.frozen, stats.value.publicationFrozen);
+        try std.testing.expectEqual(condition.pending, stats.value.commitPending);
+        try std.testing.expect(!stats.value.flushOutcomeUnknown);
+    }
 
     const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}", .{tmp_cache}, 0);
     defer alloc.free(ca_z);

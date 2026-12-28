@@ -19,7 +19,7 @@ trace acquisition through failure, transfer and final release and revise the row
 - [TEST] `src/core/sim.zig` Simulation fixtures must outlive overlay references and release owned state after each run.
 - [TEST] `src/core/unit_tests.zig` Testing allocator catches unreleased fixture and result buffers on test teardown. View fixtures use scoped VFS teardown and release caller-owned read buffers.
 - [ARG] `src/core/vfs.zig` Mounted repositories own overlays. Inode and path references must expire before backing mount storage. A view consumes its lower manifest even on failure. Its journal, parent ID and overlay expire at discard or VFS teardown.
-- [TEST] `src/ctl/server.zig` Request buffer owns parsed slices through dispatch. Connection completion releases socket. Intent bytes must survive until durable publication. Local snapshot IDs, encoded manifests and per-file pins transfer together on registration. A retry releases the temporary result. State releases stored pins before cache shutdown.
+- [TEST] `src/ctl/server.zig` Request buffer owns parsed slices through dispatch. Connection completion releases socket. Intent bytes must survive until durable publication. Stats copy only the presence flag and never retain or serialize intent bytes. Local snapshot IDs, encoded manifests and per-file pins transfer together on registration. A retry releases the temporary result. State releases stored pins before cache shutdown.
 - [FUZZ] `src/disk_store.zig` Spill slots belong to overlay entries. Bounded reads close descriptors on return and transfer successful buffers to caller. Atomic writes require file and parent sync. Pin counts protect active blobs from eviction. Failed pinned puts return the pin. Cache teardown releases the pin map.
 - [FUZZ] `src/fuse/linux.zig` Packet fields borrow the request. Dispatch replies need independent storage until write completes. Device lifetime spans the dispatch loop. Observation borrows paths synchronously under the dispatch lock.
 - [ARG] `src/fuse/mount_helper.zig` Child pidfd controls kill and reap. Reject paths close received rights. Only a proven source and mount ID authorize unmount. Close probe descriptors after statx.
@@ -66,7 +66,7 @@ src/core/overlay.zig 36a7eddef4b2569e8b8b264407003e539571d6cd510f2b21eb59d353942
 src/core/sim.zig d4a38210efbc38b4cee8e18cf965c0a22b948702530ff9c569f209f2f8f0c8e3
 src/core/unit_tests.zig 36c34c2374f925645c7494e45b922c446bd68ad29dd69f76af72812e4e35af1d
 src/core/vfs.zig e2759f80d85865bc4096d0089a7442ced0ea78bca14ecd6d8d19f8f2db7623ea
-src/ctl/server.zig 2b83fe5059d28e1e7abeda3c1caaeba5482a10ff250b28e0c08b8e6315f95e8b
+src/ctl/server.zig 0813dfdc2b4a9c9b97875f5f65cdbd1a12cc25fde668ffe92ac4055e247ce2c0
 src/disk_store.zig 0982d730e13427b9400e158f368e06f8d948c57a0ddd6fac4e786bb5f3b5bc71
 src/fuse/linux.zig 53b1b2e587529aa8fa5790521ad84024605fd75b4961e49236c62c3844822d5c
 src/fuse/mount_helper.zig 1b18da130bc36c9b144ff490255d0b4215a33666facd68eeecf1aec3b875eb96
