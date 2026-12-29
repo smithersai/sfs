@@ -1343,6 +1343,95 @@ pub const ControlResponse = struct {
     body: []u8,
 };
 
+/// The controller names a snapshot, an existing copy, or an immutable tree
+/// supplied by the daemon's reader. No branch, publication or login side effects.
+pub const CopyKind = enum { folder, snapshot, repo, copy };
+
+pub const CopyRequest = struct {
+    id: []const u8,
+    kind: CopyKind,
+    source: []const u8,
+};
+
+fn makeCopy(state: *DaemonState, req: CopyRequest) !*vfs_mod.MountedView {
+    if (!manifest_mod.isSafeIdentifier(req.id)) return error.InvalidPath;
+    const vfs = state.vfs;
+    if (vfs.getView(req.id) != null) return error.AlreadyExists;
+    if (req.kind == .copy) {
+        if (!manifest_mod.isSafeIdentifier(req.source)) return error.InvalidPath;
+        return vfs.forkCopy(req.source, req.id);
+    }
+    const alloc = state.allocator;
+    const base = switch (req.kind) {
+        .folder, .snapshot => blk: {
+            if (!state.local_only) return error.AccessDenied;
+            const snapshot = if (req.kind == .folder)
+                try state.registerLocalSnapshot(null, req.source, &.{})
+            else
+                state.snapshots.getPtr(req.source) orelse return error.NotFound;
+            break :blk try manifest_mod.Manifest.decode(alloc, snapshot.manifest_bytes);
+        },
+        .repo => blk: {
+            if (!isValidRepoId(req.source)) return error.InvalidPath;
+            const i = std.mem.indexOfScalar(u8, req.source, '/').?;
+            const loaded = try vfs.loader.loadRepo(alloc, req.source[0..i], req.source[i + 1 ..]);
+            alloc.free(loaded.base_commit_id);
+            alloc.free(loaded.ref_name);
+            break :blk loaded.manifest;
+        },
+        .copy => unreachable,
+    };
+    return vfs.createCopy(req.id, base, .{});
+}
+
+fn copyError(alloc: std.mem.Allocator, err: anyerror) ControlResponse {
+    const status: u16 = switch (err) {
+        error.InvalidPath, error.InvalidSourceDir, error.InvalidArgument => 400,
+        error.NotFound => 404,
+        error.AccessDenied => 403,
+        error.AlreadyExists => 409,
+        error.TooManyEntries, error.FileTooBig, error.CacheFull => 413,
+        else => 500,
+    };
+    return .{ .status = status, .body = std.fmt.allocPrint(alloc, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch &.{} };
+}
+
+/// A binary-safe export. Stop before the control client's HTTP response limit:
+/// either the entire set of edits is returned or the caller gets a 413.
+fn exportChanges(alloc: std.mem.Allocator, view: *const vfs_mod.MountedView) ![]u8 {
+    const limit = 128 * 1024 * 1024;
+    const changes = try view.changesBounded(alloc, limit);
+    defer overlay_mod.RepoOverlay.freeDirtyDelta(alloc, changes);
+    const enc = std.base64.standard.Encoder;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.print(alloc, "{{\"id\":\"{s}\",\"entries\":[", .{view.view_id});
+    for (changes, 0..) |change, index| {
+        if (index != 0) try out.append(alloc, ',');
+        try out.appendSlice(alloc, "{\"path\":");
+        try http_client.appendJsonString(alloc, &out, change.path);
+        try out.print(alloc, ",\"op\":\"{s}\",\"mode\":{d}", .{ @tagName(change.op), change.mode });
+        switch (change.op) {
+            .put => {
+                try out.appendSlice(alloc, ",\"base64\":\"");
+                const n = enc.calcSize(change.bytes.len);
+                if (n + out.items.len + 4 > limit) return error.FileTooBig;
+                _ = enc.encode(try out.addManyAsSlice(alloc, n), change.bytes);
+                try out.append(alloc, '"');
+            },
+            .symlink => {
+                try out.appendSlice(alloc, ",\"target\":");
+                try http_client.appendJsonString(alloc, &out, change.target);
+            },
+            .mkdir, .tombstone => {},
+        }
+        try out.append(alloc, '}');
+        if (out.items.len + 2 > limit) return error.FileTooBig;
+    }
+    try out.appendSlice(alloc, "]}");
+    return out.toOwnedSlice(alloc);
+}
+
 /// Dispatch an already-parsed control request while holding the VFS mutex (zero socket reads inside lock).
 pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequest) ControlResponse {
     const alloc = state.allocator;
@@ -1362,7 +1451,7 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
     // A Hub-backed daemon may fork its mounted repositories only.
     const importing = std.mem.eql(u8, raw_path, "/ctl/snapshots/local");
     if ((importing and !state.local_only) or
-        ((importing or std.mem.eql(u8, raw_path, "/ctl/views") or std.mem.startsWith(u8, raw_path, "/ctl/views/")) and
+        ((importing or std.mem.eql(u8, raw_path, "/ctl/copies") or std.mem.eql(u8, raw_path, "/ctl/views") or std.mem.startsWith(u8, raw_path, "/ctl/views/")) and
             (state.ctl_token == null or state.ctl_token.?.len == 0)))
     {
         return .{ .status = 403, .body = alloc.dupe(u8, "{\"error\":\"controller_required\"}") catch &.{} };
@@ -1570,6 +1659,18 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
         return .{ .status = 201, .body = out.toOwnedSlice(alloc) catch &.{} };
     }
 
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/copies")) {
+        const parsed = std.json.parseFromSlice(CopyRequest, alloc, body, .{}) catch
+            return copyError(alloc, error.InvalidArgument);
+        defer parsed.deinit();
+        const view = makeCopy(state, parsed.value) catch |err| return copyError(alloc, err);
+        const response = std.fmt.allocPrint(alloc, "{{\"id\":\"{s}\",\"path\":\".views/{s}\"}}", .{ view.view_id, view.view_id }) catch {
+            state.vfs.discardView(view.view_id) catch unreachable;
+            return copyError(alloc, error.OutOfMemory);
+        };
+        return .{ .status = 201, .body = response };
+    }
+
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, raw_path, "/ctl/views")) {
         const ViewReqJson = struct {
             viewId: []const u8,
@@ -1724,6 +1825,12 @@ pub fn dispatchControlRequest(state: *DaemonState, req: *const ParsedControlRequ
                     return .{ .status = 404, .body = alloc.dupe(u8, "{\"error\":\"view_not_observed\"}") catch &.{} };
                 };
                 const json = j.toJson(alloc, view.view_id, view.instance_id, view.base_digest) catch return .{ .status = 500, .body = &.{} };
+                return .{ .status = 200, .body = json };
+            }
+
+            if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, action, "changes")) {
+                const view = state.vfs.getView(view_id) orelse return copyError(alloc, error.NotFound);
+                const json = exportChanges(alloc, view) catch |err| return copyError(alloc, err);
                 return .{ .status = 200, .body = json };
             }
 

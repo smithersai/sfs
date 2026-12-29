@@ -100,6 +100,8 @@ pub const Preimage = struct {
 pub const SpillStore = struct {
     ctx: *anyopaque,
     spillFn: *const fn (ctx: *anyopaque, bytes: []const u8) FsError!u64,
+    /// Content-addressed stores can reuse the digest already computed on write.
+    spillHashedFn: ?*const fn (ctx: *anyopaque, bytes: []const u8, digest: [32]u8) FsError!u64 = null,
     loadFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, slot: u64) FsError![]u8,
     removeFn: *const fn (ctx: *anyopaque, slot: u64) void,
 
@@ -173,6 +175,8 @@ pub fn isScratchPath(path: []const u8) bool {
 pub const RepoOverlay = struct {
     allocator: std.mem.Allocator,
     base: Manifest,
+    /// A copy family owns its pinned manifest and storage adapter together.
+    shared_base: bool = false,
     writable: bool,
     publication_frozen: bool = false,
     blob_source: BlobSource,
@@ -212,6 +216,7 @@ pub const RepoOverlay = struct {
     }
 
     pub fn setSpillStore(self: *RepoOverlay, store: SpillStore, threshold: usize) void {
+        assert(!self.shared_base);
         self.spill_store = store;
         self.spill_threshold = threshold;
     }
@@ -240,7 +245,7 @@ pub const RepoOverlay = struct {
         const sha = computeSha256(bytes);
         if (self.spill_store) |sp| {
             if (bytes.len >= self.spill_threshold) {
-                const slot = try sp.spill(bytes);
+                const slot = if (sp.spillHashedFn) |put| try put(sp.ctx, bytes, sha) else try sp.spill(bytes);
                 return .{
                     .op = .put,
                     .mode = mode,
@@ -271,7 +276,7 @@ pub const RepoOverlay = struct {
             self.freeUpperPayload(kv.value_ptr.*);
         }
         self.upper.deinit(self.allocator);
-        self.base.deinit();
+        if (!self.shared_base) self.base.deinit();
         self.* = undefined;
     }
 
@@ -283,6 +288,7 @@ pub const RepoOverlay = struct {
     /// while preserving local scratch directories (`node_modules`, `.git`, `.jj`).
     /// OOM-safe: builds replacement map before freeing old upper entries.
     pub fn advanceBase(self: *RepoOverlay, new_base: Manifest, clear_non_scratch: bool) FsError!void {
+        if (self.shared_base) return error.InvalidArgument;
         if (clear_non_scratch) {
             var kept: std.StringHashMapUnmanaged(UpperEntry) = .{};
             errdefer kept.deinit(self.allocator);
@@ -469,10 +475,13 @@ pub const RepoOverlay = struct {
         if (lower.kind != .file) return error.NotFound;
         // The manifest names this file, so a source that cannot produce its blob is a missing
         // input (EIO), never an absent path (ENOENT) that a build could mistake for "no file".
-        return self.blob_source.read(allocator, lower.sha256) catch |err| switch (err) {
-            error.NotFound => error.BlobUnavailable,
-            else => err,
+        const bytes = self.blob_source.read(allocator, lower.sha256) catch |err| switch (err) {
+            error.NotFound => return error.BlobUnavailable,
+            else => return err,
         };
+        errdefer allocator.free(bytes);
+        if (self.shared_base and bytes.len != lower.size) return error.CorruptData;
+        return bytes;
     }
 
     pub fn readLink(self: *const RepoOverlay, allocator: std.mem.Allocator, path: []const u8) FsError![]u8 {
@@ -1199,17 +1208,10 @@ pub const RepoOverlay = struct {
         while (it.next()) |kv| {
             const u = kv.value_ptr.*;
             if (!include_scratch and u.is_scratch) continue;
-            const owned_bytes: []const u8 = if (u.op == .put) try self.readUpperBytes(allocator, u) else &[_]u8{};
-            errdefer if (owned_bytes.len > 0) allocator.free(owned_bytes);
-            try list.append(allocator, .{
-                .path = kv.key_ptr.*,
-                .op = u.op,
-                .mode = u.mode,
-                .size = if (u.op == .mkdir or u.op == .tombstone) 0 else if (u.op == .put) u.size else u.data.len,
-                .sha256 = u.sha256,
-                .target = if (u.op == .symlink) u.data else "",
-                .bytes = owned_bytes,
-            });
+            try list.ensureUnusedCapacity(allocator, 1);
+            var delta = describeEntry(kv.key_ptr.*, u);
+            if (u.op == .put) delta.bytes = try self.readUpperBytes(allocator, u);
+            list.appendAssumeCapacity(delta);
         }
 
         const out = try list.toOwnedSlice(allocator);
@@ -1219,6 +1221,23 @@ pub const RepoOverlay = struct {
             }
         }.lessThan);
         return out;
+    }
+
+    /// Borrow metadata without reading a potentially spilled file.
+    pub fn describeEntry(path: []const u8, u: UpperEntry) DirtyDelta {
+        return .{
+            .path = path,
+            .op = u.op,
+            .mode = u.mode,
+            .size = switch (u.op) {
+                .mkdir, .tombstone => 0,
+                .put => u.size,
+                .symlink => u.data.len,
+            },
+            .sha256 = u.sha256,
+            .target = if (u.op == .symlink) u.data else "",
+            .bytes = &.{},
+        };
     }
 
     /// Capture pre-mutation state of `path` (for shadow observation journaling).

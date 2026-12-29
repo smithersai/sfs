@@ -9,6 +9,7 @@
 const std = @import("std");
 const manifest_mod = @import("manifest.zig");
 const overlay_mod = @import("overlay.zig");
+const copy_mod = @import("copy.zig");
 const journal_mod = @import("journal.zig");
 
 pub const Manifest = manifest_mod.Manifest;
@@ -73,6 +74,26 @@ pub const MountedView = struct {
     sealed: bool = false,
     overlay: RepoOverlay,
     journal: ?ObservationJournal = null,
+    copy_state: ?copy_mod.State = null,
+
+    /// Only net changes from this copy's creation point, including all paths.
+    /// The lifetime and release contract is the same as Copy.changes.
+    pub fn changes(self: *const MountedView, allocator: std.mem.Allocator) FsError![]overlay_mod.DirtyDelta {
+        return self.changesBounded(allocator, std.math.maxInt(usize));
+    }
+
+    pub fn changesBounded(self: *const MountedView, allocator: std.mem.Allocator, max_bytes: usize) FsError![]overlay_mod.DirtyDelta {
+        const state = if (self.copy_state) |*s| s else return error.InvalidArgument;
+        return state.changes(&self.overlay, allocator, max_bytes);
+    }
+
+    fn destroy(self: *MountedView, allocator: std.mem.Allocator) void {
+        if (self.journal) |*j| j.deinit();
+        if (self.copy_state) |*s| s.deinit(&self.overlay) else self.overlay.deinit();
+        if (self.parent_view_id) |pid| allocator.free(pid);
+        allocator.free(self.view_id);
+        allocator.destroy(self);
+    }
 };
 
 pub const ViewOptions = struct {
@@ -230,7 +251,10 @@ pub const Vfs = struct {
         var it = self.repos.valueIterator();
         while (it.next()) |m| m.*.overlay.setSpillStore(store, threshold);
         var vit = self.views.valueIterator();
-        while (vit.next()) |v| v.*.overlay.setSpillStore(store, threshold);
+        while (vit.next()) |v| {
+            // Copies keep a stable shared slot namespace for their lifetime.
+            if (v.*.copy_state == null) v.*.overlay.setSpillStore(store, threshold);
+        }
     }
 
     pub fn mutationClock(self: *Vfs, vpath: []const u8) u64 {
@@ -270,6 +294,21 @@ pub const Vfs = struct {
         var owned_manifest = base_manifest;
         errdefer owned_manifest.deinit();
 
+        var overlay = RepoOverlay.init(self.allocator, owned_manifest, opts.writable, self.blob_source);
+        if (self.spill_store) |sp| overlay.setSpillStore(sp, self.spill_threshold);
+        return self.attachView(view_id, base_digest, parent_view_id, opts, overlay, null);
+    }
+
+    /// Takes ownership of the overlay and optional copy state on success.
+    fn attachView(
+        self: *Vfs,
+        view_id: []const u8,
+        base_digest: [32]u8,
+        parent_view_id: ?[]const u8,
+        opts: ViewOptions,
+        overlay: RepoOverlay,
+        copy_state: ?copy_mod.State,
+    ) FsError!*MountedView {
         if (!manifest_mod.isSafeIdentifier(view_id)) return error.InvalidPath;
         if (self.views.contains(view_id)) return error.AlreadyExists;
 
@@ -282,9 +321,6 @@ pub const Vfs = struct {
         errdefer self.allocator.destroy(view);
         try self.views.ensureUnusedCapacity(self.allocator, 1);
 
-        var overlay = RepoOverlay.init(self.allocator, owned_manifest, opts.writable, self.blob_source);
-        if (self.spill_store) |sp| overlay.setSpillStore(sp, self.spill_threshold);
-
         view.* = .{
             .view_id = id_copy,
             .parent_view_id = parent_copy,
@@ -295,10 +331,39 @@ pub const Vfs = struct {
             .observed = opts.observed,
             .sealed = false,
             .overlay = overlay,
+            .copy_state = copy_state,
             .journal = if (opts.observed) ObservationJournal.init(self.allocator) else null,
         };
         self.views.putAssumeCapacity(view.view_id, view);
         return view;
+    }
+
+    /// Consumes the pinned manifest even on error. Copy views share their
+    /// root's SFS1 source digest. Each fork has its own changes baseline.
+    pub fn createCopy(
+        self: *Vfs,
+        view_id: []const u8,
+        base: Manifest,
+        options: copy_mod.Options,
+    ) FsError!*MountedView {
+        var opts = options;
+        if (opts.spill_store == null) {
+            opts.spill_store = self.spill_store;
+            opts.spill_threshold = self.spill_threshold;
+        }
+        var copy = try copy_mod.Copy.init(self.allocator, base, self.blob_source, opts);
+        errdefer copy.deinit();
+        const bytes = try manifest_mod.encode(self.allocator, base.entries);
+        defer self.allocator.free(bytes);
+        return self.attachView(view_id, overlay_mod.computeSha256(bytes), null, .{}, copy.fs, copy.state);
+    }
+
+    pub fn forkCopy(self: *Vfs, parent_view_id: []const u8, child_view_id: []const u8) FsError!*MountedView {
+        const parent = self.views.get(parent_view_id) orelse return error.NotFound;
+        const state = if (parent.copy_state) |*s| s else return error.InvalidArgument;
+        var child = try state.fork(&parent.overlay);
+        errdefer child.deinit();
+        return self.attachView(child_view_id, parent.base_digest, parent_view_id, .{}, child.fs, child.state);
     }
 
     /// Fork an existing view into an isolated child view whose lower is a frozen immutable snapshot
@@ -382,11 +447,7 @@ pub const Vfs = struct {
             }
             for (stale.items) |k| self.invalidatePathInode(k);
         }
-        if (view.journal) |*j| j.deinit();
-        view.overlay.deinit();
-        if (view.parent_view_id) |pid| self.allocator.free(pid);
-        self.allocator.free(view.view_id);
-        self.allocator.destroy(view);
+        view.destroy(self.allocator);
     }
 
     fn recordViewPreimage(self: *Vfs, view: *MountedView, rel: []const u8) void {
@@ -471,14 +532,7 @@ pub const Vfs = struct {
         self.stores.deinit(self.allocator);
 
         var view_it = self.views.iterator();
-        while (view_it.next()) |kv| {
-            const v = kv.value_ptr.*;
-            if (v.journal) |*j| j.deinit();
-            v.overlay.deinit();
-            if (v.parent_view_id) |pid| self.allocator.free(pid);
-            self.allocator.free(v.view_id);
-            self.allocator.destroy(v);
-        }
+        while (view_it.next()) |kv| kv.value_ptr.*.destroy(self.allocator);
         self.views.deinit(self.allocator);
 
         var pit = self.path_to_ino.iterator();
@@ -1078,4 +1132,37 @@ test "Vfs isolated CoW views enforce fork non-interference, non-enumerable /v, s
     try vfs.discardView("child-a");
     try vfs.discardView("child-b");
     try vfs.discardView("parent");
+}
+
+test "mounted copies work through normal VFS paths and outlive the parent" {
+    const a = std.testing.allocator;
+    const Unused = struct {
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: [32]u8) FsError![]u8 {
+            unreachable;
+        }
+        fn repo(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) FsError!LoadedRepo {
+            unreachable;
+        }
+        fn store(_: *anyopaque, _: std.mem.Allocator, _: []const u8) FsError!Manifest {
+            unreachable;
+        }
+    };
+    var ctx: u8 = 0;
+    var vfs = try Vfs.init(a, .{ .ctx = &ctx, .readFn = Unused.read }, .{ .ctx = &ctx, .loadRepoFn = Unused.repo, .loadStoreFn = Unused.store });
+    defer vfs.deinit();
+    _ = try vfs.createCopy("first", Manifest.initEmpty(a), .{});
+    try vfs.mkdir(".views/first/node_modules", 0o755);
+    try vfs.createFile(".views/first/node_modules/bin", 0o755, "run");
+    const child = try vfs.forkCopy("first", "second");
+    try std.testing.expectError(error.AlreadyExists, vfs.forkCopy("first", "second"));
+    try vfs.discardView("first");
+    const bytes = try vfs.readFile(a, ".views/second/node_modules/bin");
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("run", bytes);
+    try vfs.unlink(".views/second/node_modules/bin");
+    const delta = try child.changes(a);
+    defer RepoOverlay.freeDirtyDelta(a, delta);
+    try std.testing.expectEqual(1, delta.len);
+    try std.testing.expectEqualStrings("node_modules/bin", delta[0].path);
+    try std.testing.expectEqual(.tombstone, delta[0].op);
 }

@@ -379,6 +379,74 @@ async function writeFile({ nfs, folder }, name, text) {
   assert.equal((await nfs.call(NFS, 7, [file, u32(0, 0, text.length, 0), opaque(text)])).readUInt32BE(0), 0)
 }
 
+function copyClient(daemon, env) {
+  const ctl = "http://127.0.0.1:" + daemon.ready.ctlPort
+  return async (...args) => {
+    const { stdout } = await promisify(execFile)(binary, [...args, "--ctl", ctl], { env, timeout: 5000 })
+    return JSON.parse(stdout)
+  }
+}
+
+test("local copies retain the parent's bytes and export only subsequent edits through the CLI", async () => {
+  const env = { SFS_CTL_TOKEN: "local-copy-test" }
+  const daemon = await startDaemon(["--local"], { env })
+  const { ready } = daemon
+  const cli = copyClient(daemon, env)
+  const source = mkdtempSync(join(dir, "ordinary folder "))
+  writeFileSync(join(source, "base"), "first")
+  await assert.rejects(copyClient(daemon, {})("copy", "folder", source, "parent"), { code: 1, stdout: /unauthorized/ })
+  await assert.rejects(cli("copy", "folder", source, "../bad"))
+  assert.deepEqual(await cli("copy", "folder", source, "parent"), { id: "parent", path: ".views/parent" })
+  await assert.rejects(cli("copy", "copy", "parent", "parent"), { code: 1, stdout: /AlreadyExists/ })
+  await assert.rejects(cli("copy", "copy", "missing", "new"), { code: 1, stdout: /NotFound/ })
+  writeFileSync(join(source, "base"), "second")
+  const nfs = await connectNfs(ready.nfsPort)
+  const open = async id => handleIn(await nfs.call(MOUNT, 1, [opaque(ready.nfsExport + "/.views/" + id)]))
+  const parent = await open("parent")
+  const read = async (folder, path) => nfs.call(NFS, 6, [await lookup(nfs, folder, path), u32(0, 0, 4096)])
+  assert((await read(parent, "base")).includes("first"))
+  await writeFile({ nfs, folder: parent }, "extra", "inherited")
+  await cli("copy", "copy", "parent", "child")
+  const child = await open("child")
+  assert.deepEqual(await cli("changes", "child"), { id: "child", entries: [] })
+  const bytes = Buffer.from([0, 1, 2, 255])
+  await writeFile({ nfs, folder: child }, "binary", bytes)
+  assert.equal((await nfs.call(NFS, 12, [child, opaque("extra")])).readUInt32BE(0), 0)
+  assert((await read(parent, "extra")).includes("inherited"))
+  const result = await cli("changes", "child")
+  assert.deepEqual(result.entries.map(e => [e.path, e.op]), [["binary", "put"], ["extra", "tombstone"]])
+  assert.deepEqual(Buffer.from(result.entries[0].base64, "base64"), bytes)
+  assert.deepEqual((await cli("changes", "parent")).entries.map(e => e.path), ["extra"])
+  assert.deepEqual(readdirSync(source), ["base"])
+  assert.equal(readFileSync(join(source, "base"), "utf8"), "second")
+  await stop(daemon)
+})
+
+test("repository copies read shared blobs lazily and never publish changes", async () => {
+  const hub = await startHub()
+  const env = { SFS_CTL_TOKEN: "remote-copy-test" }
+  const daemon = await startDaemon(["--hub", hub.url], { env })
+  const cli = copyClient(daemon, env)
+  const reads = () => hub.requests.filter(r => r.url.startsWith("/v1/blobs/") && r.method === "GET")
+  await assert.rejects(cli("copy", "folder", dir, "host"), { code: 1, stdout: /AccessDenied/ })
+  await cli("copy", "repo", "acme/demo", "one")
+  await cli("copy", "copy", "one", "two")
+  assert.equal(reads().length, 0)
+  const nfs = await connectNfs(daemon.ready.nfsPort)
+  for (const id of ["one", "two"]) {
+    const folder = handleIn(await nfs.call(MOUNT, 1, [opaque(daemon.ready.nfsExport + "/.views/" + id)]))
+    const file = await lookup(nfs, folder, "hello.txt")
+    assert((await nfs.call(NFS, 6, [file, u32(0, 0, 4096)])).includes(hello))
+    await writeFile({ nfs, folder }, "change", id)
+    const delta = await cli("changes", id)
+    assert.equal(Buffer.from(delta.entries[0].base64, "base64").toString(), id)
+  }
+  assert.equal(reads().length, 1)
+  await stop(daemon)
+  assert(!hub.requests.some(r => r.url.includes("/commits") && r.method === "POST"))
+  assert.deepEqual(hub.sandbox?.overlay ?? [], [])
+})
+
 test("SIGTERM flushes and exits at once, whatever idle clients are connected", async () => {
   const hub = await startHub()
   const daemon = await startDaemon(["--hub", hub.url])
