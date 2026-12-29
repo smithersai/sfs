@@ -22,6 +22,7 @@ const MemSpill = struct {
     slots: std.AutoHashMapUnmanaged(u64, []u8) = .{},
     next: u64 = 1,
     spill_count: u64 = 0,
+    load_count: u64 = 0,
     remove_count: u64 = 0,
 
     fn deinit(self: *MemSpill) void {
@@ -44,6 +45,7 @@ const MemSpill = struct {
     fn loadFn(ctx: *anyopaque, a: std.mem.Allocator, slot: u64) overlay_mod.FsError![]u8 {
         const self: *MemSpill = @ptrCast(@alignCast(ctx));
         const val = self.slots.get(slot) orelse return error.BlobUnavailable;
+        self.load_count += 1;
         return a.dupe(u8, val);
     }
     fn removeFn(ctx: *anyopaque, slot: u64) void {
@@ -54,6 +56,38 @@ const MemSpill = struct {
         }
     }
 };
+
+test "copies share spilled edits until their last unlink and preflight export limits before reads" {
+    const a = std.testing.allocator;
+    var blobs = StaticBlobs{ .allocator = a, .data = "" };
+    var spill = MemSpill{ .allocator = a };
+    defer spill.deinit();
+    var root = try @import("copy.zig").Copy.init(a, manifest_mod.Manifest.initEmpty(a), blobs.source(), .{
+        .max_dirty_bytes = 0,
+        .spill_store = spill.vtable(),
+    });
+    defer root.deinit();
+    try root.fs.createFile("first", 0o644, "payload");
+    var child = try root.fork();
+    defer child.deinit();
+    try child.fs.createFile("second", 0o755, "payload");
+    try root.fs.unlink("first");
+    try child.fs.unlink("first");
+    try std.testing.expectEqual(1, spill.spill_count);
+    try std.testing.expectEqual(0, spill.remove_count);
+    try std.testing.expectError(error.FileTooBig, child.changesBounded(a, 17));
+    try std.testing.expectEqual(0, spill.load_count);
+    const delta = try child.changesBounded(a, 18);
+    defer overlay_mod.RepoOverlay.freeDirtyDelta(a, delta);
+    try std.testing.expectEqual(2, delta.len);
+    try std.testing.expectEqual(.tombstone, delta[0].op);
+    try std.testing.expectEqualStrings("payload", delta[1].bytes);
+    try std.testing.expectEqual(1, spill.load_count);
+    spill.slots.get(1).?[0] ^= 1;
+    try std.testing.expectError(error.CorruptData, child.changes(a));
+    try child.fs.unlink("second");
+    try std.testing.expectEqual(1, spill.remove_count);
+}
 
 test "SFS1 decoder rejects every malformed header & path traversal case" {
     const alloc = std.testing.allocator;

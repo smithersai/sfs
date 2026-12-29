@@ -7,6 +7,8 @@ Layers 2 & 3 (SrcFS + CitC) of the Smithers CitC Virtual Monorepo architecture.
 
 See [`docs/architecture.md`](docs/architecture.md) for full overlay, FUSE/NFSv3, WASM, durability, and formal-proof design, and [`AGENTS.md`](AGENTS.md) for engineering rules and `jj` workflow.
 
+[Create a writable copy, fork its current contents and export changes](docs/copies.md) with the Zig core or the local daemon. Copies live for one daemon session and work independently of Git branch management.
+
 ## Architecture
 
 - **Pure Zig `0.17.1` (TigerStyle):** Zero Rust, zero `libfuse3.so` C link dependency.

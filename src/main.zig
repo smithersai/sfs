@@ -821,6 +821,32 @@ pub fn main(init: std.process.Init) !void {
     const cli_ctl_token = readSecret(init, ctl_token_file, "SFS_CTL_TOKEN");
     defer if (cli_ctl_token) |t| sfs.secret.discard(allocator, t);
 
+    if (std.mem.eql(u8, cmd, "copy") or std.mem.eql(u8, cmd, "changes")) {
+        const create = std.mem.eql(u8, cmd, "copy");
+        const args = positional.items;
+        const count: usize = if (create) 3 else 1;
+        if (args.len != count or !core.manifest.isSafeIdentifier(args[count - 1])) {
+            writeStderr("usage: sfs copy <folder|snapshot|repo|copy> <source> <id> or sfs changes <id>\n");
+            std.process.exit(2);
+        }
+        const path = if (create) "/ctl/copies" else try std.fmt.allocPrint(allocator, "/ctl/views/{s}/changes", .{args[0]});
+        defer if (!create) allocator.free(path);
+        const body = if (create) blk: {
+            const kind = std.meta.stringToEnum(sfs.ctl.CopyKind, args[0]) orelse {
+                writeStderr("source must be folder, snapshot, repo or copy\n");
+                std.process.exit(2);
+            };
+            break :blk try std.json.Stringify.valueAlloc(allocator, sfs.ctl.CopyRequest{ .id = args[2], .kind = kind, .source = args[1] }, .{});
+        } else "";
+        defer if (create) allocator.free(body);
+        const resp = try sfs.http_client.httpRequest(allocator, ctl_url, if (create) "POST" else "GET", path, "cli", cli_ctl_token, if (create) "application/json" else null, body);
+        defer allocator.free(resp.body);
+        if (!sfs.disk_store.writeAllFd(1, resp.body)) return error.IoFailed;
+        writeStdout("\n");
+        if (resp.status >= 400) std.process.exit(1);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "stats")) {
         const resp = try sfs.http_client.httpRequest(allocator, ctl_url, "GET", "/ctl/stats", "cli", cli_ctl_token, null, "");
         defer allocator.free(resp.body);

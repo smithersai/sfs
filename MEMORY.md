@@ -10,22 +10,23 @@ trace acquisition through failure, transfer and final release and revise the row
 - [ARG] `build.zig` Build graph owns generated steps and artifact processes until builder teardown.
 - [ARG] `scripts/https-probe.zig` Test-only process joins its request threads before client teardown and frees each response body in the loop that received it.
 - [ARG] `scripts/fuse-helper-probe.zig` Probe process owns helper results for the mount lifecycle. Never transfer an unverified target to cleanup.
+- [TEST] `src/core/copy.zig` The last copy releases the shared manifest, verified cache and slot tables. Upper entries retain interned bytes or disk slots until final removal. Each child owns its paths, link targets and initial identities. Exports borrow names and targets and own file bytes. Allocation failure tests cover cleanup.
 - [TEST] `src/core/journal.zig` A bounded journal copies event paths and releases the event list and owned strings on teardown. Allocation loss marks the observation incomplete.
 - [TEST] `src/local_snapshot.zig` Temporary directory names, source buffers and entries expire after traversal. Partial walks return acquired pins. Completed captures transfer manifest bytes and pins together to the caller.
 - [TEST] `src/core/manifest.zig` Decode owns entries, string slab and indices until return. Allocation failure sweep exercises partial teardown. Views expire at deinit.
-- [FUZZ] `src/core/overlay.zig` Upper map owns keys and staged content. Replacing entries must release prior bytes or spill slots. Replay checks restored values. Freezing a fork transfers an independent manifest and writes its dirty blobs to the sink. Temporary path maps and entry buffers are released on exit.
+- [FUZZ] `src/core/overlay.zig` Upper map owns keys and staged content. Managed copies borrow their shared base and release a slot reference for each removed file. Replacing entries must release prior bytes or spill slots. Replay checks restored values. Freezing a fork transfers an independent manifest and writes its dirty blobs to the sink. Temporary path maps and entry buffers are released on exit.
 - [TEST] `src/core/ignore.zig` Rules own a copy of the file text and the parsed rule slice. The set owns directory keys and rules until replacement, removal or teardown. An allocation failure sweep covers put. Queries borrow the set and never allocate.
 - [ARG] `src/core/mod.zig` Reexports share module state and confer no ownership of imported objects. The shadow journal export likewise borrows the caller’s allocator.
 - [TEST] `src/core/sim.zig` Simulation fixtures must outlive overlay references and release owned state after each run.
 - [TEST] `src/core/unit_tests.zig` Testing allocator catches unreleased fixture and result buffers on test teardown. View fixtures use scoped VFS teardown and release caller-owned read buffers.
-- [ARG] `src/core/vfs.zig` Mounted repositories own overlays. Inode and path references must expire before backing mount storage. A view consumes its lower manifest even on failure. Its journal, parent ID and overlay expire at discard or VFS teardown.
-- [TEST] `src/ctl/server.zig` Request buffer owns parsed slices through dispatch. Connection completion releases socket. Intent bytes must survive until durable publication. Local snapshot IDs, encoded manifests and per-file pins transfer together on registration. A retry releases the temporary result. State releases stored pins before cache shutdown.
+- [ARG] `src/core/vfs.zig` Mounted repositories own overlays. Inode and path references must expire before backing mount storage. A view consumes its lower manifest even on failure. Its journal, parent ID, overlay and optional copy state expire at discard or VFS teardown. Each copy retains the shared store independently of its parent.
+- [TEST] `src/ctl/server.zig` Request buffer owns parsed slices through dispatch. Connection completion releases socket. Intent bytes must survive until durable publication. Local snapshot IDs, encoded manifests and per-file pins transfer together on registration. A retry releases the temporary result. State releases stored pins before cache shutdown. Copy creation transfers a decoded manifest to the VFS. Export frees temporary deltas after encoding their contents in the response.
 - [FUZZ] `src/disk_store.zig` Spill slots belong to overlay entries. Bounded reads close descriptors on return and transfer successful buffers to caller. Atomic writes require file and parent sync. Pin counts protect active blobs from eviction. Failed pinned puts return the pin. Cache teardown releases the pin map.
 - [FUZZ] `src/fuse/linux.zig` Packet fields borrow the request. Dispatch replies need independent storage until write completes. Device lifetime spans the dispatch loop. Observation borrows paths synchronously under the dispatch lock.
 - [ARG] `src/fuse/mount_helper.zig` Child pidfd controls kill and reap. Reject paths close received rights. Only a proven source and mount ID authorize unmount. Close probe descriptors after statx.
 - [FUZZ] `src/http_client.zig` Framing views borrow response bytes. Decoded body ownership crosses the client boundary and sockets must close on parse errors. The backend owns the Hub client and closes its pool before the cache. It borrows the actor and token, which the daemon wipes after it.
 - [TEST] `src/hub_http.zig` Each request owns its head buffer, framer and connection. The connection closes or enters the pool on every exit, and only the decoded body transfers to the caller. The testing allocator covers loopback success, retry, timeout and cancel paths. Handshake secrets and the head buffer are wiped. By inspection only: a name lookup that outlives its caller frees its own C-allocated record, and system roots stay loaded until client teardown.
-- [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown waits for every worker before it tears down shared VFS state. When one is still busy at the deadline the process exits and frees nothing. Each worker closes its own descriptor and flags that it is done. Workers borrow the export path from the daemon's frame. Tokens outlive the daemon state and are wiped last. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache.
+- [ARG] `src/main.zig` Daemon owns mount and listener lifetime. Shutdown waits for every worker before it tears down shared VFS state. When one is still busy at the deadline the process exits and frees nothing. Each worker closes its own descriptor and flags that it is done. Workers borrow the export path from the daemon's frame. Tokens outlive the daemon state and are wiped last. The local backend owns fork pins until the last discard or shutdown. State and VFS tear down before the backend and cache. The copy CLI owns the serialized request and releases the returned body after writing it.
 - [FUZZ] `src/nfs/server.zig` RPC fields borrow record bytes. Reply storage must remain live through TCP writes and be reclaimed per request, including the denial written before dispatch. View exports validate a borrowed mount path and return handles backed by the inode table.
 - [TEST] `src/secret.zig` The file is read into a stack buffer that is wiped on every exit, and closed by the function that opened it. The caller owns the copy and wipes it with discard.
 - [ARG] `src/root.zig` Exporting server modules does not transfer ownership of daemon state or descriptors. Snapshot test imports own no persistent buffers. The workspace is compiled on macOS only.
@@ -58,15 +59,16 @@ build.zig 619f45d89c97900ab4d57f12bb1c77c0e948eea5815ea6cb8aa03516afe58117
 scripts/fuse-helper-probe.zig e42218c7034ff63020dd2bd07bd3b2f69fecf80eaf0672f55f732047dd518c37
 scripts/https-probe.zig 27aceae5c0fe64a7b36d8260a35b4c144cb2d1ec6399adcc5f76af9a2e1ae246
 src/bench.zig bbf6304e797b3277069eb32c7af093e6868d0c7cda5d6c1e6a34a6a70a6775e8
+src/core/copy.zig e409ef78df1745f4840a8c6a80a8e4c03cf267c17741970311fa775944de375e
 src/core/ignore.zig fdddcd054a366b869c1490a27d5e921ba3a2f1084f5e8e60f7b2750223c4d114
 src/core/journal.zig ce180346320950b39e43b2ab5a36aaadc9af368992ff3c5f125ab932bf026a87
 src/core/manifest.zig 43fbcd0fb487ccaf9f5acd3f6021f861b7545e1f948e64a9bc387e35524ef63f
-src/core/mod.zig 9ee7344f6fa2c4b70f9cafb917a28be54520fce14fda9503049ea444d22347f8
-src/core/overlay.zig 36a7eddef4b2569e8b8b264407003e539571d6cd510f2b21eb59d35394207900
+src/core/mod.zig a8a4aacc4f1e6504ce6cbb24b7679b1f13f91290736e5e4f4dc74cc039474671
+src/core/overlay.zig 843060b5267c191b49581379ed63a2be70a86f666cdd0a7d69ecb0e8535eb875
 src/core/sim.zig d4a38210efbc38b4cee8e18cf965c0a22b948702530ff9c569f209f2f8f0c8e3
-src/core/unit_tests.zig 36c34c2374f925645c7494e45b922c446bd68ad29dd69f76af72812e4e35af1d
-src/core/vfs.zig e2759f80d85865bc4096d0089a7442ced0ea78bca14ecd6d8d19f8f2db7623ea
-src/ctl/server.zig 2b83fe5059d28e1e7abeda3c1caaeba5482a10ff250b28e0c08b8e6315f95e8b
+src/core/unit_tests.zig 3e7d94f6f1ac3036e83780d555ae4ac1e8c33c710fdb6a4eaf5a23bd19938a04
+src/core/vfs.zig a79772f3d8e0d619164157fc714ad79b5970522d23cf7cbe3e4ce869e15d81c6
+src/ctl/server.zig 410c358950a2afd28598b211ffa4c598100315dc04233c5e015d009bd4971e62
 src/disk_store.zig 0982d730e13427b9400e158f368e06f8d948c57a0ddd6fac4e786bb5f3b5bc71
 src/fuse/linux.zig 53b1b2e587529aa8fa5790521ad84024605fd75b4961e49236c62c3844822d5c
 src/fuse/mount_helper.zig 1b18da130bc36c9b144ff490255d0b4215a33666facd68eeecf1aec3b875eb96
@@ -75,7 +77,7 @@ src/http_client.zig eedfa245aea9d18d89dba0469305286bc4440e6c8504acc420bde2e49b40
 src/hub_http.zig c69c6e9a56fe1360830ef5ef7466e4eb177bf135fdb838898b6baa45b223b662
 src/ignore_oracle.zig 2dea66c938997f4493e44e630eba713bdd4755dbcc3ab479ca3fb5ae66efb7cf
 src/local_snapshot.zig f84f5867c2afb0550d0884e88b92db07ed7d1bf00cce213ba24f3fc4b5ce60da
-src/main.zig aa5f9c1373b79311a626d37f9ae0c9ff031a6fa775ec816180242a916465b489
+src/main.zig 6cd5a098168e73f1e8df3b7a6ba620fa4804a709c7b4e2dc42c20a1f884bebe2
 src/nfs/server.zig c7dc6ff770ffabb38773404e63d9999528569c552902f5f5469dae4a6f82727d
 src/root.zig b1db9b955fc1225d6ae0e309ed74afaccb8f02fa06953870a5164b6037ed4fa7
 src/secret.zig 53ab12eb0a2ad4acd126c3fbb142b4093cbee2326479cdf34b2e4689f40b733b
