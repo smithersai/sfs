@@ -52,7 +52,8 @@ describe("@smithers/sfs SDK unit tests", () => {
             res.end(JSON.stringify({ error: "unauthorized" }))
             return
           }
-          if (req.url === "/ctl/stats" && req.method === "GET") {
+          const legacy = req.url === "/legacy/ctl/stats"
+          if ((legacy || req.url === "/ctl/stats") && req.method === "GET") {
             res.writeHead(200, { "content-type": "application/json" })
             res.end(
               JSON.stringify({
@@ -61,6 +62,7 @@ describe("@smithers/sfs SDK unit tests", () => {
                 instanceId: 7,
                 generation: 2,
                 hydratedOk: true,
+                ...(legacy ? {} : { publicationFrozen: true, commitPending: true, flushOutcomeUnknown: false }),
                 mountedRepos: 1,
                 cacheHits: 3,
                 cacheMisses: 1,
@@ -120,6 +122,10 @@ describe("@smithers/sfs SDK unit tests", () => {
         const st = SfsControl.stats()
         expect(st.sandboxId).toBe("sbx_unit")
         expect(st.generation).toBe(2)
+        expect(st.hydratedOk).toBe(true)
+        expect(st.publicationFrozen).toBe(true)
+        expect(st.commitPending).toBe(true)
+        expect(st.flushOutcomeUnknown).toBe(false)
 
         let notFoundTag = ""
         try {
@@ -144,6 +150,13 @@ describe("@smithers/sfs SDK unit tests", () => {
           badJsonTag = e._tag
         }
         expect(badJsonTag).toBe("SfsProtocolError")
+      }
+      provide SfsControlHttp(`${serverHandle.url}/legacy`, serverHandle.token) {
+        const st = SfsControl.stats()
+        expect(st.hydratedOk).toBe(true)
+        expect(st.publicationFrozen).toBeUndefined()
+        expect(st.commitPending).toBeUndefined()
+        expect(st.flushOutcomeUnknown).toBeUndefined()
       }
     } finally {
       try(async (h) => h.close(), () => undefined, serverHandle)

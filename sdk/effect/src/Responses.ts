@@ -6,6 +6,10 @@ const stats = Schema.Struct({
   instanceId: Schema.Number,
   generation: Schema.Number,
   hydratedOk: Schema.Boolean,
+  // Older daemons omit recovery flags. An absent value means unknown.
+  publicationFrozen: Schema.optionalKey(Schema.Boolean),
+  commitPending: Schema.optionalKey(Schema.Boolean),
+  flushOutcomeUnknown: Schema.optionalKey(Schema.Boolean),
   mountedRepos: Schema.Number,
   cacheHits: Schema.Number,
   cacheMisses: Schema.Number,

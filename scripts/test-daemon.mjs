@@ -352,18 +352,33 @@ test("a flush is sent once, and only one that may have arrived keeps its next ge
   }
   const isFlush = ({ method, url }) => method === "PUT" && url.endsWith("/overlay")
 
+  const checkStats = async (daemon, unknown) => {
+    const response = await fetch(`http://127.0.0.1:${daemon.ready.ctlPort}/ctl/stats`)
+    assert.equal(response.status, 200)
+    const stats = await response.json()
+    assert.equal(stats.hydratedOk, true)
+    assert.equal(stats.publicationFrozen, false)
+    assert.equal(stats.commitPending, false)
+    assert.equal(stats.flushOutcomeUnknown, unknown)
+  }
+
   const dropping = await startHub()
   dropping.fault = (request) => (isFlush(request) ? "drop" : undefined)
   const unsure = await mounted(dropping)
   assert.deepEqual(await flush(unsure), [500, { error: "flush_failed", reason: "Truncated" }])
   assert.equal(dropping.requests.filter(isFlush).length, 1)
   assert.equal(mountIndexes(unsure), 2, "this generation and the next")
+  await checkStats(unsure, true)
+  dropping.fault = () => undefined
+  assert.deepEqual(await flush(unsure), [200, { flushed: 0, generation: 2 }])
+  await checkStats(unsure, false)
 
   const gone = await startHub()
   const sure = await mounted(gone)
   gone.close()
   assert.deepEqual(await flush(sure), [500, { error: "flush_failed", reason: "ConnectFailed" }])
   assert.equal(mountIndexes(sure), 1, "this generation only")
+  await checkStats(sure, false)
 })
 
 /** Finds acme/demo over NFS and returns the connection and the folder's handle. */

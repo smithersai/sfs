@@ -257,6 +257,21 @@ rebind while an outcome is unknown, refuse commits while a prior overlay flush
 has an unresolved next-generation mirror (`FlushOutcomeUnknown`), and reconcile
 live accepted receipts in-place preserving open handles and inode identities.
 
+### Check publication recovery
+
+Run `sfs stats --ctl <url>` with the daemon's control credentials or request
+`GET /ctl/stats`. A hydrated daemon can still have work to recover. Check these
+flags even when `hydratedOk` is true.
+
+| Flag | Meaning when true | Operator action |
+| --- | --- | --- |
+| `publicationFrozen` | The daemon has frozen repository and scratch mutations. | Pause writers and check for a pending commit. |
+| `commitPending` | A commit intent awaits reconciliation. Flush and rebind are blocked. | Restore Hub access and retry the original commit with the same repository, message and optional expected tree. Preserve the intent and local overlay. |
+| `flushOutcomeUnknown` | The daemon still tracks a possible next generation. Scoped commits are blocked. | Retry the flush after restoring Hub access. If the generation conflicts, investigate the Hub state before publishing further changes. |
+
+Check the flags again after recovery. Older daemons omit these fields. Treat
+missing values as unknown. The Effect SDK exposes them as optional booleans.
+
 ## Documentation
 
 - [`docs/workspace.md`](docs/workspace.md) — the `~/s` workspace: branch folders, saves, disk budget, limits

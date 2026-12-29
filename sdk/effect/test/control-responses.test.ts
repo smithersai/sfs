@@ -21,7 +21,10 @@ describe("control response validation", () => {
   it.each([
     { payload: [] },
     { payload: {} },
-    { payload: { ...stats, generation: "2" } }
+    { payload: { ...stats, generation: "2" } },
+    { payload: { ...stats, publicationFrozen: "false" } },
+    { payload: { ...stats, commitPending: 0 } },
+    { payload: { ...stats, flushOutcomeUnknown: null } }
   ])("rejects invalid stats $payload", async ({ payload }) => {
     await expect(request(payload, (client) => client.stats())).rejects.toMatchObject({
       _tag: "SfsProtocolError", operation: "GET /ctl/stats"
