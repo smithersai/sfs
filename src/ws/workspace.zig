@@ -555,6 +555,11 @@ pub const Workspace = struct {
         try nameFolders(a, s);
         const Shown = @typeInfo(@typeInfo(@TypeOf(Fs.setElsewhere)).@"fn".param_types[2].?).pointer.child;
         var names: std.ArrayListUnmanaged(Shown) = .empty;
+        // Held from here until the names are published. A folder that goes in between would come
+        // back with them, and `mkdir` would call its name taken. The engine's lock comes first, as
+        // in `putAway`.
+        self.fs.mu.lock();
+        defer self.fs.mu.unlock();
         {
             self.mu.lock();
             defer self.mu.unlock();
@@ -573,8 +578,6 @@ pub const Workspace = struct {
             published = true;
             old.destroy(self.gpa);
         }
-        self.fs.mu.lock();
-        defer self.fs.mu.unlock();
         // Until now another load could not have replaced `s`: `p.load` is held.
         if (try self.fs.setElsewhere(p.fsp, names.items)) p.names_moved.store(true, .release);
     }

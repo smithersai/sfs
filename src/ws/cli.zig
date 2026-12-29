@@ -21,20 +21,8 @@ const usage =
     \\
 ;
 
-const agents_note =
-    \\
-    \\## Smithers FS
-    \\
-    \\- Start branch (`origin`'s newest `main`): `mkdir ~/s/<project>/<branch> && cd ~/s/<project>/<branch>`.
-    \\- Open existing/colleague branch: `cd ~/s/<project>/<branch>` (`/` is `-`, so `feat/x` is `feat-x`; `mkdir feat-x` makes `feat-x`). Do not use `git switch`.
-    \\- Newest `main`: `main/` updates while clean; pull into a branch with `git pull origin main`.
-    \\- Commit: `git add <files> && git commit -m "<msg>"` (local commit, then Cloud upload).
-    \\- Open PR: `origin` is the repo's remote (`git push -u origin HEAD && gh pr create`).
-    \\- Discard edits: `git restore --staged --worktree <paths>` and `rm` untracked files you created.
-    \\- Free space: `rm -rf ~/s/<project>/<branch>` (keeps commits; 7-day trash, `sfs restore <project>/<branch>`).
-    \\- Refused save: run `sfs --json`, check `data.issues` for your branch, run `fix` only if `needsPerson` is `false`; else stop for a person.
-    \\
-;
+/// What `sfs add` offers to append to AGENTS.md. A file, so that an agent, which has no terminal to answer at, can append it too.
+const agents_note = @embedFile("agents.md");
 
 /// True when `args` belong to this command and not to the older daemon's.
 pub fn handles(args: []const []const u8) bool {

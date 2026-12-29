@@ -19,6 +19,8 @@ sfs ──────▶ cli.zig ────────────▶ ctl.so
 | `sfs login --hub <address>` | Save commits to a Hub. Reads `SFS_TOKEN` or asks |
 | `sfs logout`, `sfs stop` | Forget the sign-in; unmount |
 
+In a terminal, `sfs add` offers to append [`src/ws/agents.md`](../src/ws/agents.md) to the repository's `AGENTS.md`, so that coding agents start in `~/s`. Without a terminal it asks nothing; append the file yourself.
+
 `--json` prints `{"ok":true,"data":…}` or `{"ok":false,"error":{"code","message","fix"}}`. Exit codes: `0` done, `1` failed, `2` usage, `3` offline, `4` needs a person.
 
 | Variable | Meaning | Default |

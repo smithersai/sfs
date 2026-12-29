@@ -1,0 +1,48 @@
+# The numbers in bench/results.md and on the product page: three agents at once, against git worktree.
+name: Three-agent benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["bench/three-agents.*", "bench/disk-extents.c", ".github/workflows/three-agents.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  three-agents:
+    name: Three agents against git worktree
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.5
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Get hono with an npm lockfile
+        run: |
+          git clone -q --depth 1 --branch v5.0.6 https://github.com/honojs/hono "$RUNNER_TEMP/hono"
+          cd "$RUNNER_TEMP/hono"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --before=2026-12-21
+          git add -f package-lock.json
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "Add an npm lockfile"
+      - run: df -h /
+      - name: Three rounds
+        run: |
+          for round in 1 2 3; do
+            bench/three-agents.sh "$RUNNER_TEMP/hono" npm "$RUNNER_TEMP/bench" 30 | tee -a three-agents.jsonl
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: three-agents
+          path: three-agents.jsonl
+          if-no-files-found: error

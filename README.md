@@ -26,7 +26,14 @@ See [`docs/architecture.md`](docs/architecture.md) for full overlay, FUSE/NFSv3,
 
 ## Build, Verification, Fuzzing, Benchmarks & Formal Proofs
 
-Cloudflare verification snapshot on four vCPUs
+The current Lean build covers 22 theorems across the overlay, path and
+workspace modules. Run `python3 scripts/check-memory-audit.py` to check
+the current ownership inventory against [MEMORY.md](MEMORY.md).
+The CLI integration checks cover 15 HTTP cases, verified commits and
+14 daemon tests. Run the SDK suite separately as described below.
+
+Earlier Cloudflare results on four vCPUs are recorded here for comparison.
+The counts describe that run.
 
 | Check | Observed result |
 | --- | --- |
@@ -75,6 +82,22 @@ node scripts/test-verified-commit.mjs zig-out/bin/sfs
 # The real daemon against a fake Hub, spoken to in NFS over plain TCP (mounts nothing)
 node scripts/test-daemon.mjs zig-out/bin/sfs
 ```
+
+The [HTTP tests](scripts/test-http-completion.mjs) run the native CLI against local TCP
+peers. A complete response with a content length or a final chunk and trailers
+finishes even if the peer keeps the connection open.
+
+For a verified commit, pass `--expected-git-tree-oid` with a 40-character lowercase
+hexadecimal tree ID. The [commit tests](scripts/test-verified-commit.mjs) check
+that a malformed ID exits with status 2 before sending a request. If an older
+daemon returns 404, the CLI exits with status 1 and never retries the unguarded
+route. Omitting the option selects the ordinary commit route.
+
+The [daemon tests](scripts/test-daemon.mjs) use a local Hub fixture.
+The SDK [control response tests](sdk/effect/test/control-responses.test.ts) reject
+a string-valued generation in a stats response and preserve extra fields from
+newer daemons. The [Wasm tests](sdk/effect/test/client-wasm.test.vibe) use the
+compiled core. Update this page when any [linked test](.smithers/doc-tests.json) changes.
 
 ### Effect SDK (`sdk/effect`)
 

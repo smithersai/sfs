@@ -1,0 +1,42 @@
+# The ~/s workspace (src/ws) is macOS only, so the Linux jobs neither compile it nor mount it.
+name: macOS workspace
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # On main a run finishes even when the next push comes, or a busy day would test nothing.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Unit tests and a real mount
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - run: zig build
+      - run: zig build test
+      - run: node scripts/test-daemon.mjs zig-out/bin/sfs
+      - name: HTTPS client
+        run: |
+          zig build probe-https
+          PATH="$(brew --prefix openssl@3)/bin:$PATH" node scripts/test-https-client.mjs
+      - name: Mount, branch, edit, commit, remove and restore
+        run: node scripts/test-workspace.mjs zig-out/bin/sfs
+      - name: Nine programs in three branch folders
+        run: python3 scripts/stress-workspace.py zig-out/bin/sfs 30
