@@ -954,11 +954,15 @@ test "a written index is one Git accepts, and a moved base leaves other files al
     defer gpa.free(wt.stdout);
     try std.testing.expectEqual(@as(u32, 0), wt.code);
     try std.testing.expectEqualStrings(&tree.oidHex(rig.base), std.mem.trim(u8, wt.stdout, "\n"));
-    const ls = try sys.run(gpa, &.{ "git", "-c", "core.fsmonitor=printf 'sfs:2\\0' #", "--git-dir", g, "--work-tree", dir, "ls-files", "-f" }, "", 1 << 16, .{ .env = &env });
+    // With no monitor configured, write-tree can rewrite the index without FSMN.
+    // Give both Git commands the original bytes and require the token we wrote.
+    try sys.writeFileAtomic(rig.root, "index", w.out.items, 0o600, false);
+    const monitor = "core.fsmonitor=test \"$1\" = 2 && test \"$2\" = sfs:1 && printf 'sfs:2\\0' #";
+    const ls = try sys.run(gpa, &.{ "git", "-c", monitor, "--git-dir", g, "--work-tree", dir, "ls-files", "-f" }, "", 1 << 16, .{ .env = &env });
     defer gpa.free(ls.stdout);
     try std.testing.expectEqual(@as(u32, 0), ls.code);
-    // Lower case means Git trusts the change query for that file.
-    try std.testing.expect(std.mem.startsWith(u8, ls.stdout, "h "));
+    // Lowercase means Git trusts the change query for that file.
+    try std.testing.expectEqualStrings("h a\nh b\nh d/a\nh d/b\nh d/e/y\nh d/e/z\nh e/a\n", ls.stdout);
 }
 
 test "over a socket: garbage is answered, a write lands, and stopping does not wait for the peer" {
